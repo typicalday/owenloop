@@ -29,7 +29,9 @@
  *    beyond interval + tolerance, e.g. a laptop sleeping, triggers a `get_order`
  *    lease check BEFORE the next beat so we fail fast on a dead lease) →
  *    `heartbeat({workflow, run, holder})`.
- *  - Heartbeat failure: 403 ⇒ `ownership-error` immediately; any other error
+ *  - Heartbeat failure: a 403 may race a completed submission. One bounded
+ *    read can confirm successful completion. Otherwise the 403 remains an ownership
+ *    error without another heartbeat or release. Any other error
  *    (the engine's lease-gone 500 included) is classified via `get_order`
  *    (`outcome` ⇒ `completed`, unclaimed ⇒ `lease-lost`, still claimed / classify
  *    failed ⇒ transient). Transient failures back off (exponential + jitter,
@@ -50,6 +52,7 @@
  */
 import { HubError, type ContactHolder, type GetOrderResponse } from '../hub/types.ts';
 import type { HubClient } from '../hub/client.ts';
+import { withHubCallTimeout } from '../hub/deadline.ts';
 
 /** Discriminated result of a lease run; the role maps these to exit codes. */
 export type LeaseOutcome =
@@ -110,6 +113,7 @@ const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_CAP_MS = 30_000;
 const BACKOFF_JITTER = 0.2;
 const RELEASE_CAP_MS = 5_000;
+const FORBIDDEN_PROBE_CAP_MS = 5_000;
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -132,6 +136,7 @@ export function createLeaseLoop(opts: LeaseLoopOptions): LeaseLoop {
   const req = { workflow, run: runId, ...(opts.holder !== undefined ? { holder: opts.holder } : {}) };
 
   const contactAbort = new AbortController();
+  let heldWorkflow: string | undefined;
   let stopped = false;
   let stopReason = '';
   let releaseOnStop = true;
@@ -218,6 +223,8 @@ export function createLeaseLoop(opts: LeaseLoopOptions): LeaseLoop {
 	if (res === undefined) return 'stopped';
         resetFailures();
         if (res.lease.claimed) {
+	  // The Hub can resolve a parent-scoped request to its actual child.
+	  if (res.run === runId && res.workflow) heldWorkflow = res.workflow;
           opts.onOrder?.(res);
           return 'holding';
         }
@@ -263,6 +270,19 @@ export function createLeaseLoop(opts: LeaseLoopOptions): LeaseLoop {
     } catch (e) {
       if (stopped) return undefined;
       if (isForbidden(e)) {
+	// The Hub denies a heartbeat after submit closes a claim. Preserve the
+	// denial unless an authenticated read observes that exact run closed.
+	const closed = await withHubCallTimeout(
+	  'confirm forbidden heartbeat',
+	  (signal) => whileActive(() => opts.hub.getOrder(
+	    { workflow, run: runId },
+	    AbortSignal.any([signal, contactAbort.signal]),
+	  )),
+	  FORBIDDEN_PROBE_CAP_MS,
+	).catch(() => undefined);
+	if (stopped) return undefined;
+	if (heldWorkflow !== undefined && closed?.run === runId && closed.workflow === heldWorkflow
+	  && closed.lease?.claimed === false && closed.lease.outcome === 'ok') return 'completed';
         opts.err(`owenloop work ${role}: heartbeat forbidden — the claim is no longer yours`);
         return 'ownership-error';
       }
