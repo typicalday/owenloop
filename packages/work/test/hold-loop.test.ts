@@ -268,7 +268,7 @@ test('consecutive failures spanning the window ⇒ hub-unreachable after one las
 
 // ---- hard errors ------------------------------------------------------------
 
-test('403 on the beat ⇒ ownership-error immediately, with no classify and no retries', async () => {
+test('403 on the beat without a closed run ⇒ ownership-error without a retry', async () => {
   const { hub, calls } = mockHub({
     getOrder: [order(true)],
     heartbeat: () => {
@@ -277,8 +277,42 @@ test('403 on the beat ⇒ ownership-error immediately, with no classify and no r
   });
   const outcome = await createHoldLoop(baseOpts(hub)).run();
   assert.equal(outcome, 'ownership-error');
-  assert.equal(only(calls, 'get_order').length, 1); // first contact only, no classify
+  assert.equal(only(calls, 'get_order').length, 2);
+  assert.equal(only(calls, 'heartbeat').length, 1);
   assert.equal(only(calls, 'release').length, 0);
+});
+
+test('403 on the beat after the Hub closes the same run ⇒ completed without release', async () => {
+  const { hub, calls } = mockHub({
+    getOrder: [{ ...order(true), workflow: 'child' }, { ...order(false, 'ok'), workflow: 'child' }],
+    heartbeat: () => {
+      throw new HubError(403, 'claim unavailable or expired', 'forbidden');
+    },
+  });
+  assert.equal(await createHoldLoop(baseOpts(hub)).run(), 'completed');
+  assert.equal(only(calls, 'get_order').length, 2);
+  assert.deepEqual(only(calls, 'get_order')[1]?.arg, { workflow: 'wf1', run: 'run1' });
+  assert.equal(only(calls, 'heartbeat').length, 1);
+  assert.equal(only(calls, 'release').length, 0);
+});
+
+test('403 on the beat requires a successful outcome for the held workflow and run', async () => {
+  for (const result of [
+    new HubError(403, 'forbidden'),
+    { ...order(false, 'ok'), run: 'other-run' },
+    { ...order(false, 'ok'), workflow: 'other-workflow' },
+    { ...order(false, 'ok'), lease: null } as unknown as GetOrderResponse,
+    order(false, 'skipped'), order(false, 'released'), order(false, 'failed'),
+  ]) {
+    const { hub, calls } = mockHub({
+      getOrder: [order(true), result],
+      heartbeat: [new HubError(403, 'forbidden')],
+    });
+    assert.equal(await createHoldLoop(baseOpts(hub)).run(), 'ownership-error');
+    assert.equal(only(calls, 'get_order').length, 2);
+    assert.equal(only(calls, 'heartbeat').length, 1);
+    assert.equal(only(calls, 'release').length, 0);
+  }
 });
 
 test('a lease-gone 500 whose classify shows an outcome ⇒ completed (no release)', async () => {
