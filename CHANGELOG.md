@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.47](https://github.com/typicalday/owenloop/compare/v0.5.46...v0.5.47) (2026-11-30)
+
+
+### Bug Fixes
+
+* back off idle Shift wake requests ([#413](https://github.com/typicalday/owenloop/issues/413)) ([4e5cd57](https://github.com/typicalday/owenloop/commit/4e5cd57bcf379160d2d6a5cad050808aa96001f4))
+
 ## [0.5.46](https://github.com/typicalday/owenloop/compare/v0.5.45...v0.5.46) (2026-11-30)
 
 
