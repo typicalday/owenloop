@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { createHubClient } from '../hub/client.ts';
 import { resolveBearer } from '../credentials/resolve.ts';
@@ -681,7 +682,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
   const loop = createShiftLoop({
     hub,
     spawner,
-    sleep: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+    sleep: (ms, signal) => sleep(ms, undefined, { signal }),
     now,
     monotonicNow,
     out: (line) => process.stdout.write(`${line}\n`),
