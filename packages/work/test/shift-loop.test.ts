@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 
@@ -500,6 +501,30 @@ test('Retry-After metadata delays the next Shift poll', async () => {
 
   await loop.run();
   assert.deepEqual(sleeps, [23_000]);
+});
+
+test('Shift stop interrupts a Hub-directed pause without making another Hub call', { timeout: 2_000 }, async () => {
+  const { hub, calls } = mockHub({
+    wake: [{ error: new HubError(429, 'slow down', 'rate_limited', 5_000) }],
+  });
+  let announcePark!: (ms: number) => void;
+  const parked = new Promise<number>((resolve) => { announcePark = resolve; });
+  const loop = createShiftLoop(baseOpts(hub, fakeSpawner().spawner, {
+    monotonicNow: () => 0,
+    sleep: (ms, signal) => {
+      announcePark(ms);
+      return sleep(ms, undefined, { signal });
+    },
+  }));
+
+  const running = loop.run();
+  try {
+    assert.equal(await parked, 5_000);
+  } finally {
+    loop.stop();
+  }
+  assert.equal(await running, 0);
+  assert.deepEqual(calls.map(call => call.verb), ['presence', 'wake']);
 });
 
 test('presence Retry-After skips wake and whats_next in the same iteration and controls sleep', async () => {

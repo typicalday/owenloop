@@ -99,8 +99,8 @@ import {
 export interface ShiftLoopOptions {
   hub: HubClient;
   spawner: Spawner;
-  /** Injected sleep — tests pass an instant/scriptable stub (no real timers). */
-  sleep: (ms: number) => Promise<void>;
+  /** Wait between poll cycles until the delay expires or the Shift stops. */
+  sleep: (ms: number, signal: AbortSignal) => Promise<void>;
   /** Injected wall clock for persisted and externally meaningful timestamps. */
   now: () => number;
   /** Injected monotonic clock for elapsed-time decisions. Default `performance.now`. */
@@ -681,6 +681,7 @@ function isNonServableRace(e: unknown): boolean {
 }
 
 export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
+  const parkAbort = new AbortController();
   let stopped = false;
   let cap = opts.cap;
 
@@ -2268,7 +2269,11 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
         await cycle();
         if (stopped) return wedged ? 1 : 0;
         const delay = Math.max(opts.pollIntervalMs, backoffUntil - monotonicNow());
-        await opts.sleep(delay);
+	try {
+	  await opts.sleep(delay, parkAbort.signal);
+	} catch (error) {
+	  if (!parkAbort.signal.aborted || !(error instanceof Error) || error.name !== 'AbortError') throw error;
+	}
         // Re-check after the park so a stop during sleep makes no further hub call.
         if (stopped) return wedged ? 1 : 0;
       }
@@ -2279,6 +2284,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 
   function stop(): void {
     stopped = true;
+    parkAbort.abort();
     stopTimers();
   }
 
