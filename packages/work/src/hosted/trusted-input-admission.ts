@@ -6,7 +6,7 @@ import type { ConsumedVerifier } from '../consumed-verifier.ts';
 import type { InstructionResolver, ResolvedHostedStep } from '../exec/instructions.ts';
 import type { OrderPacket } from '../hub/types.ts';
 import { bindTrustedReferenceV2 } from './trusted-input-binding.ts';
-import type { TrustedInputWitness, TrustedReferenceV2Reader } from './trusted-reference-v2.ts';
+import type { TrustedInputWitness, TrustedReferenceV2, TrustedReferenceV2Reader } from './trusted-reference-v2.ts';
 
 const MAX_OBSERVATION_MS = 5_000;
 const CLAIM_FACING_FIELDS = ['capabilities', 'crews', 'reroutedFrom', 'modifier', 'escalated',
@@ -17,6 +17,13 @@ const equal = (left: unknown, right: unknown): boolean => {
 };
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function observationDuration(start: { wall: number; elapsed: number }, end: { wall: number; elapsed: number }) {
+  const wall = end.wall - start.wall;
+  const elapsed = end.elapsed - start.elapsed;
+  if (!Number.isSafeInteger(end.wall) || wall < 0 || !Number.isFinite(elapsed) || elapsed < 0) return undefined;
+  return { wall, elapsed };
+}
 
 /** Ordinary get_order can carry advisory human provideProof. Only producer
  * proof entries are authority; Service v2 deliberately omits the advisory. */
@@ -72,13 +79,13 @@ export function createTrustedInputV2Admission(args: {
 }): { observe(privateOrder: OrderPacket, signal?: AbortSignal): Promise<TrustedInputAdmission> } {
   const now = args.now ?? Date.now;
   const elapsedNow = args.elapsedNow ?? (() => performance.now());
+  const clock = () => ({ wall: now(), elapsed: elapsedNow() });
   const refused = (reason: string): TrustedInputAdmission => ({ ok: false, reason });
   let canonicalWorkflow: string | undefined;
   return { async observe(privateOrder, signal) {
     signal?.throwIfAborted();
-    const started = now();
-    const startedElapsed = elapsedNow();
-    if (!Number.isSafeInteger(started) || privateOrder.run !== args.expected.run) {
+    let started = clock();
+    if (!Number.isSafeInteger(started.wall) || privateOrder.run !== args.expected.run) {
       return refused('private-order-out-of-scope');
     }
     const hasFeedback = hasUnsupportedFeedback(privateOrder);
@@ -98,6 +105,8 @@ export function createTrustedInputV2Admission(args: {
     if (canonicalWorkflow !== undefined && direct.workflow !== canonicalWorkflow) {
       return refused('canonical-workflow-changed');
     }
+    const initialDigest = args.omitUnsupportedFeedback === true && direct.worker !== 'command' && direct.judge === undefined
+      ? valueDigestHex(response) : undefined;
     const dynamic = (order: OrderPacket) => ({
       workflow: order.workflow, run: order.run, step: order.step, key: order.key,
       index: order.index ?? null, defDigest: order.defDigest,
@@ -143,24 +152,39 @@ export function createTrustedInputV2Admission(args: {
       : privateOrder.worker !== undefined && privateOrder.worker !== 'agent')) {
       return refused('private-order-worker-mismatch');
     }
-    const bound = await bindTrustedReferenceV2({ response,
+    const bind = (observed: TrustedReferenceV2) => bindTrustedReferenceV2({ response: observed,
       expected: { workflow: direct.workflow, run: args.expected.run,
 	defDigest: direct.defDigest, step: privateOrder.step, key: privateOrder.key },
       step: step.step, declaredInputs: step.declaredInputs,
       consumedVerifier: args.consumedVerifier, callsProducers: step.callsProducers });
+    let bound = await bind(response);
     signal?.throwIfAborted();
     if (!bound.ok) return refused(bound.reason);
-    const finished = now();
-    const finishedElapsed = elapsedNow();
-    const elapsed = finishedElapsed - startedElapsed;
-    // Local publication and producer verification follow the Service read.
-    // Their result must still be inside both clocks' original budget; a
-    // forward wall jump cannot return an already-expired admission to MCP.
-    if (!Number.isSafeInteger(finished) || finished < started
-      || finished - started >= MAX_OBSERVATION_MS
-      || !Number.isFinite(startedElapsed) || !Number.isFinite(finishedElapsed)
-      || !Number.isFinite(elapsed) || elapsed < 0 || elapsed >= MAX_OBSERVATION_MS) {
-      return refused('observation-expired');
+    const finished = clock();
+    const duration = observationDuration(started, finished);
+    if (duration === undefined) return refused('observation-expired');
+    if (duration.wall >= MAX_OBSERVATION_MS || duration.elapsed >= MAX_OBSERVATION_MS) {
+      // Native agents can spend most of a witness window verifying a cold
+      // local publication. Re-observe the same claim after that work and
+      // verify its producer proofs within a fresh window. A single clock
+      // jumping across the deadline or a changed packet cannot authorize it.
+      if (initialDigest === undefined || local.executor === 'command' || local.judges !== undefined || (local.groups?.length ?? 0) > 0
+	|| duration.wall < MAX_OBSERVATION_MS || duration.elapsed < MAX_OBSERVATION_MS) return refused('observation-expired');
+      started = finished;
+      let renewed: Awaited<ReturnType<TrustedReferenceV2Reader['read']>>;
+      try { renewed = await args.reader.read(signal, omitFeedback ? 'omit-v1' : undefined); }
+      catch { signal?.throwIfAborted();return refused('reference-v2-unavailable'); }
+      signal?.throwIfAborted();
+      if (renewed.state !== 'available') return refused(`service-${renewed.state}`);
+      if (valueDigestHex(renewed) !== initialDigest) return refused('claim-input-observation-changed');
+      bound = await bind(renewed);
+      signal?.throwIfAborted();
+      if (!bound.ok) return refused(bound.reason);
+      response = renewed;
+      const freshDuration = observationDuration(started, clock());
+      if (freshDuration === undefined || freshDuration.wall >= MAX_OBSERVATION_MS || freshDuration.elapsed >= MAX_OBSERVATION_MS) {
+	return refused('observation-expired');
+      }
     }
     signal?.throwIfAborted();
     canonicalWorkflow ??= direct.workflow;
@@ -169,7 +193,7 @@ export function createTrustedInputV2Admission(args: {
       packetDigest: valueDigestHex({ ...dynamic(direct), feedback }),
       stablePacketDigest: valueDigestHex({ ...dynamic(direct), feedback, owes: direct.owes.map(owed => ({ path: owed.path })) }),
       witnessDigest: bound.witnessDigest,
-      observedAt: started, expiresAt: started + MAX_OBSERVATION_MS,
+      observedAt: started.wall, expiresAt: started.wall + MAX_OBSERVATION_MS,
       inputs: response.inputs, ...(feedbackOmitted ? { feedbackOmitted: true } : {}) };
   } };
 }
