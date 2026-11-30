@@ -434,6 +434,77 @@ test('v2 admission refuses its wall deadline after local verification even with 
   }
 });
 
+test('slow native rework takes a fresh witness for the same child and rechecks its proof', async (t) => {
+  const cases = {
+    unchanged: undefined,
+    inputMoved: 'claim-input-observation-changed',
+    childMoved: 'claim-input-observation-changed',
+    owedMoved: 'claim-input-observation-changed',
+    leaseClosed: 'service-unavailable',
+    freshReadExpired: 'observation-expired',
+    proofRevoked: 'producer-proof-refused',
+    onlyWallExpired: 'observation-expired',
+  };
+  for (const [scenario, refusal] of Object.entries(cases)) {
+    await t.test(scenario, async () => {
+      const direct = available();
+      direct.workflow = direct.order.workflow = 'wf_child';
+      direct.feedback = 'omitted-v1';
+      const step = { name: 'planner', consumes: [parseConsume('optional')],
+	produces: [parseProduce('plan')] } as StepDef;
+      const privateOrder = { ...direct.order, owes: [{ path: 'plan', version: 1,
+	reasons: [{ at: 100, action: 'reject', kind: 'judgment', by: 'reviewer', text: 'private review' }],
+	judgmentRejects: 1, schemaRejects: 0 }] };
+      let wall = 1_000;
+      let elapsed = 0;
+      let reads = 0;
+      let proofs = 0;
+      const advance = (ms: number) => { wall += ms; elapsed += ms; };
+      const admission = createTrustedInputV2Admission({ expected, omitUnsupportedFeedback: true,
+	now: () => wall, elapsedNow: () => elapsed,
+	reader: { async read(_signal, feedback) {
+	  assert.equal(feedback, 'omit-v1');
+	  if (++reads === 1) return direct;
+	  advance(scenario === 'freshReadExpired' ? 5_000 : 100);
+	  if (scenario === 'leaseClosed') return { protocol: direct.protocol, state: 'unavailable', ...expected };
+	  const next = structuredClone(direct);
+	  if (scenario === 'inputMoved') next.inputs[0]!.version = next.order.consumedFingerprint!.optional = 2;
+	  if (scenario === 'owedMoved') next.order.owes[0]!.version = 2;
+	  if (scenario === 'childMoved') next.workflow = next.order.workflow = 'wf_other';
+	  return next;
+	} },
+	instructions: { resolveCommand: async () => ({ ok: false, kind: 'unknown-step', reason: 'unused' }),
+	  resolveStep: async () => ({ ok: true, step }),
+	  async resolveHostedStep(order) {
+	    assert.equal(reads, 1, 'the Service establishes the canonical claim before local resolution');
+	    assert.equal(order.workflow, 'wf_child');
+	    if (scenario === 'onlyWallExpired') wall += 5_100;
+	    else advance(5_100);
+	    return { ok: true, step, declaredInputs: [{ name: 'optional', producer: 'human', seedOwed: false }], callsProducers: {} };
+	  },
+	},
+	async consumedVerifier(order, options) {
+	  assert.equal(options.hardRule, true);
+	  assert.equal(order.workflow, 'wf_child');
+	  if (++proofs === 2 && scenario === 'proofRevoked') return { ok: false, reason: 'revoked' };
+	  return { ok: true, order, warnings: [] };
+	},
+      });
+      const result = await admission.observe(privateOrder);
+      if (refusal !== undefined) assert.deepEqual(result, { ok: false, reason: refusal });
+      else {
+	assert(result.ok);
+	assert.equal(proofs, 2);
+	assert.equal(result.observedAt, 6_100);
+	assert.equal(result.expiresAt, 11_100);
+	assert.equal(result.feedbackOmitted, true);
+	assert.deepEqual(result.order.owes[0]!.reasons, []);
+      }
+      assert.equal(reads, scenario === 'onlyWallExpired' ? 1 : 2);
+    });
+  }
+});
+
 
 test('pre-cancelled v2 reader does not resolve a credential or start HTTPS', async () => {
   let credentials = 0;
