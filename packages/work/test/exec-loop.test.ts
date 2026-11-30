@@ -370,6 +370,34 @@ test('runs the command and submits a receipt to the owed path (exit-success outc
   assert.equal(only(calls, 'release').length, 0);
 });
 
+test('a parent-scoped claim exports the held child workflow to the command', async () => {
+  const fr = fakeRunner();
+  const child = commandOrder();
+  child.workflow = 'wf_child';
+  child.order!.workflow = 'wf_child';
+  const { hub, calls, submits } = mockHub({ getOrder: [child] });
+  const executing = createExecLoop(baseOpts(hub, fr.runner, {
+    workflow: 'wf_parent',
+    origin: SIGNING_REF.origin,
+    principalKeys: signingKeys(),
+    sshProcess: fakeSshProcess([]),
+  })).run();
+  await macrotaskSleep();
+  fr.resolve(result(0));
+  assert.equal(await executing, 'submitted');
+
+  assert.equal(fr.starts[0]!.env?.['OWENLOOP_WORKFLOW'], 'wf_child');
+  assert.equal(fr.starts[0]!.env?.['OWENLOOP_RUN'], 'run1');
+  assert.equal((submits[0]!.value as CommandReceipt).workflow, 'wf_child');
+  for (const verb of ['get_order', 'submit']) {
+    assert.equal((only(calls, verb)[0]!.arg as { workflow: string }).workflow, 'wf_parent');
+  }
+  assert.ok(submits[0]!.proof);
+  const envelope = JSON.parse(submits[0]!.proof);
+  const signed = JSON.parse(Buffer.from(envelope.payload, 'base64').toString('utf8'));
+  assert.equal(signed.workflow, 'wf_child');
+});
+
 test('judge receipt payload is parsed before proof construction and the proof covers the payload', async () => {
   const fr = fakeRunner();
   const response = commandOrder({ command: 'emit-payload', judge: 'input', owes: ['input'] });
@@ -1677,6 +1705,20 @@ test('a null order packet is a misroute — release, no run, no submit', async (
   assert.equal(fr.starts.length, 0);
   assert.equal(submits.length, 0);
   assert.equal(only(calls, 'release').length, 1);
+});
+
+test('a mismatched held order identity cannot launch a command', async () => {
+  for (const mismatch of ['response run', 'packet run', 'packet workflow']) {
+    const response = commandOrder();
+    if (mismatch === 'response run') response.run = 'other_run';
+    if (mismatch === 'packet run') response.order!.run = 'other_run';
+    if (mismatch === 'packet workflow') response.order!.workflow = 'other_workflow';
+    const fr = fakeRunner();
+    const { hub, submits } = mockHub({ getOrder: [response] });
+    assert.equal(await createExecLoop(baseOpts(hub, fr.runner)).run(), 'misroute', mismatch);
+    assert.equal(fr.starts.length, 0, mismatch);
+    assert.equal(submits.length, 0, mismatch);
+  }
 });
 
 test('an agent (non-command) worker is a misroute', async () => {
