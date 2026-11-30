@@ -54,6 +54,7 @@ export { installSignalHandlers, type SignalHost };
 
 const DEFAULT_CAP = 3;
 const DEFAULT_POLL_MS = 5_000;
+const DEFAULT_IDLE_POLL_MAX_MS = 60_000;
 const DEFAULT_MAX_AGENTS = 4;
 const DEFAULT_EXEC_RESERVE = 1;
 const DEFAULT_PRESENCE_MS = 60_000;
@@ -699,6 +700,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     commandRouting: settings.commandRouting,
     resolveOrderStep,
     pollIntervalMs,
+    ...(parsed.pollIntervalMs === undefined ? { idlePollMaxMs: DEFAULT_IDLE_POLL_MAX_MS } : {}),
     presenceIntervalMs: DEFAULT_PRESENCE_MS,
     rosterSyncIntervalMs: DEFAULT_ROSTER_SYNC_MS,
     rosterSyncTimeoutMs: DEFAULT_HUB_ROSTER_SYNC_TIMEOUT_MS,

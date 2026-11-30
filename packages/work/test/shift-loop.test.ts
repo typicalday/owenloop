@@ -375,6 +375,112 @@ test('wake failure is non-fatal — the loop survives and retries', async () => 
   assert.equal(count(calls, 'whats_next'), 0); // never swept after a wake throw
 });
 
+test('idle wake polling backs off while presence keeps its usual cadence', async () => {
+  const { hub, calls } = mockHub({ wake: [{ changed: false, cursor: 1 }] });
+  let now = 0;
+  const loop = createShiftLoop(baseOpts(hub, fakeSpawner().spawner, {
+    idlePollMaxMs: 60_000,
+    monotonicNow: () => now,
+  }));
+  const wakes: number[] = [];
+  for (now = 0; now <= 200_000; now += 5_000) {
+    const before = count(calls, 'wake');
+    await loop.iterate();
+    if (count(calls, 'wake') > before) wakes.push(now);
+  }
+  assert.deepEqual(wakes, [0, 10_000, 30_000, 70_000, 130_000, 190_000]);
+  assert.equal(count(calls, 'presence'), 4);
+  assert.equal(count(calls, 'whats_next'), 0);
+});
+
+test('new work resets idle wake polling to the active interval', async () => {
+  cacheCommandBundle();
+  const { hub, calls } = mockHub({
+    wake: [{ changed: false, cursor: 1 }, { changed: true, cursor: 2 }, { changed: false, cursor: 2 }],
+    perWf: cmdWf([wo('run_aaaa1111', 'cmd')]),
+  });
+  let now = 0;
+  const loop = createShiftLoop(baseOpts(hub, fakeSpawner().spawner, {
+    workflow: 'wf1',
+    idlePollMaxMs: 60_000,
+    monotonicNow: () => now,
+  }));
+  await loop.iterate();
+  now = 5_000;
+  assert.equal(await loop.iterate(), 0);
+  assert.equal(count(calls, 'wake'), 1);
+  now = 10_000;
+  assert.equal(await loop.iterate(), 1);
+  now = 15_000;
+  await loop.iterate();
+  assert.equal(count(calls, 'wake'), 3);
+});
+
+test('attendance during an idle wake forces another wake on the next cycle', async () => {
+  const { hub, calls } = mockHub({ wake: [{ changed: false, cursor: 1 }] });
+  let now = 0;
+  const loop = createShiftLoop(baseOpts(hub, fakeSpawner().spawner, {
+    idlePollMaxMs: 60_000,
+    monotonicNow: () => now,
+  }));
+  const wake = hub.wake.bind(hub);
+  hub.wake = async (...args) => {
+    loop.noteAttended(now);
+    return wake(...args);
+  };
+  await loop.iterate();
+  hub.wake = wake;
+  now = 5_000;
+  await loop.iterate();
+  assert.equal(count(calls, 'wake'), 2);
+  assert.equal(count(calls, 'presence'), 2);
+});
+
+test('new serving crews retry existing work on an unchanged idle cursor', async () => {
+  const { hub, calls } = mockHub({ wake: [{ changed: false, cursor: 14 }] });
+  let now = 0;
+  const loop = createShiftLoop(baseOpts(hub, fakeSpawner().spawner, {
+    workflow: 'wf1',
+    serveCrews: ['old'],
+    idlePollMaxMs: 60_000,
+    monotonicNow: () => now,
+  }));
+  await loop.iterate();
+  assert.equal(count(calls, 'whats_next'), 0);
+
+  loop.setShift({ serveCrews: ['new'] });
+  now = 5_000;
+  await loop.iterate();
+  assert.deepEqual(perWfWhatsNext(calls), { workflow: 'wf1', serve_crews: ['new'], serve_capabilities: [] });
+  assert.deepEqual(calls.filter(call => call.verb === 'wake').map(call => call.arg), [undefined, 14]);
+});
+
+test('an in-flight sweep cannot clear a serving filter change', async () => {
+  const { hub, calls } = mockHub({
+    wake: [{ changed: true, cursor: 14 }, { changed: false, cursor: 14 }],
+  });
+  let now = 0;
+  const loop = createShiftLoop(baseOpts(hub, fakeSpawner().spawner, {
+    workflow: 'wf1',
+    serveCrews: ['old'],
+    idlePollMaxMs: 60_000,
+    monotonicNow: () => now,
+  }));
+  const whatsNext = hub.whatsNext.bind(hub);
+  hub.whatsNext = async (...args) => {
+    loop.setShift({ serveCrews: ['new'] });
+    return whatsNext(...args);
+  };
+  await loop.iterate();
+  hub.whatsNext = whatsNext;
+  now = 5_000;
+  await loop.iterate();
+  assert.deepEqual(calls.filter(call => call.verb === 'whats_next').map(call => call.arg), [
+    { workflow: 'wf1', serve_crews: ['old'], serve_capabilities: [] },
+    { workflow: 'wf1', serve_crews: ['new'], serve_capabilities: [] },
+  ]);
+});
+
 test('Retry-After metadata delays the next Shift poll', async () => {
   const { hub } = mockHub({
     wake: [{ error: new HubError(429, 'slow down', 'rate_limited', 23_000) }],
