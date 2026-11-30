@@ -419,6 +419,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   if (parsed.mcp) {
     let modelResolver = deps.modelInstructionResolver;
     const consumedVerifier = createConsumedVerifier({ env, now: () => Date.now() });
+    const nativeRework = !parsed.verifiedHosted && env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] === 'omit-v1';
     // Build the Service reader lazily for all declared input paths, whether
     // supplied or absent, and unsupported feedback. Empty zero-input static
     // orders retain their compatibility; producer proofs are not actor grants.
@@ -431,6 +432,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
 	reader: deps.trustedInputV2Reader ?? createTrustedReferenceV2Reader({
 	  origin, getToken: async () => token, expected: target,
 	}), instructions: modelResolver, consumedVerifier, expected: target,
+	omitUnsupportedFeedback: nativeRework,
       });
       return admission.observe(order, signal);
     } };
@@ -464,6 +466,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
       origin,
       env,
       consumedVerifier,
+      requireTrustedInputV2: nativeRework,
       ...(parsed.verifiedHosted ? { owedVersionMode: 'conditional-v1' as const } : {}),
       ...(!parsed.verifiedHosted || deps.hostedAdapter === undefined
 	|| deps.hostedAdapter.referenceProtocol === 'trusted-reference-read-v2' ? { trustedInputV2 } : {}),

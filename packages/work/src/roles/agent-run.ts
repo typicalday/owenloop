@@ -91,6 +91,8 @@ import {
 import { createDefaultStoreInstructionResolver, type InstructionResolver } from '../exec/instructions.ts';
 import { createHubBundleRecoveryHandler } from '../bundle/pull.ts';
 import { createConsumedVerifier, type ConsumedVerifier } from '../consumed-verifier.ts';
+import { createTrustedInputV2Admission } from '../hosted/trusted-input-admission.ts';
+import { createTrustedReferenceV2Reader, type TrustedReferenceV2Reader } from '../hosted/trusted-reference-v2.ts';
 import type { NormalizedStepSpec } from '../bundle/types.ts';
 import { createHubClient, type HubClient } from '../hub/client.ts';
 import { resolveBearer } from '../credentials/resolve.ts';
@@ -254,6 +256,8 @@ export interface RunDeps {
   instructions?: InstructionResolver;
   /** Consume-side verifier; injected tests may provide a fake. */
   consumedVerifier?: ConsumedVerifier;
+  /** Hermetic read seam; production uses the independent HTTPS reader. */
+  trustedInputV2Reader?: TrustedReferenceV2Reader;
   /** Environment used to derive the global workflow-store root. */
   env?: Record<string, string | undefined>;
   /** cwd for an order that carries no `workdir` (default `process.cwd()`). */
@@ -431,6 +435,18 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     hub = createHubClient({ origin, getToken: async () => token! });
   }
   const client = hub;
+  const reworkEnabled = env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] === 'omit-v1';
+  const observeNativeOrder = reworkEnabled ? async (order: OrderPacket) => {
+    if (token === undefined && deps.trustedInputV2Reader === undefined) {
+      return { ok: false as const, reason: 'reference-v2-unavailable' };
+    }
+    return createTrustedInputV2Admission({
+      reader: deps.trustedInputV2Reader ?? createTrustedReferenceV2Reader({
+	origin, getToken: async () => token!, expected: target,
+      }),
+      instructions, consumedVerifier, expected: target, omitUnsupportedFeedback: true,
+    }).observe(order);
+  } : undefined;
 
   await loadHarnessModule(env['OWENLOOP_HARNESS_MODULE'], err);
 
@@ -624,6 +640,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     // credential probe requires new HarnessAdapter contract surface.
     harnessAvailable: (id) => adapterFor(id) !== undefined,
     consumedVerifier,
+    ...(observeNativeOrder === undefined ? {} : { observeNativeOrder }),
     appendSession: writeSession,
     // Both readers key on the engine TASK — `(workflow, step, key)` — and not on
     // `(workflow, run, step)`. The hub mints a fresh run id every time it claims

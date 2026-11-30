@@ -66,6 +66,7 @@ import { createLeaseLoop, type LeaseLoop, type LeaseLoopOptions, type LeaseOutco
 import type { HubClient } from '../hub/client.ts';
 import type { ContactHolder, GetOrderResponse, OrderPacket, ResolutionPayload } from '../hub/types.ts';
 import type { ConsumedVerifier } from '../consumed-verifier.ts';
+import type { TrustedInputAdmission } from '../hosted/trusted-input-admission.ts';
 import type { NormalizedStepSpec } from '../bundle/types.ts';
 import type {
   AgentEvent,
@@ -223,6 +224,8 @@ export interface AgentRunLoopOptions {
   harnessAvailable: (harnessId: string) => boolean;
   /** Gate dynamic values and rejection reasons before any prompt rendering. */
   consumedVerifier?: ConsumedVerifier;
+  /** Independently witness the order before opening the model session. */
+  observeNativeOrder?: (order: OrderPacket) => Promise<TrustedInputAdmission>;
   /** Append one session record. Wired to `appendSession` by the role. */
   appendSession: (rec: SessionRecord) => void;
   /**
@@ -875,6 +878,20 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       return releaseWith('misroute', 'misroute');
     }
 
+    let feedbackOmitted = false;
+    if (opts.observeNativeOrder !== undefined) {
+      let admitted: TrustedInputAdmission;
+      try { admitted = await opts.observeNativeOrder(packet); }
+      catch { admitted = { ok: false, reason: 'reference-v2-unavailable' }; }
+      if (signalled || leaseSettled) return mapNoHold(settledLeaseOutcome ?? await leasePromise);
+      if (!admitted.ok) {
+	opts.err(`owenloop work agent-run: trusted order refusal (${admitted.reason}) — releasing ${order}`);
+	return releaseWith('unverified-consumed', 'unverified-consumed');
+      }
+      packet = admitted.order;
+      feedbackOmitted = admitted.feedbackOmitted === true;
+    }
+
     // Consume-side verification is the prompt boundary. Do this before loading
     // or rendering any step brief: `owes[].reasons` is dynamic text supplied by
     // the transport, and an unverified rejection thread must never reach a
@@ -882,7 +899,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     const hasConsumedData =
       Object.keys(packet.consumes).length > 0
       || packet.owes.some((owed) => owed.reasons.length > 0 || owed.proof !== undefined);
-    if (hasConsumedData) {
+    if (hasConsumedData && opts.observeNativeOrder === undefined) {
       if (opts.consumedVerifier === undefined) {
         const detail =
           `consume-side verifier is not configured; dynamic values cannot be admitted to an agent prompt`;
@@ -1232,11 +1249,17 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       ...(resolvedModel ?? {}),
       ...(recoveryEnabled && recoveryPolicy !== undefined ? { recoveryPolicy } : {}),
     };
+    const initialBrief = (): string => {
+      const brief = renderBrief(step.brief, spec);
+      return feedbackOmitted
+	? `${brief}\n\nThis assignment was reoffered. Review feedback and the previous output are withheld pending verification. Use get_order to read the current inputs and complete the owed work.`
+	: brief;
+    };
     /** Built lazily: a cold start after a refused resume needs a FRESH one. */
     const coldArgs = (): StartArgs => ({
       // The replay brief is the ordinary brief PLUS a trailing rejection section,
       // capped at roughly 100k tokens. With no delta it is just the brief.
-      brief: renderReplayBrief(renderBrief(step.brief, spec), {
+      brief: renderReplayBrief(initialBrief(), {
         packet,
         ...(prev?.deliveredReasonAt !== undefined
           ? { deliveredReasonAt: prev.deliveredReasonAt }
@@ -1625,7 +1648,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 						createdAt = 0;
 						const cold = await dispatch('cold-restart', { wakeUsed: true, coldRestartUsed: true }, async () => {
 						activePersistenceFailure = undefined;
-						const base = renderReplayBrief(renderBrief(step.brief, spec), {
+						const base = renderReplayBrief(initialBrief(), {
 							packet,
 							...(prev?.deliveredReasonAt !== undefined ? { deliveredReasonAt: prev.deliveredReasonAt } : {}),
 						});

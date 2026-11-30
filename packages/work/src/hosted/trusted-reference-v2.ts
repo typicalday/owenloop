@@ -16,7 +16,7 @@ const MAX_MS = 5_000;
 const ORDER_FIELDS = new Set(['workflow', 'run', 'step', 'key', 'index', 'defDigest', 'inputs', 'outputs',
   'consumes', 'consumedFingerprint', 'consumesProof', 'consumesProofRelay', 'owes', 'workdir', 'cause',
   'capabilities', 'crews', 'reroutedFrom', 'modifier', 'escalated', 'model', 'worker', 'judge', 'spec', 'x']);
-const ENVELOPE_FIELDS = new Set(['protocol', 'state', 'workflow', 'run', 'order', 'inputs', 'workdirInput', 'lease']);
+const ENVELOPE_FIELDS = new Set(['protocol', 'state', 'workflow', 'run', 'order', 'inputs', 'workdirInput', 'lease', 'feedback']);
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const DIGEST = /^[a-f0-9]{64}$/i;
 
@@ -34,6 +34,7 @@ export interface TrustedReferenceV2 {
   run: string;
   order: OrderPacket;
   inputs: TrustedInputWitness[];
+  feedback?: 'omitted-v1';
   workdirInput?: { stem: string; version: number; value: unknown };
   lease: { claimed: true };
 }
@@ -46,7 +47,7 @@ export type TrustedReferenceV2Result = TrustedReferenceV2 | {
 };
 
 export interface TrustedReferenceV2Reader {
-  read(signal?: AbortSignal): Promise<TrustedReferenceV2Result>;
+  read(signal?: AbortSignal, feedback?: 'omit-v1'): Promise<TrustedReferenceV2Result>;
 }
 
 const rec = (value: unknown): Record<string, unknown> | undefined =>
@@ -72,7 +73,8 @@ function bounded(value: unknown): boolean {
 }
 
 /** Parse the entire bounded v2 wire envelope; never coerce a v1 response. */
-export function parseTrustedReferenceV2(raw: unknown, expected: { workflow: string; run: string }): TrustedReferenceV2Result {
+export function parseTrustedReferenceV2(raw: unknown, expected: { workflow: string; run: string },
+  feedback?: 'omit-v1'): TrustedReferenceV2Result {
   if (!bounded(raw)) throw new Error('trusted reference v2 response exceeds bounds');
   const wire = rec(raw);
   if (!wire || wire.protocol !== PROTOCOL || !ident(wire.workflow) || wire.run !== expected.run
@@ -83,6 +85,9 @@ export function parseTrustedReferenceV2(raw: unknown, expected: { workflow: stri
       throw new Error('trusted reference v2 refusal malformed');
     }
     return wire as TrustedReferenceV2Result;
+  }
+  if (Object.hasOwn(wire, 'feedback') && (feedback !== 'omit-v1' || wire.feedback !== 'omitted-v1')) {
+    throw new Error('trusted reference v2 feedback marker malformed');
   }
   const order = rec(wire.order);
   const lease = rec(wire.lease);
@@ -196,7 +201,7 @@ export function createTrustedReferenceV2Reader(options: {
   const now = options.now ?? Date.now;
   const elapsedNow = options.elapsedNow ?? (() => performance.now());
   let canonicalWorkflow: string | undefined;
-  return { async read(signal) {
+  return { async read(signal, feedback) {
     signal?.throwIfAborted();
     const began = now();
     const beganElapsed = elapsedNow();
@@ -228,14 +233,15 @@ export function createTrustedReferenceV2Reader(options: {
     if (typeof token !== 'string' || token.length === 0 || /[\r\n]/.test(token) || remaining <= 0) {
       throw new Error('trusted reference v2 credential or deadline unavailable');
     }
-    const response = await postHttps(url, token, JSON.stringify(options.expected), remaining, options.trustedCa, signal);
+    const response = await postHttps(url, token, JSON.stringify({ ...options.expected, feedback }),
+      remaining, options.trustedCa, signal);
     signal?.throwIfAborted();
     if (remainingBudget() <= 0 || response.status !== 200
       || !String(response.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')
       || !String(response.headers['cache-control'] ?? '').toLowerCase().split(',').map(part => part.trim()).includes('no-store')) {
       throw new Error('trusted reference v2 transport refused');
     }
-    const parsed = parseTrustedReferenceV2(JSON.parse(response.body) as unknown, options.expected);
+    const parsed = parseTrustedReferenceV2(JSON.parse(response.body) as unknown, options.expected, feedback);
     if (remainingBudget() <= 0) throw new Error('trusted reference v2 deadline exceeded');
     signal?.throwIfAborted();
     if (parsed.state === 'available') {
