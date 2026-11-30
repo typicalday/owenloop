@@ -843,7 +843,7 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
     const receipt = buildReceipt(result, {
       command: resolvedCommand,
       orchestrator: opts.holder.id,
-      workflow,
+      workflow: order.workflow,
       run: runId,
       step: order.step,
     }, parsedPayload);
@@ -1046,6 +1046,11 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
     const order = first.res.order;
     if (
       order === null ||
+      first.res.run !== runId ||
+      order.run !== runId ||
+      order.workflow !== first.res.workflow ||
+      typeof order.workflow !== 'string' ||
+      order.workflow.trim() === '' ||
       order.worker !== 'command' ||
       !Array.isArray(order.owes) ||
       order.owes.length === 0
@@ -1172,9 +1177,9 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
         const childEnv: Record<string, string | undefined> = { ...process.env };
         if (resolvedBundleDir === undefined) delete childEnv['OWENLOOP_BUNDLE_DIR'];
         else childEnv['OWENLOOP_BUNDLE_DIR'] = resolvedBundleDir;
-        // Run identity is engine-derived from ExecLoopOptions, never a consumed
-        // artifact value, and always present. The consumed inputs that follow ARE
-        // artifact values, and they are admitted here only because
+	// A parent-scoped lease request may resolve to a held child order. Use
+	// the packet's workflow for command identity, as submission proofs do.
+	// The consumed inputs are artifact values, and are admitted here only because
         // `resolveCommand` above already ran the consume-side verification gate
         // (`hardRule: true`) and refused the order outright on absent,
         // unverifiable, or invalid evidence. They travel in the environment
@@ -1182,7 +1187,7 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
         // which is returned verbatim from the verified store and is not
         // interpolated. All four names below overwrite inherited values so a
         // nested exec sees its own order rather than its parent's.
-        childEnv['OWENLOOP_WORKFLOW'] = workflow;
+	childEnv['OWENLOOP_WORKFLOW'] = order.workflow;
         childEnv['OWENLOOP_RUN'] = runId;
         consumesDir = deliverConsumes(childEnv, order.consumes);
         ({ dir: payloadDir, file: payloadFile } = deliverPayloadFile(childEnv, opts.err));
