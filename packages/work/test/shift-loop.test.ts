@@ -436,6 +436,51 @@ test('attendance during an idle wake forces another wake on the next cycle', asy
   assert.equal(count(calls, 'presence'), 2);
 });
 
+test('new serving crews retry existing work on an unchanged idle cursor', async () => {
+  const { hub, calls } = mockHub({ wake: [{ changed: false, cursor: 14 }] });
+  let now = 0;
+  const loop = createShiftLoop(baseOpts(hub, fakeSpawner().spawner, {
+    workflow: 'wf1',
+    serveCrews: ['old'],
+    idlePollMaxMs: 60_000,
+    monotonicNow: () => now,
+  }));
+  await loop.iterate();
+  assert.equal(count(calls, 'whats_next'), 0);
+
+  loop.setShift({ serveCrews: ['new'] });
+  now = 5_000;
+  await loop.iterate();
+  assert.deepEqual(perWfWhatsNext(calls), { workflow: 'wf1', serve_crews: ['new'], serve_capabilities: [] });
+  assert.deepEqual(calls.filter(call => call.verb === 'wake').map(call => call.arg), [undefined, 14]);
+});
+
+test('an in-flight sweep cannot clear a serving filter change', async () => {
+  const { hub, calls } = mockHub({
+    wake: [{ changed: true, cursor: 14 }, { changed: false, cursor: 14 }],
+  });
+  let now = 0;
+  const loop = createShiftLoop(baseOpts(hub, fakeSpawner().spawner, {
+    workflow: 'wf1',
+    serveCrews: ['old'],
+    idlePollMaxMs: 60_000,
+    monotonicNow: () => now,
+  }));
+  const whatsNext = hub.whatsNext.bind(hub);
+  hub.whatsNext = async (...args) => {
+    loop.setShift({ serveCrews: ['new'] });
+    return whatsNext(...args);
+  };
+  await loop.iterate();
+  hub.whatsNext = whatsNext;
+  now = 5_000;
+  await loop.iterate();
+  assert.deepEqual(calls.filter(call => call.verb === 'whats_next').map(call => call.arg), [
+    { workflow: 'wf1', serve_crews: ['old'], serve_capabilities: [] },
+    { workflow: 'wf1', serve_crews: ['new'], serve_capabilities: [] },
+  ]);
+});
+
 test('Retry-After metadata delays the next Shift poll', async () => {
   const { hub } = mockHub({
     wake: [{ error: new HubError(429, 'slow down', 'rate_limited', 23_000) }],

@@ -734,6 +734,13 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
   let serveCrews = [...opts.serveCrews];
   let serveCapabilities: string[] = [];
   let initial = true;
+  let servingGeneration = 0;
+  let sweptServingGeneration = 0;
+
+  function servingFiltersChanged(): void {
+    servingGeneration++;
+    resetIdlePolling();
+  }
   let idlePollMs = opts.pollIntervalMs;
   let idleWakeAt = Number.NEGATIVE_INFINITY;
   let idlePollingGeneration = 0;
@@ -756,7 +763,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       next.some((capability, index) => capability !== serveCapabilities[index]);
     serveCapabilities = next;
     if (changed && !initial) {
-      resetIdlePolling();
+      servingFiltersChanged();
       opts.out(`serving ${next.length === 0 ? '(nothing)' : next.join(', ')}`);
     }
   }
@@ -786,7 +793,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
    * Drives a sweep without a hub cursor move, so a brake never waits forever. */
   let brakeSweepDueAt: number | undefined;
   function hasWorkToPoll(): boolean {
-    return pendingCandidates.size > 0 || sweepOwed
+    return pendingCandidates.size > 0 || sweepOwed || sweptServingGeneration !== servingGeneration
       || brakeSweepDueAt !== undefined || capacityCooldownDueAt !== undefined;
   }
   /**
@@ -2135,8 +2142,11 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     // can actually make the targeted decision.
     const capacityCooldownDue = capacityCooldownDueAt !== undefined && monotonicNow() >= capacityCooldownDueAt;
     const capacityBecameReady = capacityCooldownReady(k, agentRoom);
-    const wantSweep =
-      wakeSucceeded && (changed || sweepOwed || brakeDue || capacityCooldownDue || capacityBecameReady) && k > 0;
+    // A new serving filter can expose an existing order without a hub event.
+    const servingFiltersChangedSinceSweep = sweptServingGeneration !== servingGeneration;
+    const wantSweep = wakeSucceeded && k > 0 && (
+      changed || sweepOwed || servingFiltersChangedSinceSweep || brakeDue || capacityCooldownDue || capacityBecameReady
+    );
     /*
      * Measured ONLY when a sweep would otherwise happen, so a parked or
      * saturated shift pays no syscall for a question it is not about to act on.
@@ -2171,7 +2181,9 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       }
       // Clear before awaiting: a new brake armed during sweep must survive.
       if (brakeDue) brakeSweepDueAt = undefined;
+      const sweepGeneration = servingGeneration;
       swept = await sweep(k, live, reserved);
+      sweptServingGeneration = sweepGeneration;
       // A COMPLETE sweep that handed work back for capacity is still unfinished
       // business. Without this the assignment below would clear the very signal
       // the release just raised, and the released order would wait for a cursor
@@ -2289,8 +2301,11 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     setShift: (next: { name?: string; serveCrews?: string[] }) => {
       if (next.name !== undefined) shiftName = next.name;
       if (next.serveCrews !== undefined) {
+	const crewsChanged = next.serveCrews.length !== serveCrews.length
+	  || next.serveCrews.some((crew, index) => crew !== serveCrews[index]);
 	serveCrews = [...next.serveCrews];
 	refreshServeCapabilities();
+	if (crewsChanged) servingFiltersChanged();
       }
       lastPresence = Number.NEGATIVE_INFINITY; // D6: next iterate() pings immediately
       presenceGeneration++; // survive an in-flight ping completing after this

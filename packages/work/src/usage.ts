@@ -42,7 +42,7 @@ Options:
                                  to dispatched holds/execs (default 'default')
       --name <n>                 Shift name (default <hostname>/<cwd>)
       --cap <n>                  max in-flight exec children (default 3)
-      --poll-interval <ms>       wake poll cadence (default 5000)
+      --poll-interval <ms>       fixed wake poll cadence (default 5000 active, up to 60000 idle)
       --once                     bootstrap wake + one sweep, then exit (demo/e2e)
       --max-agents <n>           max in-flight agent-run children, separate from
                                  --cap (default 4; else settings.maxConcurrentAgents)
