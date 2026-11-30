@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.48](https://github.com/typicalday/owenloop/compare/v0.5.47...v0.5.48) (2026-11-30)
+
+
+### Bug Fixes
+
+* let Shift stop during Hub backoff ([#415](https://github.com/typicalday/owenloop/issues/415)) ([f11df6e](https://github.com/typicalday/owenloop/commit/f11df6efcf1226f16bca74cf09df0bc6df159b3c))
+
 ## [0.5.47](https://github.com/typicalday/owenloop/compare/v0.5.46...v0.5.47) (2026-11-30)
 
 
