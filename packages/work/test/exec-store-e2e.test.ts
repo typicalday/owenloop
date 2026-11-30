@@ -412,27 +412,30 @@ steps:
   }
 });
 
-test('exec store e2e: loose command children receive loop identity, not ambient values', async () => {
+test('exec store e2e: loose commands receive the held child identity instead of ambient values', async () => {
   const command = 'printf "id=%s/%s\\n" "$OWENLOOP_WORKFLOW" "$OWENLOOP_RUN"';
   const resolver: InstructionResolver = {
     resolveCommand: async () => ({ ok: true, command }),
     resolveStep: async () => ({ ok: false, kind: 'unknown-step', reason: 'not used' }),
   };
-  const identity = { workflow: 'wf-loop-authority', run: 'run-loop-authority' };
+  const requested = { workflow: 'wf-parent-address', run: 'run-loop-authority' };
+  const child = { ...requested, workflow: 'wf-held-child' };
   const savedWorkflow = process.env['OWENLOOP_WORKFLOW'];
   const savedRun = process.env['OWENLOOP_RUN'];
   process.env['OWENLOOP_WORKFLOW'] = 'wf-ambient-leak';
   process.env['OWENLOOP_RUN'] = 'run-ambient-leak';
   try {
-    const execution = await startHub(order('loose-def', 'ignored remote command'));
+    const execution = await startHub(order('loose-def', 'ignored remote command', 'builder', child));
     try {
-      assert.equal(await makeLoop(execution.origin, resolver, undefined, identity).run(), 'submitted');
+      assert.equal(await makeLoop(execution.origin, resolver, undefined, requested).run(), 'submitted');
       const submit = execution.reqs.find((request) => request.verb === 'submit');
       assert.ok(submit !== undefined);
       const receipt = submit.body?.['value'] as CommandReceipt;
       assert.equal(receipt.command, command);
       assert.equal(receipt.exitCode, 0, receipt.outputTail);
-      assert.equal(receipt.outputTail, 'id=wf-loop-authority/run-loop-authority\n');
+      assert.equal(receipt.outputTail, 'id=wf-held-child/run-loop-authority\n');
+      assert.equal(receipt.workflow, child.workflow);
+      assert.equal(submit.body?.['workflow'], requested.workflow);
     } finally {
       execution.server.close();
     }
