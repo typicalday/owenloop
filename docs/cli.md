@@ -802,6 +802,12 @@ The v2 holder cannot fall back to legacy verification. Rework feedback and
 routing require their separate authority migration; this input protocol does
 not authorize them.
 
+After the Service supports the rework projection, operators can set
+`OWENLOOP_NATIVE_REWORK_FEEDBACK=omit-v1` on ordinary agent shifts. The agent
+checks each assignment with the Service before starting. On rework the model
+receives current verified inputs and owed output versions with
+`reworkFeedback: "withheld"`. Review text and the previous output stay private.
+
 Route siblings can be submitted when the Service projects them as owed by the
 current run. An older Service that cannot project a sibling's issued target
 cannot authorize that path through this holder. Collection members use the

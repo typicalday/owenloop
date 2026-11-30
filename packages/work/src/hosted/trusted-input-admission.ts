@@ -46,13 +46,26 @@ export type TrustedInputAdmission = {
   observedAt: number;
   expiresAt: number;
   inputs: TrustedInputWitness[];
+  feedbackOmitted?: true;
 } | { ok: false; reason: string };
+
+export function hasUnsupportedFeedback(order: OrderPacket): boolean {
+  return order.owes.some(owed => owed.reasons.length !== 0 || owed.judgmentRejects !== 0
+    || owed.schemaRejects !== 0 || owed.proof !== undefined || owed.previousValue !== undefined);
+}
+
+export function withoutUnsupportedFeedback(order: OrderPacket): OrderPacket {
+  return { ...order, owes: order.owes.map(({ path, version }) => ({
+    path, ...(version === undefined ? {} : { version }), reasons: [], judgmentRejects: 0, schemaRejects: 0,
+  })) };
+}
 
 export function createTrustedInputV2Admission(args: {
   reader: TrustedReferenceV2Reader;
   instructions: InstructionResolver;
   consumedVerifier: ConsumedVerifier;
   expected: { workflow: string; run: string };
+  omitUnsupportedFeedback?: boolean;
   now?: () => number;
   /** An elapsed clock across remote awaits. */
   elapsedNow?: () => number;
@@ -68,11 +81,17 @@ export function createTrustedInputV2Admission(args: {
     if (!Number.isSafeInteger(started) || privateOrder.run !== args.expected.run) {
       return refused('private-order-out-of-scope');
     }
+    const hasFeedback = hasUnsupportedFeedback(privateOrder);
+    const omitFeedback = args.omitUnsupportedFeedback === true && hasFeedback;
     let response: Awaited<ReturnType<TrustedReferenceV2Reader['read']>>;
-    try { response = await args.reader.read(signal); }
+    try { response = await args.reader.read(signal, omitFeedback ? 'omit-v1' : undefined); }
     catch { signal?.throwIfAborted();return refused('reference-v2-unavailable'); }
     signal?.throwIfAborted();
     if (response.state !== 'available') return refused(`service-${response.state}`);
+    const feedbackOmitted = response.feedback === 'omitted-v1';
+    if (hasFeedback !== feedbackOmitted || (feedbackOmitted && !omitFeedback)) {
+      return refused('private-order-v2-mismatch');
+    }
     const direct = response.order;
     if (response.run !== args.expected.run || direct.run !== args.expected.run
       || response.workflow !== direct.workflow) return refused('private-order-v2-mismatch');
@@ -89,9 +108,7 @@ export function createTrustedInputV2Admission(args: {
 	.map(field => [field, (order as unknown as Record<string, unknown>)[field]])),
       owes: order.owes.map(owed => ({ path: owed.path, version: owed.version ?? null })),
     });
-    if (!equal(dynamic(privateOrder), dynamic(direct))
-      || privateOrder.owes.some(owed => owed.reasons.length !== 0 || owed.judgmentRejects !== 0
-	|| owed.schemaRejects !== 0 || owed.proof !== undefined || owed.previousValue !== undefined)) {
+    if (!equal(dynamic(privateOrder), dynamic(direct))) {
       return refused('private-order-v2-mismatch');
     }
     // Still refuse private fields outside the exact v2 projection. Routing is
@@ -147,11 +164,12 @@ export function createTrustedInputV2Admission(args: {
     }
     signal?.throwIfAborted();
     canonicalWorkflow ??= direct.workflow;
-    return { ok: true, order: privateOrder, step,
-      packetDigest: valueDigestHex(dynamic(direct)),
-      stablePacketDigest: valueDigestHex({ ...dynamic(direct), owes: direct.owes.map(owed => ({ path: owed.path })) }),
+    const feedback = response.feedback ?? null;
+    return { ok: true, order: feedbackOmitted ? withoutUnsupportedFeedback(privateOrder) : privateOrder, step,
+      packetDigest: valueDigestHex({ ...dynamic(direct), feedback }),
+      stablePacketDigest: valueDigestHex({ ...dynamic(direct), feedback, owes: direct.owes.map(owed => ({ path: owed.path })) }),
       witnessDigest: bound.witnessDigest,
       observedAt: started, expiresAt: started + MAX_OBSERVATION_MS,
-      inputs: response.inputs };
+      inputs: response.inputs, ...(feedbackOmitted ? { feedbackOmitted: true } : {}) };
   } };
 }

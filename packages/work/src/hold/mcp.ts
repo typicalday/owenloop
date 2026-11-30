@@ -54,7 +54,7 @@ import { readContainedFile } from '../contained-path.ts';
 import { normalizeSubmitValue } from '../submit-value.ts';
 import type { SshProcessAdapter } from '../../../../src/crypto/ssh.ts';
 import type { ConsumedVerifier } from '../consumed-verifier.ts';
-import type { TrustedInputAdmission } from '../hosted/trusted-input-admission.ts';
+import { hasUnsupportedFeedback, type TrustedInputAdmission } from '../hosted/trusted-input-admission.ts';
 import { createHoldLoop, type HoldLoop, type HoldOutcome } from './loop.ts';
 
 export const HOLD_MCP_TOOL_NAMES = ['get_order', 'submit', 'reject', 'ask', 'put_file_artifact'] as const;
@@ -81,6 +81,8 @@ export interface HoldMcpDeps {
     { ok: true; requiresInputWitness?: true } | { ok: false; reason: string }>;
   /** Independent Service v2 admission for held input paths, including present ones. */
   trustedInputV2?: { observe(order: OrderPacket, signal?: AbortSignal): Promise<TrustedInputAdmission> };
+  /** Includes zero-input packets, which otherwise use static compatibility. */
+  requireTrustedInputV2?: boolean;
   /** Only for a private get_order-only mount wrapped by conditional-v1 submit. */
   owedVersionMode?: 'conditional-v1';
   /** B3 holder tag; rides get_order/heartbeat when known. */
@@ -153,7 +155,8 @@ function guessContentType(path: string): string {
  * passed the gate. The full packet stays private for proof construction. In
  * particular, hub-carried static extensions, schema and previousValue do not
  * inherit authenticity from a valid consumes/reasons proof. */
-function orderView(res: GetOrderResponse, inputWitnesses?: Array<{ path: string; version: number; present: boolean }>): unknown {
+function orderView(res: GetOrderResponse, inputWitnesses?: Array<{ path: string; version: number; present: boolean }>,
+  feedbackOmitted?: true): unknown {
   const order = res.order;
   if (order === null) return { workflow: res.workflow, run: res.run, order: null };
   return {
@@ -169,12 +172,15 @@ function orderView(res: GetOrderResponse, inputWitnesses?: Array<{ path: string;
       outputs: order.outputs,
       consumes: order.consumes,
       ...(inputWitnesses === undefined ? {} : { inputWitnesses }),
+      ...(feedbackOmitted ? { reworkFeedback: 'withheld' } : {}),
       owes: order.owes.map((owed) => ({
 	path: owed.path,
 	...(owed.version === undefined ? {} : { version: owed.version }),
-	judgmentRejects: owed.judgmentRejects,
-	schemaRejects: owed.schemaRejects,
-	reasons: owed.reasons,
+	...(feedbackOmitted ? {} : {
+	  judgmentRejects: owed.judgmentRejects,
+	  schemaRejects: owed.schemaRejects,
+	  reasons: owed.reasons,
+	}),
       })),
     },
   };
@@ -198,8 +204,8 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
   // is asynchronous. Keep the unverified response in a private pending slot until
   // a tool call gates it; only a gated response may populate `captured` and reach
   // either the model or submit-proof construction.
-  let v2Required = false;
-  let v2Pin: { packetDigest: string; witnessDigest: string } | undefined;
+  let v2Required = deps.requireTrustedInputV2 === true;
+  let v2Pin: { packetDigest: string; witnessDigest: string; feedbackOmitted?: true } | undefined;
   let inputWitnesses: Array<{ path: string; version: number; present: boolean }> | undefined;
   let firstContact: GetOrderResponse | undefined;
   let captured: GetOrderResponse | undefined;
@@ -316,15 +322,13 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
       ? textResult({ error: 'trusted input v2 refusal: no live order' }, true) : undefined;
     // Normal role wiring supplies the independent reader. Input presence must
     // not select the compatibility gate; a v2 holder never falls back later.
-    // Only empty static zero-input packets retain compatibility. Producer
-    // proofs do not authenticate rejecting actors, counters or prior values;
-    // the normal holder must observe Service's unsupported-feedback refusal.
+    // Only empty static zero-input packets retain compatibility. An ordinary
+    // agent may continue if Service independently witnesses the held order
+    // while omitting unverified feedback.
     // A routing sidecar also leaves the static compatibility branch, even
     // when empty or null. Its presence cannot authorize a legacy write while
     // Service independently refuses routing until its signed protocol is ready.
-    const hasFeedback = res.order.owes.some(owed => owed.reasons.length > 0
-      || owed.judgmentRejects !== 0 || owed.schemaRejects !== 0
-      || owed.proof !== undefined || owed.previousValue !== undefined);
+    const hasFeedback = hasUnsupportedFeedback(res.order);
     v2Required ||= (deps.trustedInputV2 !== undefined && (res.order.inputs.length > 0 || hasFeedback))
       || res.order.inputs.some(path => !Object.hasOwn(res.order!.consumes, path))
       || Object.hasOwn(res.order, 'routing');
@@ -360,7 +364,8 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
 	captured = undefined;
 	return textResult({ error: 'trusted input v2 refusal: claim input observation changed' }, true);
       }
-      v2Pin ??= { packetDigest, witnessDigest: observed.witnessDigest };
+      v2Pin ??= { packetDigest, witnessDigest: observed.witnessDigest,
+	...(observed.feedbackOmitted ? { feedbackOmitted: true } : {}) };
       inputWitnesses = observed.inputs.map(({ path, version, present }) => ({ path, version, present }));
       return undefined;
     }
@@ -385,7 +390,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
   }
 
   function gatedView(res: GetOrderResponse, revision: number, witnesses?: Array<{ path: string; version: number; present: boolean }>): ToolResult {
-    const result = textResult(orderView(res, witnesses));
+    const result = textResult(orderView(res, witnesses, v2Pin?.feedbackOmitted));
     gatedResults.set(result, { response: res, revision });
     return result;
   }

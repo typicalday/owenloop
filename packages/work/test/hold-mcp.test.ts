@@ -1260,7 +1260,8 @@ test('put_file_artifact refuses once the hold is terminal', async () => {
 
 // Hermetic input-boundary tests, not deployed workflow acceptance evidence.
 function optionalInputHolder(cfg: { required?: boolean; producer?: boolean; supplied?: boolean;
-  workdir?: string; canonicalChild?: boolean; conditional?: boolean; admissionNow?: () => number; proofHook?: () => Promise<void> } = {}) {
+  workdir?: string; canonicalChild?: boolean; conditional?: boolean; admissionNow?: () => number; proofHook?: () => Promise<void>;
+  omitUnsupportedFeedback?: boolean } = {}) {
   const definition = buildDef({ name: 'optional-input-holder',
     inputs: [{ name: 'optional', seedOwed: cfg.required ?? false }],
     steps: [{ name: 'planner', consumes: ['optional'], produces: ['plan'] }] });
@@ -1280,13 +1281,15 @@ function optionalInputHolder(cfg: { required?: boolean; producer?: boolean; supp
   let unavailable = false;
   let serviceRefused = false;
   const trustedInputV2 = createTrustedInputV2Admission({ expected: { workflow: 'wf1', run: 'run1' },
+    omitUnsupportedFeedback: cfg.omitUnsupportedFeedback,
     ...(cfg.admissionNow ? { now: cfg.admissionNow, elapsedNow: () => 10 } : {}),
-    reader: { async read() {
+    reader: { async read(_signal, feedback) {
       reads++;
       if (unavailable) throw new Error('offline');
       if (serviceRefused) return parseTrustedReferenceV2({ protocol: wire.protocol, state: 'unavailable',
 	workflow: 'wf1', run: wire.run }, { workflow: 'wf1', run: 'run1' });
-      return parseTrustedReferenceV2(wire, { workflow: 'wf1', run: 'run1' });
+      return parseTrustedReferenceV2(JSON.parse(JSON.stringify(wire)),
+      { workflow: 'wf1', run: 'run1' }, feedback);
     } }, instructions: {
       resolveCommand: async () => ({ ok: false, kind: 'unknown-step', reason: 'unused' }),
       resolveStep: async () => ({ ok: true, step: local }),
@@ -1300,6 +1303,7 @@ function optionalInputHolder(cfg: { required?: boolean; producer?: boolean; supp
     } });
   const { hub, calls } = mockHub({ getOrder: response });
   const mount = createHoldMcp(deps(hub, { trustedInputV2, workdir: cfg.workdir ?? process.cwd(),
+    requireTrustedInputV2: cfg.omitUnsupportedFeedback,
     ...(cfg.conditional ? { tools: ['get_order'], owedVersionMode: 'conditional-v1' } : {}),
     // Legacy exact membership refuses this order. The service witness must
     // be consulted; accepting via a softened legacy verifier would fail.
@@ -1512,6 +1516,28 @@ test('ordinary held MCP admits witnessed optional absence and never synthesizes 
   assert.equal(f.calls.filter(call => call.verb === 'submit').length, 1);
 });
 
+test('opt-in native rework exposes current inputs and owed versions while withholding feedback', async () => {
+  const f = optionalInputHolder({ supplied: true, omitUnsupportedFeedback: true });
+  const owed = f.response.order!.owes[0]!;
+  owed.judgmentRejects = 1;
+  owed.reasons = [{ text: 'UNVERIFIED_REJECTION', at: 1, action: 'reject', by: 'unsigned-reviewer', kind: 'judgment' }];
+  owed.previousValue = 'UNVERIFIED_PREVIOUS_OUTPUT';
+  const get = tool(f.mount.tools, 'get_order');
+  assert.equal((await get.handler({}, ctx)).isError, true, 'no acknowledged omission');
+  Object.assign(f.wire, { feedback: 'omitted-v1' });
+  const result = await get.handler({}, ctx);
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(parse(result).order.consumes, { optional: 'supplied input' });
+  assert.deepEqual(parse(result).order.owes, [{ path: 'plan', version: 1 }]);
+  assert.equal(parse(result).order.reworkFeedback, 'withheld');
+  assert.doesNotMatch(JSON.stringify(result), /UNVERIFIED|unsigned-reviewer/);
+  const submit = tool(f.mount.tools, 'submit');
+  assert.equal((await submit.handler({ path: 'plan', value: {} }, ctx)).isError, undefined);
+  Object.assign(f.wire, { feedback: undefined });
+  assert.equal((await submit.handler({ path: 'plan', value: {} }, ctx)).isError, true);
+  assert.equal(f.calls.filter(call => call.verb === 'submit').length, 1);
+});
+
 test('required and producer input absence refuse read and every mutation', async () => {
   for (const cfg of [{ required: true }, { producer: true }]) {
     const f = optionalInputHolder(cfg);
@@ -1597,7 +1623,7 @@ test('a claim changing during submit preparation is refused by the final observa
 
 // A producer proof is not rejecting-actor or history authority. Normal holders
 // must consult the existing Service refusal even when the step consumes nothing.
-function zeroInputFeedbackHolder(reason = 'service-unsupported-feedback') {
+function zeroInputFeedbackHolder(reason = 'service-unsupported-feedback', requireTrustedInputV2 = false) {
   const response = defaultOrderResponse();
   response.order = { ...response.order!, inputs: [], consumes: {}, consumedFingerprint: {},
     owes: [{ path: 'pr', version: 1, reasons: [], judgmentRejects: 0, schemaRejects: 0 }] };
@@ -1605,6 +1631,7 @@ function zeroInputFeedbackHolder(reason = 'service-unsupported-feedback') {
   let offline = false;
   const { hub, calls } = mockHub({ getOrder: response });
   const mount = createHoldMcp(deps(hub, {
+    requireTrustedInputV2,
     consumedVerifier: async order => ({ ok: true, order, warnings: [] }),
     trustedInputV2: { async observe() {
       reads++;
@@ -1613,6 +1640,34 @@ function zeroInputFeedbackHolder(reason = 'service-unsupported-feedback') {
   }));
   return { response, mount, hub, calls, reads: () => reads, offline: () => { offline = true; } };
 }
+
+test('opted-in zero-input orders require the independent reader before display or submit', async () => {
+  const f = zeroInputFeedbackHolder('service-unsupported-feedback', true);
+  assert.equal(f.response.order!.owes[0]!.reasons.length, 0);
+  for (const [name, args] of [['get_order', {}], ['submit', { path: 'pr', value: {} }]] as const) {
+    const refused = await tool(f.mount.tools, name).handler(args, ctx);
+    assert.equal(refused.isError, true);
+    assert.match(parse(refused).error, /service-unsupported-feedback/);
+  }
+  assert.equal(f.reads(), 2);
+  assert.equal(f.calls.some(call => call.verb === 'submit'), false);
+});
+
+test('opted-in first contact with no order cannot perform any held mutation', async () => {
+  const f = zeroInputFeedbackHolder('service-unsupported-feedback', true);
+  f.response.order = null;
+  for (const [name, args] of [
+    ['submit', { path: 'pr', value: {} }],
+    ['reject', { path: 'pr', text: 'why' }],
+    ['ask', { path: 'pr', question: 'why' }],
+    ['put_file_artifact', { file: 'package.json' }],
+  ] as const) {
+    const refused = await tool(f.mount.tools, name).handler(args, ctx);
+    assert.equal(refused.isError, true);
+    assert.match(parse(refused).error, /no live order/);
+  }
+  assert.equal(f.calls.some(call => call.verb !== 'get_order'), false);
+});
 
 test('normal zero-input feedback cannot enter the static compatibility path', async () => {
   for (const field of ['reasons', 'judgmentRejects', 'schemaRejects', 'proof', 'previousValue'] as const) {
