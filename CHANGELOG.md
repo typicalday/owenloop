@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.49](https://github.com/typicalday/owenloop/compare/v0.5.48...v0.5.49) (2026-12-01)
+
+
+### Bug Fixes
+
+* expose single-workflow Shift scope ([#417](https://github.com/typicalday/owenloop/issues/417)) ([338ed84](https://github.com/typicalday/owenloop/commit/338ed8425b5e3174eeb88e9c549021ef8bb57d4c))
+
 ## [0.5.48](https://github.com/typicalday/owenloop/compare/v0.5.47...v0.5.48) (2026-11-30)
 
 
