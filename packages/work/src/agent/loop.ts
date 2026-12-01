@@ -76,7 +76,7 @@ import type {
   HarnessSessionRef,
   StartArgs,
 } from '../harness/contract.ts';
-import { HarnessTurnError, isHarnessTurnError, isResumeUnavailable } from '../harness/contract.ts';
+import { HarnessStreamDisconnectedError, HarnessTurnError, isHarnessTurnError, isResumeUnavailable } from '../harness/contract.ts';
 import { preflightStepPermissions } from '../harness/permissions.ts';
 import {
   orderId,
@@ -619,10 +619,27 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     ...(opts.failureWindowMs !== undefined ? { failureWindowMs: opts.failureWindowMs } : {}),
   });
 
-  async function confirmWhileHeld(activeLease: Promise<LeaseOutcome>) {
+  type LeaseEnded = { t: 'lease'; o: LeaseOutcome };
+
+  async function raceHeld<T>(work: Promise<T>, activeLease: Promise<LeaseOutcome>): Promise<T | LeaseEnded> {
+    const signal = nativeAdmissionAbort.signal;
+    let abort: (() => void) | undefined;
+    const ended = new Promise<LeaseEnded>((resolve, reject) => {
+      abort = () => { void activeLease.then(o => resolve({ t: 'lease', o }), reject); };
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    });
+    try {
+      return await Promise.race([work, ended]);
+    } finally {
+      if (abort !== undefined) signal.removeEventListener('abort', abort);
+    }
+  }
+
+  async function confirmWhileHeld(activeLease: Promise<LeaseOutcome>, graceMs = opts.submitGraceMs ?? DEFAULT_SUBMIT_GRACE_MS) {
     const confirmation = new AbortController();
     try {
-      return await Promise.race([
+      return await raceHeld(
 	confirmOutcome({
 	  hub,
 	  workflow,
@@ -632,14 +649,14 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	  now: opts.now,
 	  err: opts.err,
 	  intervalMs: opts.confirmIntervalMs ?? DEFAULT_CONFIRM_INTERVAL_MS,
-	  graceMs: opts.submitGraceMs ?? DEFAULT_SUBMIT_GRACE_MS,
+	  graceMs,
 	  signal: confirmation.signal,
 	  cancelled: () => signalled || leaseSettled,
 	}).then(async v => v === 'cancelled'
 	  ? { t: 'lease' as const, o: await activeLease }
 	  : { t: 'confirm' as const, v }),
-	activeLease.then(o => ({ t: 'lease' as const, o })),
-      ]);
+	activeLease,
+      );
     } finally {
       confirmation.abort();
     }
@@ -899,26 +916,26 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     ]);
     if (first.t === 'lease') return mapNoHold(first.o);
 
-    let packet = first.res.order;
-    if (packet === null || packet.worker === 'command') {
+    const privateOrder = first.res.order;
+    if (privateOrder === null || privateOrder.worker === 'command') {
       opts.err(`owenloop work agent-run: ${order} is not an agent order (misroute) — releasing`);
       return releaseWith('misroute', 'misroute');
     }
 
-    let feedbackOmitted = false;
-    let witnessedInputs = false;
-    if (opts.observeNativeOrder !== undefined) {
+    let packet = privateOrder;
+    let heldWitness: Extract<TrustedInputAdmission, { ok: true }> | undefined;
+    const observeNative = opts.observeNativeOrder;
+    if (observeNative !== undefined) {
       const signal = nativeAdmissionAbort.signal;
       let delay = 500;
       while (!signal.aborted) {
 	let admitted: TrustedInputAdmission;
-	try { admitted = await opts.observeNativeOrder(packet, signal); }
+	try { admitted = await observeNative(privateOrder, signal); }
 	catch { admitted = { ok: false, reason: 'reference-v2-unavailable' }; }
 	if (signal.aborted) break;
 	if (admitted.ok) {
 	  packet = admitted.order;
-	  feedbackOmitted = admitted.feedbackOmitted === true;
-	  witnessedInputs = true;
+	  heldWitness = admitted;
 	  break;
 	}
 	if (!admitted.retryableTransport && !admitted.retryableObservation) {
@@ -933,6 +950,8 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       }
       if (signal.aborted) return mapNoHold(settledLeaseOutcome ?? await leasePromise);
     }
+    const witnessedInputs = heldWitness !== undefined;
+    const feedbackOmitted = heldWitness?.feedbackOmitted === true;
 
     // Consume-side verification is the prompt boundary. Do this before loading
     // or rendering any step brief: `owes[].reasons` is dynamic text supplied by
@@ -1283,6 +1302,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       routing.kind === 'resolved'
         ? { model: routing.model, effort: routing.effort }
         : undefined;
+    const continueAfterDisconnect = active.continueAfterStreamDisconnect?.bind(active);
     const deliverArgs: DeliverArgs = {
       cwd: recordCwd,
       owenloopMcp,
@@ -1290,6 +1310,8 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       approvals,
       ...(resolvedModel ?? {}),
       ...(recoveryEnabled && recoveryPolicy !== undefined ? { recoveryPolicy } : {}),
+      ...(witnessedInputs && continueAfterDisconnect !== undefined && !recoveryEnabled
+	? { streamRecoverySignal: nativeAdmissionAbort.signal } : {}),
     };
     const initialBrief = (): string => {
       const brief = renderBrief(step.brief, spec);
@@ -1313,6 +1335,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       approvals,
       ...(resolvedModel ?? {}),
       ...(recoveryEnabled && recoveryPolicy !== undefined ? { recoveryPolicy } : {}),
+      ...(deliverArgs.streamRecoverySignal === undefined ? {} : { streamRecoverySignal: deliverArgs.streamRecoverySignal }),
     });
 
     if (recoveryEnabled) {
@@ -1776,45 +1799,111 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       }
     }
 
-    const turnDone = chooseTurn();
+    const activeLease = leasePromise;
+    const signal = nativeAdmissionAbort.signal;
+    const resumeMessage = 'The provider connection dropped. Use get_order to confirm the current assignment, then continue in this session. Preserve completed work and avoid repeating any completed action.';
 
-    const raced = await Promise.race([turnDone, leasePromise.then((o) => ({ t: 'lease' as const, o }))]);
-
-    if (raced.t === 'lease') {
-      await teardown();
-      if (raced.o === 'completed') {
-        opts.out(`owenloop work agent-run: ${order} completed mid-turn (the hub reported an outcome)`);
-        record('submitted');
-        return 'submitted';
+    async function continueSession(
+      ref: HarnessSessionRef,
+      resume: NonNullable<HarnessAdapter['continueAfterStreamDisconnect']>,
+    ): Promise<TurnResult> {
+      try {
+	record('active');
+      } catch (error) {
+	await teardown();
+	return { t: 'turn', persistenceFailure: error };
       }
-      record('dead');
-      if (signalled) {
-        opts.err(`owenloop work agent-run: signalled mid-turn — tore the session down, released ${order}`);
-        return 'killed';
+      try {
+	signal.throwIfAborted();
+	await resume(ref, resumeMessage, signal, onEvent);
+	markDelivered();
+	return { t: 'turn' };
+      } catch (failure) {
+	return { t: 'turn', failure };
       }
-      opts.err(`owenloop work agent-run: lease ${raced.o} mid-turn — tore the session down, no outcome observed`);
-      return mapLeaseDuringTurn(raced.o);
     }
 
-    if (raced.persistenceFailure !== undefined) {
-      opts.err(
+    let turnDone = chooseTurn();
+    let disconnectDelay = 500;
+    let confirmed: Awaited<ReturnType<typeof confirmWhileHeld>>;
+    for (;;) {
+      const raced = await raceHeld(turnDone, activeLease);
+
+      if (raced.t === 'lease') {
+	await teardown();
+	if (raced.o === 'completed') {
+	  opts.out(`owenloop work agent-run: ${order} completed mid-turn (the hub reported an outcome)`);
+	  record('submitted');
+	  return 'submitted';
+	}
+	record('dead');
+	if (signalled) {
+	  opts.err(`owenloop work agent-run: signalled mid-turn — tore the session down, released ${order}`);
+	  return 'killed';
+	}
+	opts.err(`owenloop work agent-run: lease ${raced.o} mid-turn — tore the session down, no outcome observed`);
+	return mapLeaseDuringTurn(raced.o);
+      }
+
+      if (raced.persistenceFailure !== undefined) {
+	opts.err(
 	`owenloop work agent-run: durable active-session persistence failed before provider delivery for ${order}: ` +
 	`${errMsg(raced.persistenceFailure)} — releasing`,
-      );
-      return releaseWith('session-store-failed', 'session-store-failed');
-    }
+	);
+	return releaseWith('session-store-failed', 'session-store-failed');
+      }
 
-    // TURN END — NOT task end. Log the failure shape for humans, then confirm.
-    if (raced.failure !== undefined) {
-      rememberHarnessFailure(errMsg(raced.failure));
-      const why = isResumeUnavailable(raced.failure)
-        ? `the harness could not resume the session (${errMsg(raced.failure)})`
-        : errMsg(raced.failure);
-      opts.err(`owenloop work agent-run: the turn failed (${why}) — confirming with the hub before deciding anything`);
-    }
-    record('turn-ended');
+      // TURN END — NOT task end. Log the failure shape for humans, then confirm.
+      if (raced.failure !== undefined) {
+	rememberHarnessFailure(errMsg(raced.failure));
+	const why = isResumeUnavailable(raced.failure)
+	  ? `the harness could not resume the session (${errMsg(raced.failure)})`
+	  : errMsg(raced.failure);
+	opts.err(`owenloop work agent-run: the turn failed (${why}) — confirming with the hub before deciding anything`);
+      }
+      record('turn-ended');
 
-    const confirmed = await confirmWhileHeld(leasePromise);
+      confirmed = await confirmWhileHeld(activeLease);
+      if (confirmed.t === 'confirm' && confirmed.v === 'no-submit'
+	&& raced.failure instanceof HarnessStreamDisconnectedError
+	&& deliverArgs.streamRecoverySignal !== undefined && sessionRef !== undefined
+	&& heldWitness !== undefined && observeNative !== undefined && continueAfterDisconnect !== undefined) {
+	const ref = sessionRef;
+	const witness = heldWitness;
+	let wait = disconnectDelay;
+	while (!signal.aborted) {
+	  opts.err('owenloop work agent-run: provider stream disconnected for ' + order
+	    + '; checking the same held assignment again in ' + String(wait) + 'ms');
+	  try { await opts.sleep(wait, signal); }
+	  catch (error) { if (!signal.aborted) throw error; }
+	  if (signal.aborted) break;
+
+	  confirmed = await confirmWhileHeld(activeLease, 0);
+	  if (confirmed.t !== 'confirm' || confirmed.v !== 'no-submit') break;
+	  let fresh: TrustedInputAdmission;
+	  try { fresh = await observeNative(privateOrder, signal); }
+	  catch { fresh = { ok: false, reason: 'reference-v2-unavailable' }; }
+	  if (signal.aborted) break;
+	  if (!fresh.ok && (fresh.retryableTransport || fresh.retryableObservation)) {
+	    disconnectDelay = Math.min(30_000, disconnectDelay * 2);
+	    wait = Math.min(2_147_483_647, Math.max(disconnectDelay, fresh.retryAfterMs ?? 0));
+	    continue;
+	  }
+	  if (!fresh.ok || fresh.packetDigest !== witness.packetDigest || fresh.witnessDigest !== witness.witnessDigest) {
+	    opts.err('owenloop work agent-run: same-session continuation refused because the trusted order could not be reconfirmed');
+	    await teardown();
+	    record('dead');
+	    return releaseWith('unverified-consumed', 'unverified-consumed');
+	  }
+	  turnDone = continueSession(ref, continueAfterDisconnect);
+	  disconnectDelay = Math.min(30_000, disconnectDelay * 2);
+	  break;
+	}
+	if (signal.aborted) confirmed = { t: 'lease', o: await activeLease };
+	else if (confirmed.t === 'confirm' && confirmed.v === 'no-submit') continue;
+      }
+      break;
+    }
 
     await teardown();
 
