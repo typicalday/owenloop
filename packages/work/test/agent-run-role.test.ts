@@ -470,6 +470,7 @@ beforeEach(() => {
   delete process.env['OWENLOOP_ACCOUNT'];
   delete process.env['OWENLOOP_SHIFT_ID'];
   delete process.env['OWENLOOP_HARNESS_MODULE'];
+  delete process.env['OWENLOOP_NATIVE_REWORK_FEEDBACK'];
   process.env['OWENLOOP_NO_KEYCHAIN'] = '1';
 });
 afterEach(() => {
@@ -1219,6 +1220,44 @@ test('default agent wiring preserves no-template when recovery fails verificatio
     assert.equal(getOrderCalls, 1, 'failed resolution releases without waiting for a confirmation poll');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('an unsupported native reference origin releases only the assigned order', async () => {
+  const contacts: string[] = [];
+  const releases: unknown[] = [];
+  const server = createServer(async (req, res) => {
+    contacts.push(req.url ?? '');
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/get_order') {
+      res.end(JSON.stringify(agentOrder()));
+    } else if (req.url === '/api/release') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      releases.push(JSON.parse(Buffer.concat(chunks).toString()));
+      res.end(JSON.stringify({ text: '' }));
+    } else {
+      res.writeHead(404).end('{}');
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  seedAgentCredential(home, origin, 'fixture-agent-token');
+  process.env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] = 'omit-v1';
+  const adapter = createFakeAdapter({ id: 'fake' });
+  useAdapter(adapter);
+  const errors: string[] = [];
+  try {
+    assert.equal(await roleRun(['wf1/run1', '--origin', origin], {
+      signalHost: fakeSignalHost().host, holderId: 'reference-test',
+      cwd: home, out: () => {}, err: (message) => errors.push(message),
+    }), 1);
+    assert.deepEqual(contacts, ['/api/get_order', '/api/release']);
+    assert.deepEqual(releases, [{ workflow: 'wf1', run: 'run1', reason: 'unverified-consumed' }]);
+    assert.deepEqual(adapter.calls, []);
+    assert.match(errors.join('\n'), /trusted order refusal \(reference-v2-unavailable\)/);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
 
