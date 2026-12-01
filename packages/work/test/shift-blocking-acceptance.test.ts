@@ -181,6 +181,44 @@ function orderPacket() {
   };
 }
 
+test('a Shift started with --workflow polls only that hosted root and reports its scope', async () => {
+  const workflow = 'wf_0123456789abcdef01234567';
+  const { origin, reqs, server } = await startMockHub((verb, body) => {
+    if (verb === 'wake') return { text: '', cursor: 1, changed: true };
+    if (verb === 'whats_next') return { text: '', workflow, orders: [] };
+    return { text: '', ok: true, name: String(body?.['name'] ?? 'shift'), lastSeen: Date.now() };
+  });
+
+  try {
+    const invalidOptions: Array<{ args: string[]; error: RegExp }> = [
+      { args: ['--workflow', 'not-a-workflow'], error: /--workflow expects a hosted workflow ID/ },
+      { args: ['--name', `--workflow=${workflow}`], error: /missing value for --name/ },
+      { args: ['--workflow', workflow, `--workflow=${workflow}`], error: /--workflow may only be supplied once/ },
+    ];
+    for (const { args, error } of invalidOptions) {
+      const bad = await runCli(['shift', 'start', 'crew-root', ...args, '--origin', origin]).result;
+      assert.equal(bad.code, 2);
+      assert.match(bad.stderr, error);
+    }
+    assert.deepEqual(reqs, []);
+
+    shift = spawnShift(['crew-root', `--workflow=${workflow}`, '--origin', origin, '--poll-interval', '25',
+      '--cache-dir', cacheDir, '--state-dir', stateDir], env());
+    await shift.ready;
+    await until(() => requests(reqs, 'whats_next').length >= 1, 'the scoped Shift to poll');
+    const state = await runCli(['shift', 'status', '--state-dir', stateDir]).result;
+    assert.equal(state.code, 0, state.stderr);
+    assert.equal(jsonResult<{ workflow: string }>(state).workflow, workflow);
+    assert.ok(requests(reqs, 'whats_next').every(request => request.body?.['workflow'] === workflow));
+
+    const ended = await runCli(['shift', 'end', '--state-dir', stateDir]).result;
+    assert.equal(ended.code, 0, ended.stderr);
+    assert.equal(await shift.exited, 0);
+  } finally {
+    server.close();
+  }
+});
+
 test('an idle command-only shift parks next, dispatches a granted command, and ends from another terminal', async () => {
   let dispatchEnabled = false;
   let dispatchAt: number | undefined;
