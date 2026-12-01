@@ -80,8 +80,12 @@ export function validFixedWorkdir(step: StepDef, order: OrderPacket, inputNames?
 
 /** The old packet fallback has outputs but no owes; every present path still
  * has to be declared by the local step. Current get_order projects both sets. */
-export function validModelOrderFields(step: StepDef, order: OrderPacket, inputNames?: readonly string[]): boolean {
-  if (order.step !== step.name || !validConsumedPaths(step, order) || !validFixedWorkdir(step, order, inputNames)
+export function validModelOrderFields(
+  step: StepDef, order: OrderPacket, inputNames?: readonly string[], witnessedInputs = false,
+): boolean {
+  // Only callers that have already bound the full v2 input witness may allow absence.
+  const validInputs = witnessedInputs ? validConsumedStructureV2(step, order) : validConsumedPaths(step, order);
+  if (order.step !== step.name || !validInputs || !validFixedWorkdir(step, order, inputNames)
     || !Array.isArray(order.outputs) || !Array.isArray(order.owes)) return false;
   const outputs = order.outputs;
   if (order.owes.some((owed) => owed === null || typeof owed !== 'object'
