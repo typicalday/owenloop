@@ -2385,7 +2385,7 @@ test('opted-in clean zero-input packets still require the independent observatio
   assert.deepEqual(adapter.calls, []);
 });
 
-test('native admission retries transient reads of the same held order with backoff', async () => {
+test('native admission retries expired observations and transient reads of the same held order with backoff', async () => {
   const adapter = createFakeAdapter({ start: { events: [{ kind: 'turn_ended' }] } });
   const first = agentOrder();
   const { hub, calls } = mockHub({ getOrder: [first, agentOrder({ claimed: false, outcome: 'green' })] });
@@ -2399,7 +2399,8 @@ test('native admission retries transient reads of the same held order with backo
     assert.equal(order, first.order);
     assert.equal(signal.aborted, false);
     assert.deepEqual(adapter.calls, []);
-    if (++reads <= 3) return { ok: false, retryableTransport: true, reason: 'reference-v2-unavailable: HTTP 502',
+    if (++reads === 1) return { ok: false, retryableObservation: true, reason: 'observation-expired' };
+    if (reads <= 3) return { ok: false, retryableTransport: true, reason: 'reference-v2-unavailable: HTTP 502',
       ...(reads === 2 ? { retryAfterMs: 4000 } : {}) };
     return { ok: true, order, step: {} as never, packetDigest: 'packet', witnessDigest: 'witness',
       inputs: [], observedAt: 0, expiresAt: 5_000 };
@@ -2409,6 +2410,7 @@ test('native admission retries transient reads of the same held order with backo
   assert.deepEqual(delays, [500, 4000, 2000]);
   assert.equal(verbs(calls).includes('release'), false);
   assert.equal(adapter.calls.filter(call => call.kind === 'start').length, 1);
+  assert.ok(h.errs.some(line => line.includes('observation-expired') && line.includes('retrying in 500ms')));
   assert.ok(h.errs.some(line => line.includes('HTTP 502') && line.includes('retrying in 2000ms')));
 });
 

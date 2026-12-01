@@ -440,6 +440,44 @@ test('v2 admission refuses its wall deadline after local verification even with 
   }
 });
 
+test('a late native judge witness is refused and can only retry with fresh held authority', async () => {
+  const direct = available();
+  const step = { name: 'planner.plan.judges.source-binding', judges: 'plan', produces: [],
+    consumes: [parseConsume('plan')] } as unknown as StepDef;
+  Object.assign(direct.order, { step: step.name, judge: 'plan', inputs: ['plan'],
+    consumes: { plan: 'review target' }, consumedFingerprint: { plan: 1 },
+    owes: [{ path: 'plan', version: 1, reasons: [], judgmentRejects: 0, schemaRejects: 0 }],
+    consumesProof: JSON.stringify({ plan: 'producer-envelope' }) });
+  direct.inputs = [{ path: 'plan', version: 1, present: true, value: 'review target' }];
+  let wall = 1_000;
+  let elapsed = 0;
+  let checks = 0;
+  let leaseClosed = false;
+  const admission = createTrustedInputV2Admission({ expected, omitUnsupportedFeedback: true,
+    now: () => wall, elapsedNow: () => elapsed,
+    reader: { async read() {
+	return leaseClosed ? { protocol: direct.protocol, state: 'unavailable', ...expected } : direct;
+    } },
+    instructions: { resolveCommand: async () => ({ ok: false, kind: 'unknown-step', reason: 'unused' }),
+      resolveStep: async () => ({ ok: true, step }),
+      resolveHostedStep: async () => ({ ok: true, step, declaredInputs: [], callsProducers: {} }) },
+    async consumedVerifier(order) {
+      ++checks;
+      if (checks === 1 || checks === 2) wall += 5_001;
+      if (checks === 2) elapsed += 5_001;
+      return { ok: true, order, warnings: [] };
+    },
+  });
+  assert.deepEqual(await admission.observe(direct.order), { ok: false, reason: 'observation-expired' });
+  assert.deepEqual(await admission.observe(direct.order), {
+    ok: false, reason: 'observation-expired', retryableObservation: true,
+  });
+  assert.equal((await admission.observe(direct.order)).ok, true);
+  leaseClosed = true;
+  assert.deepEqual(await admission.observe(direct.order), { ok: false, reason: 'service-unavailable' });
+  assert.equal(checks, 3);
+});
+
 test('slow native rework takes a fresh witness for the same child and rechecks its proof', async (t) => {
   const cases = {
     unchanged: undefined,
