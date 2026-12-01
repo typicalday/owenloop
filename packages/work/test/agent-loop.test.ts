@@ -2483,6 +2483,79 @@ test('confirmOutcome: a throwing get_order is transient — it keeps polling, it
   assert.ok(errs.some((l) => l.includes('confirm get_order failed') && l.includes('boom')));
 });
 
+test('confirmOutcome: failed reads past the grace wait for an authoritative outcome', async () => {
+  const { hub, calls } = mockHub({
+    getOrder: (n) => n < 3 ? new Error('connection dropped') : agentOrder({ claimed: false, outcome: 'green' }),
+  });
+  const delays: number[] = [];
+  let now = 0;
+  const got = await confirmOutcome({
+    hub,
+    workflow: 'wf1',
+    run: 'run1',
+    holder: HOLDER,
+    async sleep(ms) { delays.push(ms); now += ms; },
+    now: () => now,
+    err: () => undefined,
+    intervalMs: 1,
+    graceMs: 2,
+  });
+  assert.equal(got, 'submitted');
+  assert.equal(calls.length, 4);
+  assert.deepEqual(delays, [1, 2, 4]);
+});
+
+test('confirmOutcome: a pre-grace held read does not decide a result that arrives after grace', async () => {
+  let now = 0;
+  const { hub, calls } = mockHub({
+    getOrder: (n) => {
+      if (n !== 0) return agentOrder({ claimed: false, outcome: 'green' });
+      now = 50; // The first request observes a hold, then is delayed in transport.
+      return agentOrder();
+    },
+  });
+  const got = await confirmOutcome({
+    hub,
+    workflow: 'wf1',
+    run: 'run1',
+    holder: HOLDER,
+    async sleep(ms) { now += ms; },
+    now: () => now,
+    err: () => undefined,
+    intervalMs: 1,
+    graceMs: 2,
+  });
+  assert.equal(got, 'submitted');
+  assert.equal(calls.length, 2);
+});
+
+test('confirmOutcome: aborting backoff does not report no-submit', async () => {
+  const { hub } = mockHub({ getOrder: [new Error('connection dropped')] });
+  const stopped = new AbortController();
+  let markSleeping!: () => void;
+  const sleeping = new Promise<void>(resolve => { markSleeping = resolve; });
+  const outcome = confirmOutcome({
+    hub,
+    workflow: 'wf1',
+    run: 'run1',
+    holder: HOLDER,
+    sleep(_ms, signal) {
+      return new Promise((_resolve, reject) => {
+	  signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+	  markSleeping();
+      });
+    },
+    now: () => 0,
+    err: () => undefined,
+    intervalMs: 1,
+    graceMs: 2,
+    signal: stopped.signal,
+  });
+  await sleeping;
+  stopped.abort();
+  assert.equal(await outcome, 'cancelled');
+});
+
 test('confirmOutcome: cancelled() short-circuits before any hub call', async () => {
   const { hub, calls } = mockHub({ getOrder: [agentOrder()] });
   const got = await confirmOutcome({
@@ -2497,7 +2570,7 @@ test('confirmOutcome: cancelled() short-circuits before any hub call', async () 
     graceMs: 10_000,
     cancelled: () => true,
   });
-  assert.equal(got, 'no-submit');
+  assert.equal(got, 'cancelled');
   assert.deepEqual(calls, []);
 });
 

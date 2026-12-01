@@ -64,7 +64,7 @@ import { createApprovalRequester } from './approvals.ts';
 
 import { createLeaseLoop, type LeaseLoop, type LeaseLoopOptions, type LeaseOutcome } from '../lease/loop.ts';
 import type { HubClient } from '../hub/client.ts';
-import type { ContactHolder, GetOrderResponse, OrderPacket, ResolutionPayload } from '../hub/types.ts';
+import { HubError, type ContactHolder, type GetOrderResponse, type OrderPacket, type ResolutionPayload } from '../hub/types.ts';
 import type { ConsumedVerifier } from '../consumed-verifier.ts';
 import type { TrustedInputAdmission } from '../hosted/trusted-input-admission.ts';
 import type { NormalizedStepSpec } from '../bundle/types.ts';
@@ -258,7 +258,7 @@ export interface AgentRunLoopOptions {
    * existing DIRECTORY, so a path that became a plain file answers false.
    */
   dirExists?: (path: string) => boolean;
-  sleep: (ms: number) => Promise<void>;
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   now: () => number;
   random?: () => number;
   out: (line: string) => void;
@@ -285,24 +285,24 @@ export interface AgentRunLoop {
   stop(reason?: string): void;
 }
 
-/** How the bounded confirm phase ended. */
-export type ConfirmResult = 'submitted' | 'lease-lost' | 'no-submit';
+/** How confirmation ended. */
+export type ConfirmResult = 'submitted' | 'lease-lost' | 'no-submit' | 'cancelled';
 
 export interface ConfirmOptions {
   hub: HubClient;
   workflow: string;
   run: string;
   holder: ContactHolder;
-  sleep: (ms: number) => Promise<void>;
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   now: () => number;
   err: (line: string) => void;
   intervalMs: number;
   graceMs: number;
+  signal?: AbortSignal;
   /**
    * Bail out early. Set once the caller's race is already decided (the lease
-   * loop settled, or a signal arrived), so a pending poll cannot hold the event
-   * loop open for the rest of the grace. The returned value is discarded in
-   * that case.
+   * loop settled, or a signal arrived). A cancelled confirmation defers to
+   * the lease outcome.
    */
   cancelled?: () => boolean;
 }
@@ -483,40 +483,39 @@ export function resolveOrderRouting(
 }
 
 /**
- * Poll `get_order` at `intervalMs` for at most `graceMs`, answering ONE
- * question: did the hub see the agent's `submit`?
- *
- *  - `lease.outcome` present  ⇒ `'submitted'` — the run closed.
- *  - `lease.claimed === false` with no outcome ⇒ `'lease-lost'` — something
- *    else took the run; releasing would be wrong and a submit would race it.
- *  - the grace expires, still claimed, still no outcome ⇒ `'no-submit'`.
- *
- * It calls `hub.getOrder` DIRECTLY rather than poking the lease loop:
- * `LeaseLoop`'s public surface is `{run, stop}` with no probe-now method, and
- * `src/lease/loop.ts` is load-bearing for six existing drills and must stay
- * unchanged. Re-calling `get_order` while already holding the claim is exactly
- * what the lease loop's own heartbeat does, so this adds no new hub semantics.
- *
- * A throwing `get_order` is transient by assumption: it is logged and the poll
- * continues until the grace expires. Nothing here releases; only the caller does.
+ * Give a trailing submit its normal grace period. Return no-submit only
+ * after the Hub confirms the claim is still held past that deadline.
+ * Failed reads back off while the lease remains active.
  */
 export async function confirmOutcome(o: ConfirmOptions): Promise<ConfirmResult> {
   const deadline = o.now() + o.graceMs;
-  for (;;) {
-    if (o.cancelled?.() === true) return 'no-submit';
-    let res: GetOrderResponse | undefined;
+  const cancelled = () => o.signal?.aborted === true || o.cancelled?.() === true;
+  let retryMs = o.intervalMs;
+  while (!cancelled()) {
+    const startedAfterGrace = o.now() >= deadline;
+    let delay = o.intervalMs;
     try {
-      res = await o.hub.getOrder({ workflow: o.workflow, run: o.run, holder: o.holder });
-    } catch (e) {
-      o.err(`owenloop work agent-run: confirm get_order failed: ${errMsg(e)} (retrying within the grace)`);
-    }
-    if (res !== undefined) {
+      const res = await o.hub.getOrder({ workflow: o.workflow, run: o.run, holder: o.holder }, o.signal);
+      if (cancelled()) break;
       if (res.lease.outcome !== undefined) return 'submitted';
       if (res.lease.claimed === false) return 'lease-lost';
+      if (res.lease.claimed !== true) throw new Error('response did not confirm a held claim');
+      if (startedAfterGrace) return 'no-submit';
+      retryMs = o.intervalMs;
+    } catch (error) {
+      if (cancelled()) break;
+      const retryAfter = error instanceof HubError ? error.retryAfterMs ?? 0 : 0;
+      delay = Math.min(2_147_483_647, Math.max(retryMs, retryAfter));
+      retryMs = Math.max(o.intervalMs, Math.min(30_000, retryMs * 2));
+      o.err(`owenloop work agent-run: confirm get_order failed: ${errMsg(error)} (retrying in ${delay}ms)`);
     }
-    if (o.now() >= deadline) return 'no-submit';
-    await o.sleep(o.intervalMs);
+    try {
+      await o.sleep(delay, o.signal);
+    } catch (error) {
+      if (!cancelled()) throw error;
+    }
   }
+  return 'cancelled';
 }
 
 export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
@@ -618,6 +617,32 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     ...(opts.jumpToleranceMs !== undefined ? { jumpToleranceMs: opts.jumpToleranceMs } : {}),
     ...(opts.failureWindowMs !== undefined ? { failureWindowMs: opts.failureWindowMs } : {}),
   });
+
+  async function confirmWhileHeld(activeLease: Promise<LeaseOutcome>) {
+    const confirmation = new AbortController();
+    try {
+      return await Promise.race([
+	confirmOutcome({
+	  hub,
+	  workflow,
+	  run: runId,
+	  holder: opts.holder,
+	  sleep: opts.sleep,
+	  now: opts.now,
+	  err: opts.err,
+	  intervalMs: opts.confirmIntervalMs ?? DEFAULT_CONFIRM_INTERVAL_MS,
+	  graceMs: opts.submitGraceMs ?? DEFAULT_SUBMIT_GRACE_MS,
+	  signal: confirmation.signal,
+	  cancelled: () => signalled || leaseSettled,
+	}).then(async v => v === 'cancelled'
+	  ? { t: 'lease' as const, o: await activeLease }
+	  : { t: 'confirm' as const, v }),
+	activeLease.then(o => ({ t: 'lease' as const, o })),
+      ]);
+    } finally {
+      confirmation.abort();
+    }
+  }
 
   /**
    * Append one session record. `harness`/`token` come from the `started` event's
@@ -1375,7 +1400,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 						return mapped;
 					};
 					const finishConfirmedOutcome = async (
-						outcome: Exclude<Awaited<ReturnType<typeof confirmOutcome>>, 'no-submit'>,
+						outcome: 'submitted' | 'lease-lost',
 					): Promise<AgentRunOutcome> => {
 						if (outcome === 'submitted') {
 							lease.stop('submitted', { release: false });
@@ -1396,21 +1421,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 					};
 					const confirmPhase = async (): Promise<'continue' | AgentRunOutcome> => {
 						if (settledLeaseOutcome !== undefined) return finishLeaseOutcome(settledLeaseOutcome);
-						const confirmed = await Promise.race([
-						confirmOutcome({
-							hub,
-							workflow,
-							run: runId,
-							holder: opts.holder,
-							sleep: opts.sleep,
-							now: opts.now,
-							err: opts.err,
-							intervalMs: opts.confirmIntervalMs ?? DEFAULT_CONFIRM_INTERVAL_MS,
-							graceMs: opts.submitGraceMs ?? DEFAULT_SUBMIT_GRACE_MS,
-							cancelled: () => signalled || leaseSettled,
-						}).then((v) => ({ t: 'confirm' as const, v })),
-						leasePromise!.then((o) => ({ t: 'lease' as const, o })),
-					]);
+						const confirmed = await confirmWhileHeld(leasePromise!);
 						if (confirmed.t === 'lease') return finishLeaseOutcome(confirmed.o);
 						if (confirmed.v !== 'no-submit') return finishConfirmedOutcome(confirmed.v);
 						return 'continue';
@@ -1786,21 +1797,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     }
     record('turn-ended');
 
-    const confirmed = await Promise.race([
-      confirmOutcome({
-        hub,
-        workflow,
-        run: runId,
-        holder: opts.holder,
-        sleep: opts.sleep,
-        now: opts.now,
-        err: opts.err,
-        intervalMs: opts.confirmIntervalMs ?? DEFAULT_CONFIRM_INTERVAL_MS,
-        graceMs: opts.submitGraceMs ?? DEFAULT_SUBMIT_GRACE_MS,
-        cancelled: () => signalled || leaseSettled,
-      }).then((v) => ({ t: 'confirm' as const, v })),
-      leasePromise.then((o) => ({ t: 'lease' as const, o })),
-    ]);
+    const confirmed = await confirmWhileHeld(leasePromise);
 
     await teardown();
 
