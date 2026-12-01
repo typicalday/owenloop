@@ -1527,7 +1527,8 @@ test('tool-free disconnect resumes on the same app-server and ignores the old tu
   const args: StartArgs = { ...deliverArgs(undefined, { cwd: stub.dir }), brief: 'initial task', streamRecoverySignal: signal };
   await assert.rejects(codexAdapter.start(args, () => {}), HarnessStreamDisconnectedError);
   const pid = stub.pid();
-  await codexAdapter.continueAfterStreamDisconnect!(ref, 'continue once', signal, () => {});
+  const resume = await codexAdapter.prepareStreamContinuation!(ref, signal);
+  await resume('continue once', () => {});
   assert.equal(stub.pid(), pid);
   assert.deepEqual(stub.received().map(call => call.method), [
     'initialize', 'initialized', 'thread/start', 'turn/start', 'thread/read', 'thread/read', 'turn/start',
@@ -1540,7 +1541,7 @@ test('a tool recorded in full failed-turn history blocks automatic continuation'
   const signal = new AbortController().signal;
   const args: StartArgs = { ...deliverArgs(undefined, { cwd: stub.dir }), brief: 'initial task', streamRecoverySignal: signal };
   const ref = await codexAdapter.start(args, () => {});
-  await assert.rejects(codexAdapter.continueAfterStreamDisconnect!(ref, 'continue', signal, () => {}), /cannot continue/);
+  await assert.rejects(codexAdapter.prepareStreamContinuation!(ref, signal), /cannot continue/);
   assert.equal(stub.received().filter(call => call.method === 'turn/start').length, 1);
   await codexAdapter.stop(ref);
 });
@@ -1550,7 +1551,7 @@ test('a newer turn in the same thread blocks automatic continuation of an older 
   const signal = new AbortController().signal;
   const args: StartArgs = { ...deliverArgs(undefined, { cwd: stub.dir }), brief: 'initial task', streamRecoverySignal: signal };
   const ref = await codexAdapter.start(args, () => {});
-  await assert.rejects(codexAdapter.continueAfterStreamDisconnect!(ref, 'continue', signal, () => {}), /cannot continue/);
+  await assert.rejects(codexAdapter.prepareStreamContinuation!(ref, signal), /cannot continue/);
   assert.equal(stub.received().filter(call => call.method === 'turn/start').length, 1);
   await codexAdapter.stop(ref);
 });

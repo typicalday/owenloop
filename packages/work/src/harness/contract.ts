@@ -364,6 +364,9 @@ export class HarnessStreamDisconnectedError extends Error {
   }
 }
 
+/** A checked continuation with a synchronous fence immediately before starting. */
+export type PreparedStreamContinuation = (message: string, onEvent: (event: AgentEvent) => void) => Promise<void>;
+
 /** The neutral part of an adapter's opt-in silence recovery configuration. */
 export interface HarnessRecoveryPolicy {
   /** Maximum interval with no raw provider message before a turn is interrupted. */
@@ -474,13 +477,11 @@ export interface HarnessAdapter {
     args: DeliverArgs,
     onEvent: (e: AgentEvent) => void,
   ): Promise<void>;
-  /** Open another turn in the same live process after a confirmed, tool-free disconnect. */
-  continueAfterStreamDisconnect?(
+  /** Read the live turn history before the worker rechecks its authority to continue. */
+  prepareStreamContinuation?(
     ref: HarnessSessionRef,
-    message: string,
     signal: AbortSignal,
-    onEvent: (e: AgentEvent) => void,
-  ): Promise<void>;
+  ): Promise<PreparedStreamContinuation>;
   /** Tear the session down. Idempotent; an already-dead session is not an error. */
   stop(ref: HarnessSessionRef): Promise<void>;
   /**

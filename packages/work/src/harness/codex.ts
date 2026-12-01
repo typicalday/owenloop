@@ -1666,7 +1666,7 @@ export const codexAdapter: HarnessAdapter = {
     await runSessionTurn(ref.token, session, gate, message);
   },
 
-  async continueAfterStreamDisconnect(ref, message, signal, onEvent): Promise<void> {
+  async prepareStreamContinuation(ref, signal) {
     signal.throwIfAborted();
     const session = SESSIONS.get(ref.token);
     const previousGate = session?.mayContinue;
@@ -1677,12 +1677,20 @@ export const codexAdapter: HarnessAdapter = {
     delete session.mayContinue;
     const stillToolFree = await provedToolFree(session, ref.token, previousGate);
     signal.throwIfAborted();
-    if (!stillToolFree || SESSIONS.get(ref.token) !== session || session.gate !== undefined) {
+    if (!stillToolFree) {
       throw new ResumeUnavailableError('the disconnected turn is no longer safe to continue');
     }
-    const gate = createTurnGate(onEvent, signal);
-    session.setTurnGate(gate);
-    await runSessionTurn(ref.token, session, gate, message);
+    let used = false;
+    return async (message, onEvent) => {
+      signal.throwIfAborted();
+      if (used || !previousGate.canContinue() || SESSIONS.get(ref.token) !== session || session.gate !== undefined) {
+	throw new ResumeUnavailableError('the disconnected turn is no longer safe to continue');
+      }
+      used = true;
+      const gate = createTurnGate(onEvent, signal);
+      session.setTurnGate(gate);
+      await runSessionTurn(ref.token, session, gate, message);
+    };
   },
 
   async stop(ref: HarnessSessionRef): Promise<void> {

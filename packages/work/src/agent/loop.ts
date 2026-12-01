@@ -74,6 +74,7 @@ import type {
   HarnessAdapter,
   HarnessRecoveryPolicy,
   HarnessSessionRef,
+  PreparedStreamContinuation,
   StartArgs,
 } from '../harness/contract.ts';
 import { HarnessStreamDisconnectedError, HarnessTurnError, isHarnessTurnError, isResumeUnavailable } from '../harness/contract.ts';
@@ -1302,7 +1303,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       routing.kind === 'resolved'
         ? { model: routing.model, effort: routing.effort }
         : undefined;
-    const continueAfterDisconnect = active.continueAfterStreamDisconnect?.bind(active);
+    const prepareContinuation = active.prepareStreamContinuation?.bind(active);
     const deliverArgs: DeliverArgs = {
       cwd: recordCwd,
       owenloopMcp,
@@ -1310,7 +1311,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       approvals,
       ...(resolvedModel ?? {}),
       ...(recoveryEnabled && recoveryPolicy !== undefined ? { recoveryPolicy } : {}),
-      ...(witnessedInputs && continueAfterDisconnect !== undefined && !recoveryEnabled
+      ...(witnessedInputs && prepareContinuation !== undefined && !recoveryEnabled
 	? { streamRecoverySignal: nativeAdmissionAbort.signal } : {}),
     };
     const initialBrief = (): string => {
@@ -1803,10 +1804,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     const signal = nativeAdmissionAbort.signal;
     const resumeMessage = 'The provider connection dropped. Use get_order to confirm the current assignment, then continue in this session. Preserve completed work and avoid repeating any completed action.';
 
-    async function continueSession(
-      ref: HarnessSessionRef,
-      resume: NonNullable<HarnessAdapter['continueAfterStreamDisconnect']>,
-    ): Promise<TurnResult> {
+    async function continueSession(resume: PreparedStreamContinuation): Promise<TurnResult> {
       try {
 	record('active');
       } catch (error) {
@@ -1815,7 +1813,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       }
       try {
 	signal.throwIfAborted();
-	await resume(ref, resumeMessage, signal, onEvent);
+	await resume(resumeMessage, onEvent);
 	markDelivered();
 	return { t: 'turn' };
       } catch (failure) {
@@ -1867,10 +1865,11 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       if (confirmed.t === 'confirm' && confirmed.v === 'no-submit'
 	&& raced.failure instanceof HarnessStreamDisconnectedError
 	&& deliverArgs.streamRecoverySignal !== undefined && sessionRef !== undefined
-	&& heldWitness !== undefined && observeNative !== undefined && continueAfterDisconnect !== undefined) {
+	&& heldWitness !== undefined && observeNative !== undefined && prepareContinuation !== undefined) {
 	const ref = sessionRef;
 	const witness = heldWitness;
 	let wait = disconnectDelay;
+	let resume: PreparedStreamContinuation | undefined;
 	while (!signal.aborted) {
 	  opts.err('owenloop work agent-run: provider stream disconnected for ' + order
 	    + '; checking the same held assignment again in ' + String(wait) + 'ms');
@@ -1878,6 +1877,17 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	  catch (error) { if (!signal.aborted) throw error; }
 	  if (signal.aborted) break;
 
+	  // The adapter may need to read history. Complete that read before
+	  // collecting the confirmation and short-lived proof for this dispatch.
+	  try { resume ??= await prepareContinuation(ref, signal); }
+	  catch {
+	    if (!signal.aborted) {
+	      opts.err('owenloop work agent-run: original provider session could not be prepared for continuation');
+	      confirmed = await confirmWhileHeld(activeLease, 0);
+	    }
+	    break;
+	  }
+	  if (signal.aborted) break;
 	  confirmed = await confirmWhileHeld(activeLease, 0);
 	  if (confirmed.t !== 'confirm' || confirmed.v !== 'no-submit') break;
 	  let fresh: TrustedInputAdmission;
@@ -1889,18 +1899,19 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	    wait = Math.min(2_147_483_647, Math.max(disconnectDelay, fresh.retryAfterMs ?? 0));
 	    continue;
 	  }
-	  if (!fresh.ok || fresh.packetDigest !== witness.packetDigest || fresh.witnessDigest !== witness.witnessDigest) {
+	  if (!fresh.ok || fresh.expiresAt <= opts.now()
+	    || fresh.packetDigest !== witness.packetDigest || fresh.witnessDigest !== witness.witnessDigest) {
 	    opts.err('owenloop work agent-run: same-session continuation refused because the trusted order could not be reconfirmed');
 	    await teardown();
 	    record('dead');
 	    return releaseWith('unverified-consumed', 'unverified-consumed');
 	  }
-	  turnDone = continueSession(ref, continueAfterDisconnect);
+	  turnDone = continueSession(resume);
 	  disconnectDelay = Math.min(30_000, disconnectDelay * 2);
 	  break;
 	}
 	if (signal.aborted) confirmed = { t: 'lease', o: await activeLease };
-	else if (confirmed.t === 'confirm' && confirmed.v === 'no-submit') continue;
+	else if (resume !== undefined && confirmed.t === 'confirm' && confirmed.v === 'no-submit') continue;
       }
       break;
     }

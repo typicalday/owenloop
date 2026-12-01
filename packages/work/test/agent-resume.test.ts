@@ -633,12 +633,14 @@ test('native disconnects keep the exact held assignment and thread across expone
       throw new HarnessStreamDisconnectedError();
     },
     async deliver() { assert.fail('ordinary deliver would replace the live holder'); },
-    async continueAfterStreamDisconnect(target, message, signal) {
+    async prepareStreamContinuation(target, signal) {
       assert.deepEqual(target, ref);
       assert.equal(signal.aborted, false);
-      assert.match(message, /get_order/);
-      assert.doesNotMatch(message, /# brief|the null check/);
-      if (++continuations === 1) throw new HarnessStreamDisconnectedError();
+      return async (message) => {
+	assert.match(message, /get_order/);
+	assert.doesNotMatch(message, /# brief|the null check/);
+	if (++continuations === 1) throw new HarnessStreamDisconnectedError();
+      };
     },
     async stop() {},
   };
@@ -660,6 +662,38 @@ test('native disconnects keep the exact held assignment and thread across expone
   assert.equal(observations, 3);
   assert.match(ran.errs.join('\n'), /again in 500ms[\s\S]*again in 1000ms/);
   assert.deepEqual(new Set(ran.records.map(row => row.token)), new Set([ref.token]));
+});
+
+test('a changed order while loading provider history blocks continuation', async () => {
+  const ref: HarnessSessionRef = { harness: 'fake', token: 'same-native-thread' };
+  const held = rejectedOrder({ reasons: [] });
+  let packetDigest = 'original';
+  let providerTurns = 0;
+  const adapter: HarnessAdapter = {
+    id: 'fake', resumeTier: 'native-token', preflight: () => [],
+    async start(_args, onEvent) {
+      onEvent({ kind: 'started', ref });
+      throw new HarnessStreamDisconnectedError();
+    },
+    async deliver() { assert.fail('ordinary deliver would replace the live holder'); },
+    async prepareStreamContinuation() {
+      await macrotaskSleep();
+      packetDigest = 'changed';
+      return async () => { providerTurns++; };
+    },
+    async stop() {},
+  };
+  const ran = await runLoop({
+    adapter,
+    prev: null,
+    responses: [held],
+    observeNativeOrder: async (order) => ({
+      ok: true, order, step: {} as import('../src/exec/instructions.ts').ResolvedHostedStep,
+      packetDigest, witnessDigest: 'same-inputs', observedAt: 1, expiresAt: 5_001, inputs: [],
+    }),
+  });
+  assert.equal(ran.outcome, 'unverified-consumed');
+  assert.equal(providerTurns, 0);
 });
 
 // ---- the watermark may never run ahead of the delivery -----------------------
