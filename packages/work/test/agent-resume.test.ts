@@ -182,6 +182,8 @@ interface RunOpts {
   resumeTier?: ResumeTier;
   permissions?: StepPermissions;
   observeNativeOrder?: AgentRunLoopOptions['observeNativeOrder'];
+  onSessionRecord?: (record: SessionRecord) => void;
+  now?: () => number;
   /** The loop's own run id. Must match the offered packet's run. */
   run?: string;
   /**
@@ -232,6 +234,7 @@ async function runLoop(o: RunOpts = {}): Promise<Ran> {
     ...(o.observeNativeOrder === undefined ? {} : { observeNativeOrder: o.observeNativeOrder }),
     appendSession: (rec) => {
       records.push(rec);
+      o.onSessionRecord?.(rec);
       if (o.store !== undefined) appendSession(o.store, rec);
     },
     nextAttempt: (task) => {
@@ -247,7 +250,7 @@ async function runLoop(o: RunOpts = {}): Promise<Ran> {
           : o.prev,
     dirExists: o.dirExists ?? ((): boolean => true),
     sleep: macrotaskSleep,
-    now: () => 1_000,
+    now: o.now ?? (() => 1_000),
     out: (l) => outs.push(l),
     err: (l) => errs.push(l),
     heartbeatIntervalMs: 60_000,
@@ -624,6 +627,8 @@ test('native disconnects keep the exact held assignment and thread across expone
   let observations = 0;
   let starts = 0;
   let continuations = 0;
+  let time = 1_000;
+  let expiresAt = 0;
   const adapter: HarnessAdapter = {
     id: 'fake', resumeTier: 'native-token', preflight: () => [],
     async start(args, onEvent) {
@@ -639,6 +644,7 @@ test('native disconnects keep the exact held assignment and thread across expone
       return async (message) => {
 	assert.match(message, /get_order/);
 	assert.doesNotMatch(message, /# brief|the null check/);
+	assert.ok(time < expiresAt, 'a slow journal write must happen before observing the fresh witness');
 	if (++continuations === 1) throw new HarnessStreamDisconnectedError();
       };
     },
@@ -648,11 +654,16 @@ test('native disconnects keep the exact held assignment and thread across expone
     adapter,
     prev: null,
     responses: [held, held, held, held, held, rejectedOrder({ claimed: false, outcome: 'green' })],
+    now: () => time,
+    onSessionRecord: (record) => {
+      if (record.status === 'active' && record.updatedAt === time) time += 6_000;
+    },
     observeNativeOrder: async (order) => {
       observations++;
+      expiresAt = time + 5_000;
       return {
 	ok: true, order, step: {} as import('../src/exec/instructions.ts').ResolvedHostedStep,
-	packetDigest: 'same-packet', witnessDigest: 'same-inputs', observedAt: 1, expiresAt: 5_001, inputs: [],
+	packetDigest: 'same-packet', witnessDigest: 'same-inputs', observedAt: time, expiresAt, inputs: [],
       };
     },
   });

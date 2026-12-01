@@ -1806,12 +1806,6 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 
     async function continueSession(resume: PreparedStreamContinuation): Promise<TurnResult> {
       try {
-	record('active');
-      } catch (error) {
-	await teardown();
-	return { t: 'turn', persistenceFailure: error };
-      }
-      try {
 	signal.throwIfAborted();
 	await resume(resumeMessage, onEvent);
 	markDelivered();
@@ -1879,13 +1873,22 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 
 	  // The adapter may need to read history. Complete that read before
 	  // collecting the confirmation and short-lived proof for this dispatch.
-	  try { resume ??= await prepareContinuation(ref, signal); }
-	  catch {
-	    if (!signal.aborted) {
-	      opts.err('owenloop work agent-run: original provider session could not be prepared for continuation');
-	      confirmed = await confirmWhileHeld(activeLease, 0);
+	  if (resume === undefined) {
+	    try { resume = await prepareContinuation(ref, signal); }
+	    catch {
+	      if (!signal.aborted) {
+		opts.err('owenloop work agent-run: original provider session could not be prepared for continuation');
+		confirmed = await confirmWhileHeld(activeLease, 0);
+	      }
+	      break;
 	    }
-	    break;
+	    if (signal.aborted) break;
+	    try { record('active'); }
+	    catch (error) {
+	      opts.err(`owenloop work agent-run: could not persist the active session before continuation: ${errMsg(error)}`);
+	      await teardown();
+	      return releaseWith('session-store-failed', 'session-store-failed');
+	    }
 	  }
 	  if (signal.aborted) break;
 	  confirmed = await confirmWhileHeld(activeLease, 0);
