@@ -136,7 +136,7 @@ export type AgentRunOutcome =
  * harness id, and `StepPermissions`. The loop stays vendor-neutral: it never
  * reaches into a step definition's extension bag, so there is no key to name.
  */
-export type StepLoader = (order: OrderPacket) => Promise<NormalizedStepSpec | null>;
+export type StepLoader = (order: OrderPacket, witnessedInputs: boolean) => Promise<NormalizedStepSpec | null>;
 
 /**
  * The outcome of resolving which adapter hosts this step agent.
@@ -906,6 +906,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     }
 
     let feedbackOmitted = false;
+    let witnessedInputs = false;
     if (opts.observeNativeOrder !== undefined) {
       const signal = nativeAdmissionAbort.signal;
       let delay = 500;
@@ -917,6 +918,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	if (admitted.ok) {
 	  packet = admitted.order;
 	  feedbackOmitted = admitted.feedbackOmitted === true;
+	  witnessedInputs = true;
 	  break;
 	}
 	if (!admitted.retryableTransport) {
@@ -1022,7 +1024,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     // the order lapses back through the hub's pickup window.
     let material: NormalizedStepSpec | null;
     try {
-      material = await opts.loadStep(packet);
+      material = await opts.loadStep(packet, witnessedInputs);
     } catch (e) {
       opts.err(`owenloop work agent-run: loading the step spec for ${order} failed: ${errMsg(e)}`);
       material = null;

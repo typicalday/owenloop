@@ -35,6 +35,7 @@ import type { HubClient } from '../src/hub/client.ts';
 import type { GetOrderResponse } from '../src/hub/types.ts';
 import type { SignalHost } from '../src/roles/signals.ts';
 import type { InstructionResolver } from '../src/exec/instructions.ts';
+import type { TrustedReferenceV2 } from '../src/hosted/trusted-reference-v2.ts';
 import type { StepDef } from '../../../src/types.ts';
 import { resolveOwenloopBin } from '../src/owenloop-bin.ts';
 import { buildDef } from '../../../src/defs.ts';
@@ -1258,6 +1259,46 @@ test('an unsupported native reference origin releases only the assigned order', 
     assert.match(errors.join('\n'), /trusted order refusal \(reference-v2-unavailable\)/);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('native agent starts only after a declared optional input absence is witnessed', async () => {
+  const adapter = createFakeAdapter({ id: 'fake' });
+  useAdapter(adapter);
+  const definition = buildDef({
+    name: DEF,
+    inputs: [{ name: 'optional', seedOwed: false }],
+    steps: [{ name: 'builder', consumes: ['optional'], produces: ['out'],
+      capabilities: ['build'], body: TEMPLATE }],
+  });
+  const local = { ok: true as const, step: definition.steps[0]!, inputNames: ['optional'],
+    declaredInputs: definition.inputs, callsProducers: {} };
+  const instructions: InstructionResolver = {
+    async resolveStep() { return local; },
+    async resolveHostedStep() { return local; },
+    async resolveCommand() { throw new Error('not a command'); },
+  };
+  const response = agentOrder({ defDigest: 'a'.repeat(64), inputs: ['optional'] });
+  const order = response.order!;
+  order.consumedFingerprint = { optional: 1 };
+  order.owes[0]!.version = 1;
+  for (const [mode, reason] of [
+    ['unwitnessed', 'no-template'], ['wrong-version', 'unverified-consumed'], ['verified', undefined],
+  ] as const) {
+    if (mode !== 'unwitnessed') process.env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] = 'omit-v1';
+    const probe = probeHub({ responses: [response, noHold('ok')] });
+    const witness: TrustedReferenceV2 = {
+      protocol: 'trusted-reference-read-v2', state: 'available', workflow: order.workflow, run: order.run,
+      order, inputs: [{ path: 'optional', version: mode === 'wrong-version' ? 2 : 1, present: false }],
+      lease: { claimed: true },
+    };
+    const code = await roleRun(WIRE, {
+      hub: probe.hub, instructions, cwd: home, signalHost: fakeSignalHost().host, out: () => {}, err: () => {},
+      trustedInputV2Reader: { async read() { return witness; } },
+    });
+    assert.equal(code, reason === undefined ? 0 : 1, mode);
+    assert.deepEqual(probe.releases, reason === undefined ? [] : [{ workflow: 'wf1', run: 'run1', reason }]);
+    assert.deepEqual(adapter.calls.map(call => call.kind), reason === undefined ? ['start', 'stop'] : []);
   }
 });
 

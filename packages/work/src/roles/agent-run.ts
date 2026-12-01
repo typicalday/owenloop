@@ -489,7 +489,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   };
 
   /** Resolve the verified step from the local workflow store, never the prepare cache. */
-  const loadStep = async (order: OrderPacket): Promise<NormalizedStepSpec | null> => {
+  const loadStep = async (order: OrderPacket, witnessedInputs: boolean): Promise<NormalizedStepSpec | null> => {
     let resolved;
     try {
       resolved = await instructions.resolveStep(order);
@@ -501,7 +501,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
       err(`owenloop work agent-run: ${resolved.reason}`);
       return null;
     }
-    if (!validModelOrderFields(resolved.step, order, resolved.inputNames)) {
+    if (!validModelOrderFields(resolved.step, order, resolved.inputNames, witnessedInputs)) {
       err('owenloop work agent-run: model order refusal: fields differ from local definition');
       return null;
     }
