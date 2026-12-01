@@ -43,6 +43,7 @@ export interface ShiftDaemonOptions {
   now: () => number;
   startedAt: number;
   shiftId?: string;
+  workflow?: string;
   err: (line: string) => void;
   /**
    * Called with each already-stamped event this daemon SYNTHESIZES rather than
@@ -351,6 +352,7 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
     const shift = opts.loop.getShift();
     return {
       name: shift.name,
+      ...(opts.workflow !== undefined ? { workflow: opts.workflow } : {}),
       serve_crews: shift.serveCrews,
       ...capacity(),
       agent_ceiling: opts.loop.agentCeiling(),

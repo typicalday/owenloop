@@ -33,7 +33,7 @@ function usage(): void {
     'usage: owenloop shift start <crew...> [--all] [--serve-commands] [--origin <url>] [--as <account>] [--name <n>]\n' +
       '                              [--cap <n>] [--max-agents <n>] [--exec-reserve <n>] [--local-queue-hold <ms>] [--poll-interval <ms>] [--once]\n' +
       '                              [--cache-dir <p>] [--state-dir <p>]\n' +
-      '                              [--log-dir <p>] [--log-max-age <ms>]\n' +
+      '                              [--workflow <id>] [--log-dir <p>] [--log-max-age <ms>]\n' +
       '                              [--work-root <dir>]...   restrict this shift to these directories\n' +
       '       owenloop shift next [--wait <seconds>] [--state-dir <p>]\n' +
       '       owenloop shift status [--state-dir <p>]\n' +
@@ -53,7 +53,7 @@ function parseStartArgs(args: string[]): StartArgs {
   const parsed: StartArgs = { crews: [] };
   const valueFlags = new Set([
     '--origin', '--as', '--name', '--cap', '--max-agents', '--exec-reserve', '--local-queue-hold', '--poll-interval',
-    '--cache-dir', '--state-dir', '--log-dir', '--log-max-age', '--work-root', '--disk-floor',
+    '--cache-dir', '--state-dir', '--log-dir', '--log-max-age', '--work-root', '--disk-floor', '--workflow',
   ]);
   for (let i = 0; i < args.length; i++) {
     const raw = args[i]!;
@@ -77,7 +77,13 @@ function parseStartArgs(args: string[]): StartArgs {
       if (value === undefined || value.trim() === '') return { crews: parsed.crews, error: `missing value for ${name}` };
       if (name === '--origin') parsed.origin = value;
       else if (name === '--as') parsed.as = value;
-      else if (name === '--name') {
+      else if (name === '--workflow') {
+	if (parsed.workflow !== undefined) return { crews: parsed.crews, error: '--workflow may only be supplied once' };
+	if (!/^wf_[0-9a-f]{24}$/u.test(value)) {
+	  return { crews: parsed.crews, error: '--workflow expects a hosted workflow ID (wf_ followed by 24 lowercase hexadecimal characters)' };
+	}
+	parsed.workflow = value;
+      } else if (name === '--name') {
         if (value.trim() === '') return { crews: parsed.crews, error: '--name requires a non-empty value' };
         parsed.name = value;
       } else if (name === '--cache-dir') parsed.cacheDir = value;

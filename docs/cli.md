@@ -321,7 +321,7 @@ holds `credentials.json`, `allowed_signers`, `org-root.pub`, `grants/`, and
 owenloop shift start <crew...> [--all] [--serve-commands] [--origin <url>] [--as <account>] [--name <n>]
 [--cap <n>] [--max-agents <n>] [--exec-reserve <n>] [--local-queue-hold <ms>] [--poll-interval <ms>] [--once]
 [--disk-floor <bytes>]
-[--cache-dir <p>] [--state-dir <p>] [--log-dir <p>] [--log-max-age <ms>]
+[--workflow <id>] [--cache-dir <p>] [--state-dir <p>] [--log-dir <p>] [--log-max-age <ms>]
 [--work-root <dir>]...
 ```
 
@@ -342,6 +342,7 @@ one loop sweep and exits instead of keeping the foreground daemon running.
 | `--exec-reserve <n>` | slots inside `--cap` that `agent-run` children may never occupy, so an exec/command order always has room; precedence is flag, then `settings.execReserve`, then `1`. Clamped to `cap - 1`, so a `--cap 1` shift gets no reserve. `0` disables the reserve and lets agents fill the whole cap. This does not raise the total child ceiling — `--cap` still bounds every child. |
 | `--disk-floor <bytes>` | free space the shift requires on the volume holding its work root before it will START another order; precedence is flag, then `settings.diskFloorBytes`, then `1073741824` (1 GiB). A shift below the floor keeps polling and declines new work, writing one `low-disk` record per episode, and resumes by itself when space returns; children already running are left alone. `0` disables the check. This is a floor for starting work, not a promise that a particular step will fit. |
 | `--local-queue-hold <ms>` | how long to retain a claim this shift cannot dispatch before returning it to the hub; precedence is flag, then `settings.localQueueHoldMs`, then `0`. The value is clamped to 90 seconds. `0` means the shift never holds an undispatchable claim locally, so another daemon can be offered it immediately. |
+| `--workflow <id>` | Serve a single hosted root workflow and its children. Existing crew and command permissions still apply. The selected ID appears in `shift status`. |
 | `--poll-interval <ms>` | fixed polling interval. By default, active work is checked every `5000` milliseconds and idle checks back off to one per minute. |
 | `--once` | run one loop sweep and exit; without it, keep the daemon in the foreground |
 | `--cache-dir <p>` | cache root; precedence is flag, then `OWENLOOP_CACHE_DIR`, then `settings.cacheDir`, then `$XDG_CACHE_HOME/owenloop`, then `$HOME/.cache/owenloop` |
