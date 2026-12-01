@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.50](https://github.com/typicalday/owenloop/compare/v0.5.49...v0.5.50) (2026-12-01)
+
+
+### Bug Fixes
+
+* **work:** confirm the lease before reoffering interrupted work ([#419](https://github.com/typicalday/owenloop/issues/419)) ([09c6d53](https://github.com/typicalday/owenloop/commit/09c6d5339f89b30215e5bafd0ffd1b07dc694931))
+
 ## [0.5.49](https://github.com/typicalday/owenloop/compare/v0.5.48...v0.5.49) (2026-12-01)
 
 
