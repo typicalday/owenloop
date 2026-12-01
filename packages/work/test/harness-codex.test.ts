@@ -1414,22 +1414,27 @@ function handle(m) {
     case 'thread/read': {
       const items = [{ type: 'userMessage' }];
       if (spec.mode === 'stream-disconnect-with-tool') items.push({ type: 'mcpToolCall' });
-      send({ id: m.id, result: { thread: { id: THREAD, turns: [
-	{ id: TURN, status: 'failed', itemsView: 'full', items },
-      ] } } });
+      const turns = [{ id: TURN, status: 'failed', itemsView: 'full', items }];
+      if (spec.mode === 'stream-disconnect-advanced') {
+	turns.push({ id: 'later-turn', status: 'completed', itemsView: 'full', items: [{ type: 'mcpToolCall' }] });
+      }
+      send({ id: m.id, result: { thread: { id: THREAD, turns } } });
       return;
     }
     case 'turn/start':
       if (spec.mode.startsWith('stream-disconnect')) {
 	const id = turnCount++ === 0 ? TURN : '33333333-3333-4333-8333-333333333333';
-	send({ id: m.id, result: { turn: { id, status: 'inProgress' } } });
-	send({ method: 'turn/started', params: { threadId: THREAD, turn: { id, status: 'inProgress' } } });
 	const isFirst = id === TURN;
-	if (!isFirst) send({ method: 'turn/completed', params: {
-	  threadId: THREAD, turn: { id: TURN, status: 'failed', error: {
-	    codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
-	  } },
-	} });
+	  if (!isFirst) {
+	    send({ method: 'turn/started', params: { threadId: THREAD, turn: { id: TURN, status: 'inProgress' } } });
+	    send({ method: 'turn/completed', params: {
+	      threadId: THREAD, turn: { id: TURN, status: 'failed', error: {
+		codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+	      } },
+	    } });
+	  }
+	  send({ method: 'turn/started', params: { threadId: THREAD, turn: { id, status: 'inProgress' } } });
+	  send({ id: m.id, result: { turn: { id, status: 'inProgress' } } });
 	const error = isFirst ? {
 	  codexErrorInfo: 'other',
 	  message: 'stream disconnected before completion: Transport error: network error: fixture',
@@ -1525,13 +1530,23 @@ test('tool-free disconnect resumes on the same app-server and ignores the old tu
   await codexAdapter.continueAfterStreamDisconnect!(ref, 'continue once', signal, () => {});
   assert.equal(stub.pid(), pid);
   assert.deepEqual(stub.received().map(call => call.method), [
-    'initialize', 'initialized', 'thread/start', 'turn/start', 'thread/read', 'turn/start',
+    'initialize', 'initialized', 'thread/start', 'turn/start', 'thread/read', 'thread/read', 'turn/start',
   ]);
   await codexAdapter.stop(ref);
 });
 
 test('a tool recorded in full failed-turn history blocks automatic continuation', async (t) => {
   const stub = useStub(t, 'stream-disconnect-with-tool');
+  const signal = new AbortController().signal;
+  const args: StartArgs = { ...deliverArgs(undefined, { cwd: stub.dir }), brief: 'initial task', streamRecoverySignal: signal };
+  const ref = await codexAdapter.start(args, () => {});
+  await assert.rejects(codexAdapter.continueAfterStreamDisconnect!(ref, 'continue', signal, () => {}), /cannot continue/);
+  assert.equal(stub.received().filter(call => call.method === 'turn/start').length, 1);
+  await codexAdapter.stop(ref);
+});
+
+test('a newer turn in the same thread blocks automatic continuation of an older turn', async (t) => {
+  const stub = useStub(t, 'stream-disconnect-advanced');
   const signal = new AbortController().signal;
   const args: StartArgs = { ...deliverArgs(undefined, { cwd: stub.dir }), brief: 'initial task', streamRecoverySignal: signal };
   const ref = await codexAdapter.start(args, () => {});

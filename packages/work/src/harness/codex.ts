@@ -638,13 +638,12 @@ function isProviderStreamDisconnect(params: unknown): boolean {
   const error = asMap(asMap(asMap(params)['turn'])['error']);
   const info = error['codexErrorInfo'];
   const disconnect = asMap(asMap(info)['responseStreamDisconnected']);
-  if (disconnect['httpStatusCode'] === null || disconnect['httpStatusCode'] === 502) return true;
+  if (disconnect['httpStatusCode'] === null) return true;
   // 0.146.0 reports the structured disconnect while reconnecting, but emits
   // "other" with this exact prefix at final exhaustion, also with zero retries.
   const message = str(error['message']);
   return info === 'other' && (message === 'stream disconnected before completion: stream closed before response.completed'
-    || message?.startsWith('stream disconnected before completion: Transport error: network error:') === true
-    || message?.startsWith('unexpected status 502 Bad Gateway:') === true);
+    || message?.startsWith('stream disconnected before completion: Transport error: network error:') === true);
 }
 
 /**
@@ -811,6 +810,7 @@ interface TurnGate {
   /** The last `turn/started` id seen. */
   currentTurnId(): string | undefined;
   bind(threadId: unknown): void;
+  acknowledgeTurn(response: unknown): void;
   disallowContinuation(): void;
   canContinue(): boolean;
   fail(err: Error): void;
@@ -837,6 +837,7 @@ function createTurnGate(onEvent: (e: AgentEvent) => void, recoverySignal?: Abort
   let threadId: string | undefined;
   let settled = false;
   let continuationAllowed = true;
+  const beforeAck: Array<{ method: string; params: unknown }> = [];
 
   const promise = new Promise<void>((resolve, reject) => {
     settle = (err?: Error): void => {
@@ -861,10 +862,20 @@ function createTurnGate(onEvent: (e: AgentEvent) => void, recoverySignal?: Abort
   // The executor above runs synchronously, so `settle` is assigned by here.
   const done = settle as (err?: Error) => void;
 
-  return {
+  const gate: TurnGate = {
     promise,
     currentTurnId: () => turnId,
     bind: (id) => { threadId = str(id); },
+    acknowledgeTurn: (response) => {
+      if (recoverySignal === undefined || recoverySignal.aborted) return;
+      const acknowledged = str(asMap(asMap(response)['turn'])['id']);
+      if (acknowledged === undefined) {
+	done(new Error('app-server did not acknowledge a turn identity'));
+	return;
+      }
+      turnId = acknowledged;
+      for (const { method, params } of beforeAck.splice(0)) gate.onNotification(method, params);
+    },
     disallowContinuation: () => { continuationAllowed = false; },
     canContinue: () => continuationAllowed,
     fail: (err: Error) => done(err),
@@ -873,8 +884,17 @@ function createTurnGate(onEvent: (e: AgentEvent) => void, recoverySignal?: Abort
       if (recoverySignal !== undefined && (method === 'turn/started' || method === 'turn/completed')) {
 	if (threadId === undefined || asMap(params)['threadId'] !== threadId) return;
 	const notifiedTurn = str(asMap(asMap(params)['turn'])['id']);
-	if (notifiedTurn === undefined || (turnId !== undefined && notifiedTurn !== turnId)
-	  || (method === 'turn/completed' && turnId === undefined)) return;
+	if (notifiedTurn === undefined) return;
+	if (settled) {
+	  if (method === 'turn/started' && notifiedTurn !== turnId) continuationAllowed = false;
+	  return;
+	}
+	if (turnId === undefined) {
+	  if (beforeAck.length === 16) done(new Error('too many app-server turn events before acknowledgement'));
+	  else beforeAck.push({ method, params });
+	  return;
+	}
+	if (notifiedTurn !== turnId) return;
       }
       if (method === 'turn/started') {
         turnId = str(asMap(asMap(params)['turn'])['id']);
@@ -918,6 +938,7 @@ function createTurnGate(onEvent: (e: AgentEvent) => void, recoverySignal?: Abort
       done();
     },
   };
+  return gate;
 }
 
 /**
@@ -1362,16 +1383,9 @@ async function runTurn(
   // The RESPONSE acknowledges the turn's creation; it is NOT turn end. Awaiting
   // both means a server that answers late still cannot make us miss the
   // `turn/completed` that already settled the gate.
-  const issued = client.request('turn/start', params, TURN_START_TIMEOUT_MS);
-  try {
-    await Promise.all([issued, gate.promise]);
-  } catch (error) {
-    if (error instanceof HarnessStreamDisconnectedError) {
-      const responseTurn = asMap(asMap(await issued)['turn']);
-      if (responseTurn['id'] !== gate.currentTurnId()) throw new Error('app-server turn identity mismatch');
-    }
-    throw error;
-  }
+  const issued = client.request('turn/start', params, TURN_START_TIMEOUT_MS)
+    .then(response => gate.acknowledgeTurn(response));
+  await Promise.all([issued, gate.promise]);
 }
 
 async function provedToolFree(
@@ -1389,9 +1403,9 @@ async function provedToolFree(
     ));
     const thread = asMap(response['thread']);
     if (thread['id'] !== threadId || !Array.isArray(thread['turns'])) return false;
-    const matches = thread['turns'].map(asMap).filter(turn => turn['id'] === turnId);
-    if (matches.length !== 1) return false;
-    const turn = matches[0]!;
+    const turns = thread['turns'].map(asMap);
+    const turn = turns.at(-1);
+    if (turn?.['id'] !== turnId || turns.slice(0, -1).some(earlier => earlier['id'] === turnId)) return false;
     const items: unknown = turn['items'];
     return gate.canContinue() && session.recoverySignal?.aborted !== true
       && turn['itemsView'] === 'full' && turn['status'] === 'failed'
@@ -1655,11 +1669,17 @@ export const codexAdapter: HarnessAdapter = {
   async continueAfterStreamDisconnect(ref, message, signal, onEvent): Promise<void> {
     signal.throwIfAborted();
     const session = SESSIONS.get(ref.token);
+    const previousGate = session?.mayContinue;
     if (session === undefined || session.recoverySignal !== signal || session.gate !== undefined
-      || session.mayContinue?.canContinue() !== true) {
+      || previousGate?.canContinue() !== true) {
       throw new ResumeUnavailableError('the disconnected turn cannot continue in its original process');
     }
     delete session.mayContinue;
+    const stillToolFree = await provedToolFree(session, ref.token, previousGate);
+    signal.throwIfAborted();
+    if (!stillToolFree || SESSIONS.get(ref.token) !== session || session.gate !== undefined) {
+      throw new ResumeUnavailableError('the disconnected turn is no longer safe to continue');
+    }
     const gate = createTurnGate(onEvent, signal);
     session.setTurnGate(gate);
     await runSessionTurn(ref.token, session, gate, message);
