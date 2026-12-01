@@ -1641,6 +1641,87 @@ function zeroInputFeedbackHolder(reason = 'service-unsupported-feedback', requir
   return { response, mount, hub, calls, reads: () => reads, offline: () => { offline = true; } };
 }
 
+test('native holder retries transient witness reads on the same order before calling submit once', async () => {
+  const response = defaultOrderResponse();
+  const { hub, calls } = mockHub({ getOrder: response });
+  const delays: number[] = [];
+  let reads = 0;
+  const mount = createHoldMcp(deps(hub, {
+    requireTrustedInputV2: true,
+    retryTrustedInputReads: true,
+    sleep: async (ms) => { delays.push(ms); },
+    trustedInputV2: { async observe(order) {
+	assert.equal(order, response.order);
+	assert.equal(calls.some(call => call.verb === 'submit'), false);
+	if (++reads === 1) return { ok: false, reason: 'reference timeout', retryableTransport: true };
+	if (reads === 2) return { ok: false, reason: 'HTTP 503', retryableTransport: true, retryAfterMs: 2_000 };
+	return { ok: true, order, step: {} as never, packetDigest: 'packet', witnessDigest: 'witness',
+	  inputs: [], observedAt: 0, expiresAt: 5_000 };
+    } },
+  }));
+  const result = await tool(mount.tools, 'submit').handler({ path: 'pr', value: {} }, ctx);
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(delays, [500, 2_000]);
+  assert.equal(reads, 4, 'one successful retry and a separate final witness before the write');
+  assert.equal(calls.filter(call => call.verb === 'submit').length, 1);
+});
+
+test('cancelling a native holder request in witness backoff prevents another read or submit', async () => {
+  const { hub, calls } = mockHub({ getOrder: defaultOrderResponse() });
+  const pause = deferredWitness();
+  let reads = 0;
+  let cancelled = false;
+  let cancel = () => {};
+  const callContext: ToolCallContext = { get cancelled() { return cancelled; },
+    onCancel(callback) { cancel = callback; }, sendProgress: () => {} };
+  const mount = createHoldMcp(deps(hub, {
+    requireTrustedInputV2: true,
+    retryTrustedInputReads: true,
+    sleep: () => pause.wait(),
+    trustedInputV2: { async observe() {
+	reads++;
+	return { ok: false, reason: 'reference timeout', retryableTransport: true };
+    } },
+  }));
+  const pending = tool(mount.tools, 'submit').handler({ path: 'pr', value: {} }, callContext);
+  await pause.paused;
+  cancelled = true;
+  cancel();
+  pause.release();
+  const result = await pending;
+  assert.match(parse(result).error, /call-cancelled/);
+  assert.equal(reads, 1);
+  assert.equal(calls.some(call => call.verb === 'submit'), false);
+});
+
+test('stopping the native holder interrupts its witness backoff immediately', async () => {
+  const { hub, calls } = mockHub({ getOrder: defaultOrderResponse() });
+  const pause = deferredWitness();
+  let waitSignal: AbortSignal | undefined;
+  let reads = 0;
+  const mount = createHoldMcp(deps(hub, {
+    requireTrustedInputV2: true,
+    retryTrustedInputReads: true,
+    sleep: async (_ms, signal) => {
+      waitSignal = signal;
+      await pause.wait();
+      signal?.throwIfAborted();
+    },
+    trustedInputV2: { async observe() {
+	reads++;
+	return { ok: false, reason: 'reference timeout', retryableTransport: true };
+    } },
+  }));
+  const pending = tool(mount.tools, 'submit').handler({ path: 'pr', value: {} }, ctx);
+  await pause.paused;
+  mount.loop.stop('fixture stopped', { release: false });
+  assert.equal(waitSignal?.aborted, true);
+  pause.release();
+  assert.match(parse(await pending).error, /order no longer held/);
+  assert.equal(reads, 1);
+  assert.equal(calls.some(call => call.verb === 'submit'), false);
+});
+
 test('opted-in zero-input orders require the independent reader before display or submit', async () => {
   const f = zeroInputFeedbackHolder('service-unsupported-feedback', true);
   assert.equal(f.response.order!.owes[0]!.reasons.length, 0);

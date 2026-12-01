@@ -83,11 +83,13 @@ export interface HoldMcpDeps {
   trustedInputV2?: { observe(order: OrderPacket, signal?: AbortSignal): Promise<TrustedInputAdmission> };
   /** Includes zero-input packets, which otherwise use static compatibility. */
   requireTrustedInputV2?: boolean;
+  /** Let a native model tool reread a transiently unavailable witness for its held order. */
+  retryTrustedInputReads?: boolean;
   /** Only for a private get_order-only mount wrapped by conditional-v1 submit. */
   owedVersionMode?: 'conditional-v1';
   /** B3 holder tag; rides get_order/heartbeat when known. */
   holder?: ContactHolder;
-  sleep: (ms: number) => Promise<void>;
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   now: () => number;
   /** Diagnostics sink — stderr (stdout is the MCP transport). */
   err: (line: string) => void;
@@ -216,6 +218,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
   let canonicalWorkflow: string | undefined;
   let firstContactIdentityRefusal: ToolResult | undefined;
   let stopping = false;
+  const retryLifetime = new AbortController();
   // Set the moment the lease loop's run() settles (lease-lost, completed,
   // released, …): from then on this mount no longer holds the order, so BOTH
   // registered tools fast-fail with isError and never touch the hub again (plan section 4
@@ -246,14 +249,19 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
   // when run() settles, so the tool guards see it without the role's help.
   const loop: HoldLoop = {
     run: async () => {
-      const outcome = await inner.run();
-      terminal = outcome;
-      return outcome;
+      try {
+	const outcome = await inner.run();
+	terminal = outcome;
+	return outcome;
+      } finally {
+	retryLifetime.abort();
+      }
     },
     stop: (reason?: string, stopOpts?: StopOptions) => {
       // A closing submit or signal must revoke the model-facing packet before
       // the asynchronous lease loop has finished settling.
       stopping = true;
+      retryLifetime.abort();
       inner.stop(reason, stopOpts);
     },
   };
@@ -300,16 +308,22 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
   async function gate(res: GetOrderResponse, requestRevision: number, signal?: AbortSignal): Promise<ToolResult | undefined> {
     const superseded = supersededGuard(requestRevision);
     if (superseded !== undefined) return superseded;
+    const gateSignal = !deps.retryTrustedInputReads ? signal
+      : signal === undefined ? retryLifetime.signal : AbortSignal.any([signal, retryLifetime.signal]);
     try {
-      signal?.throwIfAborted();
-      const refused = await observeGate(res, requestRevision, signal);
-      signal?.throwIfAborted();
+      gateSignal?.throwIfAborted();
+      const refused = await observeGate(res, requestRevision, gateSignal);
+      gateSignal?.throwIfAborted();
       const afterObservation = supersededGuard(requestRevision);
       if (afterObservation !== undefined) return afterObservation;
       if (refused !== undefined) invalidateObservation(requestRevision);
       return refused;
     } catch (error) {
-      if (!signal?.aborted) invalidateObservation(requestRevision);
+      if (!gateSignal?.aborted) invalidateObservation(requestRevision);
+      if (deps.retryTrustedInputReads && retryLifetime.signal.aborted) {
+	const ended = terminalGuard();
+	if (ended !== undefined) return ended;
+      }
       throw error;
     }
   }
@@ -350,14 +364,26 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
     }
     if (v2Required) {
       captured = undefined;
-      if (!deps.trustedInputV2) return textResult({ error: 'trusted input v2 refusal: witness reader unavailable' }, true);
+      const witness = deps.trustedInputV2;
+      if (!witness) return textResult({ error: 'trusted input v2 refusal: witness reader unavailable' }, true);
       let observed: TrustedInputAdmission;
-      try { observed = await deps.trustedInputV2.observe(res.order, signal); }
-      catch { signal?.throwIfAborted();return textResult({ error: 'trusted input v2 refusal: reference unavailable' }, true); }
-      signal?.throwIfAborted();
-      const superseded = supersededGuard(requestRevision);
-      if (superseded !== undefined) return superseded;
-      if (!observed.ok) return textResult({ error: `trusted input v2 refusal: ${observed.reason}` }, true);
+      for (let delay = 500; ; delay = Math.min(delay * 2, 30_000)) {
+	try { observed = await witness.observe(res.order, signal); }
+	catch { signal?.throwIfAborted(); return textResult({ error: 'trusted input v2 refusal: reference unavailable' }, true); }
+	signal?.throwIfAborted();
+	const ended = terminalGuard(requestRevision);
+	if (ended !== undefined) return ended;
+	if (observed.ok) break;
+	if (!deps.retryTrustedInputReads || (!observed.retryableTransport && !observed.retryableObservation)) {
+	  return textResult({ error: `trusted input v2 refusal: ${observed.reason}` }, true);
+	}
+	const wait = Math.min(2_147_483_647, Math.max(delay, observed.retryAfterMs ?? 0));
+	deps.err(`owenloop work hold: trusted order read failed (${observed.reason}); retrying in ${wait}ms`);
+	await deps.sleep(wait, signal);
+	signal?.throwIfAborted();
+	const stopped = terminalGuard(requestRevision);
+	if (stopped !== undefined) return stopped;
+      }
       const packetDigest = deps.owedVersionMode ? observed.stablePacketDigest : observed.packetDigest;
       if (packetDigest === undefined) return textResult({ error: 'trusted input v2 refusal: stable claim binding unavailable' }, true);
       if (v2Pin && (v2Pin.packetDigest !== packetDigest || v2Pin.witnessDigest !== observed.witnessDigest)) {

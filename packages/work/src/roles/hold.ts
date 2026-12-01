@@ -48,6 +48,7 @@
  * in `src/usage.ts`.
  */
 import { hostname } from 'node:os';
+import { setTimeout as sleepFor } from 'node:timers/promises';
 
 import { createHubClient, type HubClient } from '../hub/client.ts';
 import { resolveBearer } from '../credentials/resolve.ts';
@@ -467,11 +468,12 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
       env,
       consumedVerifier,
       requireTrustedInputV2: nativeRework,
+      retryTrustedInputReads: nativeRework && parsed.neverRelease === true,
       ...(parsed.verifiedHosted ? { owedVersionMode: 'conditional-v1' as const } : {}),
       ...(!parsed.verifiedHosted || deps.hostedAdapter === undefined
 	|| deps.hostedAdapter.referenceProtocol === 'trusted-reference-read-v2' ? { trustedInputV2 } : {}),
       modelOrderVerifier,
-      sleep: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+      sleep: (ms, signal) => sleepFor(ms, undefined, { signal }),
       now: () => Date.now(),
       err,
       holder,
