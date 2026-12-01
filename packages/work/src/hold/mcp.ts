@@ -214,6 +214,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
   // A newer failed observation invalidates requests already awaiting an older
   // witness. Their late completion cannot restore model data or write authority.
   let refusalRevision = 0;
+  let observationLifetime = new AbortController();
   const gatedResults = new WeakMap<ToolResult, { response: GetOrderResponse; revision: number }>();
   let canonicalWorkflow: string | undefined;
   let firstContactIdentityRefusal: ToolResult | undefined;
@@ -238,7 +239,11 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
       firstContact = res;
       // The lease loop may contact the hub after a tool's direct read. Keep
       // that second canonical identity from silently replacing the first.
-      firstContactIdentityRefusal ??= identityGuard(res);
+      const refusal = identityGuard(res);
+      if (firstContactIdentityRefusal === undefined && refusal !== undefined) {
+	firstContactIdentityRefusal = refusal;
+	invalidateObservation(refusalRevision);
+      }
     },
     ...(deps.holder !== undefined ? { holder: deps.holder } : {}),
     ...(deps.heartbeatIntervalMs !== undefined ? { heartbeatIntervalMs: deps.heartbeatIntervalMs } : {}),
@@ -274,6 +279,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
     // Cancellation is scoped to this request, not a witness-loss event. It
     // fences work that has not been sent without invalidating sibling calls.
     if (callContext?.cancelled) return textResult({ error: 'call-cancelled' }, true);
+    if (firstContactIdentityRefusal !== undefined) return firstContactIdentityRefusal;
     return requestRevision === undefined ? undefined : supersededGuard(requestRevision);
   }
 
@@ -286,6 +292,8 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
     // An already-superseded completion cannot erase a later verified packet.
     if (requestRevision !== refusalRevision) return;
     refusalRevision++;
+    observationLifetime.abort();
+    observationLifetime = new AbortController();
     captured = undefined;
   }
 
@@ -308,8 +316,9 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
   async function gate(res: GetOrderResponse, requestRevision: number, signal?: AbortSignal): Promise<ToolResult | undefined> {
     const superseded = supersededGuard(requestRevision);
     if (superseded !== undefined) return superseded;
-    const gateSignal = !deps.retryTrustedInputReads ? signal
-      : signal === undefined ? retryLifetime.signal : AbortSignal.any([signal, retryLifetime.signal]);
+    const gateSignal = deps.retryTrustedInputReads
+      ? AbortSignal.any([retryLifetime.signal, observationLifetime.signal, ...(signal === undefined ? [] : [signal])])
+      : signal;
     try {
       gateSignal?.throwIfAborted();
       const refused = await observeGate(res, requestRevision, gateSignal);
@@ -320,8 +329,8 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
       return refused;
     } catch (error) {
       if (!gateSignal?.aborted) invalidateObservation(requestRevision);
-      if (deps.retryTrustedInputReads && retryLifetime.signal.aborted) {
-	const ended = terminalGuard();
+      else if (deps.retryTrustedInputReads && !signal?.aborted) {
+	const ended = terminalGuard(requestRevision);
 	if (ended !== undefined) return ended;
       }
       throw error;

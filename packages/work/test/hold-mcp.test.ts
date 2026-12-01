@@ -1722,6 +1722,43 @@ test('stopping the native holder interrupts its witness backoff immediately', as
   assert.equal(calls.some(call => call.verb === 'submit'), false);
 });
 
+test('conflicting first contact aborts a native ask already waiting to retry its witness', async () => {
+  const first = defaultOrderResponse();
+  first.workflow = first.order!.workflow = 'child-wf';
+  const rebound = defaultOrderResponse();
+  rebound.workflow = rebound.order!.workflow = 'unrelated-wf';
+  const { hub, calls } = mockHub({ getOrder: [first, rebound] });
+  const pause = deferredWitness();
+  let waitSignal: AbortSignal | undefined;
+  let reads = 0;
+  const mount = createHoldMcp(deps(hub, {
+    requireTrustedInputV2: true,
+    retryTrustedInputReads: true,
+    sleep: async (_ms, signal) => {
+	if (signal === undefined) return new Promise<void>(() => {});
+	waitSignal = signal;
+	await pause.wait();
+	signal.throwIfAborted();
+    },
+    trustedInputV2: { async observe(order) {
+	assert.equal(order, first.order);
+	reads++;
+	return { ok: false, reason: 'reference timeout', retryableTransport: true };
+    } },
+  }));
+  const pending = tool(mount.tools, 'ask').handler({ path: 'pr', question: 'Confirm fixture input?' }, ctx);
+  await pause.paused;
+  const holding = mount.loop.run();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(waitSignal?.aborted, true);
+  pause.release();
+  assert.match(parse(await pending).error, /order identity refusal/);
+  assert.equal(reads, 1);
+  assert.equal(calls.some(call => call.verb === 'ask'), false);
+  mount.loop.stop('test', { release: false });
+  assert.equal(await holding, 'stopped');
+});
+
 test('opted-in zero-input orders require the independent reader before display or submit', async () => {
   const f = zeroInputFeedbackHolder('service-unsupported-feedback', true);
   assert.equal(f.response.order!.owes[0]!.reasons.length, 0);
