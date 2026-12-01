@@ -921,7 +921,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	  witnessedInputs = true;
 	  break;
 	}
-	if (!admitted.retryableTransport) {
+	if (!admitted.retryableTransport && !admitted.retryableObservation) {
 	  opts.err(`owenloop work agent-run: trusted order refusal (${admitted.reason}) — releasing ${order}`);
 	  return releaseWith('unverified-consumed', 'unverified-consumed');
 	}

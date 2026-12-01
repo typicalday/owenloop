@@ -54,7 +54,7 @@ export type TrustedInputAdmission = {
   expiresAt: number;
   inputs: TrustedInputWitness[];
   feedbackOmitted?: true;
-} | { ok: false; reason: string; retryableTransport?: true; retryAfterMs?: number };
+} | { ok: false; reason: string; retryableTransport?: true; retryableObservation?: true; retryAfterMs?: number };
 
 export function hasUnsupportedFeedback(order: OrderPacket): boolean {
   return order.owes.some(owed => owed.reasons.length !== 0 || owed.judgmentRejects !== 0
@@ -171,12 +171,19 @@ export function createTrustedInputV2Admission(args: {
     const duration = observationDuration(started, finished);
     if (duration === undefined) return refused('observation-expired');
     if (duration.wall >= MAX_OBSERVATION_MS || duration.elapsed >= MAX_OBSERVATION_MS) {
+      if (duration.wall < MAX_OBSERVATION_MS || duration.elapsed < MAX_OBSERVATION_MS) {
+	return refused('observation-expired');
+      }
+      // A native judge needs a new, complete observation of the same held
+      // order. It cannot use the quicker renewal below or admit this witness.
+      if (args.omitUnsupportedFeedback === true && local.executor !== 'command' && local.judges !== undefined) {
+	return { ok: false, reason: 'observation-expired', retryableObservation: true };
+      }
       // Native agents can spend most of a witness window verifying a cold
       // local publication. Re-observe the same claim after that work and
       // verify its producer proofs within a fresh window. A single clock
       // jumping across the deadline or a changed packet cannot authorize it.
-      if (initialDigest === undefined || local.executor === 'command' || local.judges !== undefined || (local.groups?.length ?? 0) > 0
-	|| duration.wall < MAX_OBSERVATION_MS || duration.elapsed < MAX_OBSERVATION_MS) return refused('observation-expired');
+      if (initialDigest === undefined || local.executor === 'command' || local.judges !== undefined || (local.groups?.length ?? 0) > 0) return refused('observation-expired');
       started = finished;
       let renewed: Awaited<ReturnType<TrustedReferenceV2Reader['read']>>;
       try { renewed = await args.reader.read(signal, omitFeedback ? 'omit-v1' : undefined); }
