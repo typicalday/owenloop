@@ -286,7 +286,7 @@ export interface AgentRunLoop {
 }
 
 /** How confirmation ended. */
-export type ConfirmResult = 'submitted' | 'lease-lost' | 'no-submit';
+export type ConfirmResult = 'submitted' | 'lease-lost' | 'no-submit' | 'cancelled';
 
 export interface ConfirmOptions {
   hub: HubClient;
@@ -301,9 +301,8 @@ export interface ConfirmOptions {
   signal?: AbortSignal;
   /**
    * Bail out early. Set once the caller's race is already decided (the lease
-   * loop settled, or a signal arrived), so a pending poll cannot hold the event
-   * loop open for the rest of the grace. The returned value is discarded in
-   * that case.
+   * loop settled, or a signal arrived). A cancelled confirmation defers to
+   * the lease outcome.
    */
   cancelled?: () => boolean;
 }
@@ -493,6 +492,7 @@ export async function confirmOutcome(o: ConfirmOptions): Promise<ConfirmResult> 
   const cancelled = () => o.signal?.aborted === true || o.cancelled?.() === true;
   let retryMs = o.intervalMs;
   while (!cancelled()) {
+    const startedAfterGrace = o.now() >= deadline;
     let delay = o.intervalMs;
     try {
       const res = await o.hub.getOrder({ workflow: o.workflow, run: o.run, holder: o.holder }, o.signal);
@@ -500,7 +500,7 @@ export async function confirmOutcome(o: ConfirmOptions): Promise<ConfirmResult> 
       if (res.lease.outcome !== undefined) return 'submitted';
       if (res.lease.claimed === false) return 'lease-lost';
       if (res.lease.claimed !== true) throw new Error('response did not confirm a held claim');
-      if (o.now() >= deadline) return 'no-submit';
+      if (startedAfterGrace) return 'no-submit';
       retryMs = o.intervalMs;
     } catch (error) {
       if (cancelled()) break;
@@ -515,7 +515,7 @@ export async function confirmOutcome(o: ConfirmOptions): Promise<ConfirmResult> 
       if (!cancelled()) throw error;
     }
   }
-  return 'no-submit'; // The caller already has a lease outcome or a stop signal.
+  return 'cancelled';
 }
 
 export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
@@ -634,7 +634,9 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	  graceMs: opts.submitGraceMs ?? DEFAULT_SUBMIT_GRACE_MS,
 	  signal: confirmation.signal,
 	  cancelled: () => signalled || leaseSettled,
-	}).then(v => ({ t: 'confirm' as const, v })),
+	}).then(async v => v === 'cancelled'
+	  ? { t: 'lease' as const, o: await activeLease }
+	  : { t: 'confirm' as const, v }),
 	activeLease.then(o => ({ t: 'lease' as const, o })),
       ]);
     } finally {
@@ -1398,7 +1400,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 						return mapped;
 					};
 					const finishConfirmedOutcome = async (
-						outcome: Exclude<Awaited<ReturnType<typeof confirmOutcome>>, 'no-submit'>,
+						outcome: 'submitted' | 'lease-lost',
 					): Promise<AgentRunOutcome> => {
 						if (outcome === 'submitted') {
 							lease.stop('submitted', { release: false });
