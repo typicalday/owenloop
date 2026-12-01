@@ -906,6 +906,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     }
 
     let feedbackOmitted = false;
+    let witnessedInputs = false;
     if (opts.observeNativeOrder !== undefined) {
       const signal = nativeAdmissionAbort.signal;
       let delay = 500;
@@ -917,6 +918,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	if (admitted.ok) {
 	  packet = admitted.order;
 	  feedbackOmitted = admitted.feedbackOmitted === true;
+	  witnessedInputs = true;
 	  break;
 	}
 	if (!admitted.retryableTransport) {
@@ -1022,8 +1024,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     // the order lapses back through the hub's pickup window.
     let material: NormalizedStepSpec | null;
     try {
-      // A configured native observer can reach this point only after admitting this packet.
-      material = await opts.loadStep(packet, opts.observeNativeOrder !== undefined);
+      material = await opts.loadStep(packet, witnessedInputs);
     } catch (e) {
       opts.err(`owenloop work agent-run: loading the step spec for ${order} failed: ${errMsg(e)}`);
       material = null;
