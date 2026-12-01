@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.54](https://github.com/typicalday/owenloop/compare/v0.5.53...v0.5.54) (2026-12-01)
+
+
+### Bug Fixes
+
+* **work:** retry native tool witness reads on held orders ([#427](https://github.com/typicalday/owenloop/issues/427)) ([5590dd3](https://github.com/typicalday/owenloop/commit/5590dd363a2095e539b2ba962f69bac64ce91760))
+
 ## [0.5.53](https://github.com/typicalday/owenloop/compare/v0.5.52...v0.5.53) (2026-12-01)
 
 
