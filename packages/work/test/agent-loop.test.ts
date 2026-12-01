@@ -2483,6 +2483,28 @@ test('confirmOutcome: a throwing get_order is transient — it keeps polling, it
   assert.ok(errs.some((l) => l.includes('confirm get_order failed') && l.includes('boom')));
 });
 
+test('confirmOutcome: failed reads past the grace wait for an authoritative outcome', async () => {
+  const { hub, calls } = mockHub({
+    getOrder: (n) => n < 3 ? new Error('connection dropped') : agentOrder({ claimed: false, outcome: 'green' }),
+  });
+  const delays: number[] = [];
+  let now = 0;
+  const got = await confirmOutcome({
+    hub,
+    workflow: 'wf1',
+    run: 'run1',
+    holder: HOLDER,
+    async sleep(ms) { delays.push(ms); now += ms; },
+    now: () => now,
+    err: () => undefined,
+    intervalMs: 1,
+    graceMs: 2,
+  });
+  assert.equal(got, 'submitted');
+  assert.equal(calls.length, 4);
+  assert.deepEqual(delays, [1, 2, 4]);
+});
+
 test('confirmOutcome: cancelled() short-circuits before any hub call', async () => {
   const { hub, calls } = mockHub({ getOrder: [agentOrder()] });
   const got = await confirmOutcome({

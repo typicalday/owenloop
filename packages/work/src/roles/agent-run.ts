@@ -78,6 +78,7 @@ import '../harnesses.ts';
 // ─────────────────────────────────────────────────────────────────────────────
 import { hostname } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { owedSchema } from '../../../../src/model.ts';
 import { validModelOrderFields } from '../order-definition-binding.ts';
 
@@ -657,7 +658,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     // Recovery consumption belongs to this concrete hub run.  A human retry
     // gets a fresh run id and therefore a fresh bounded recovery budget.
     latestRunSession: (workflow, run, step) => latestFor(sessionsFile, workflow, run, step),
-    sleep: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+    sleep: (ms, signal) => sleep(ms, undefined, signal === undefined ? undefined : { signal }),
     now: () => Date.now(),
     out,
     err,
