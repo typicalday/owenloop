@@ -190,9 +190,16 @@ test('a Shift started with --workflow polls only that hosted root and reports it
   });
 
   try {
-    const bad = await runCli(['shift', 'start', 'crew-root', '--workflow', 'not-a-workflow', '--origin', origin]).result;
-    assert.equal(bad.code, 2);
-    assert.match(bad.stderr, /--workflow expects a hosted workflow ID/);
+    const invalidOptions: Array<{ args: string[]; error: RegExp }> = [
+      { args: ['--workflow', 'not-a-workflow'], error: /--workflow expects a hosted workflow ID/ },
+      { args: ['--name', `--workflow=${workflow}`], error: /missing value for --name/ },
+      { args: ['--workflow', workflow, `--workflow=${workflow}`], error: /--workflow may only be supplied once/ },
+    ];
+    for (const { args, error } of invalidOptions) {
+      const bad = await runCli(['shift', 'start', 'crew-root', ...args, '--origin', origin]).result;
+      assert.equal(bad.code, 2);
+      assert.match(bad.stderr, error);
+    }
     assert.deepEqual(reqs, []);
 
     shift = spawnShift(['crew-root', `--workflow=${workflow}`, '--origin', origin, '--poll-interval', '25',

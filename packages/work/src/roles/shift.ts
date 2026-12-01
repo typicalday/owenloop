@@ -74,7 +74,9 @@ function parseStartArgs(args: string[]): StartArgs {
     if (valueFlags.has(name)) {
       const eq = raw.indexOf('=');
       const value = eq !== -1 ? raw.slice(eq + 1) : args[++i];
-      if (value === undefined || value.trim() === '') return { crews: parsed.crews, error: `missing value for ${name}` };
+      if (value === undefined || value.trim() === '' || (eq === -1 && value.startsWith('--'))) {
+	return { crews: parsed.crews, error: `missing value for ${name}` };
+      }
       if (name === '--origin') parsed.origin = value;
       else if (name === '--as') parsed.as = value;
       else if (name === '--workflow') {
