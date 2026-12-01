@@ -225,7 +225,7 @@ export interface AgentRunLoopOptions {
   /** Gate dynamic values and rejection reasons before any prompt rendering. */
   consumedVerifier?: ConsumedVerifier;
   /** Independently witness the order before opening the model session. */
-  observeNativeOrder?: (order: OrderPacket) => Promise<TrustedInputAdmission>;
+  observeNativeOrder?: (order: OrderPacket, signal: AbortSignal) => Promise<TrustedInputAdmission>;
   /** Append one session record. Wired to `appendSession` by the role. */
   appendSession: (rec: SessionRecord) => void;
   /**
@@ -525,6 +525,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 
   let signalled = false;
   let leaseSettled = false;
+  const nativeAdmissionAbort = new AbortController();
   let settledLeaseOutcome: LeaseOutcome | undefined;
   let torndown = false;
   let leasePromise: Promise<LeaseOutcome> | undefined;
@@ -887,6 +888,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     void leasePromise.then((outcome) => {
       leaseSettled = true;
       settledLeaseOutcome = outcome;
+      nativeAdmissionAbort.abort();
     });
 
     // First contact race: the order arrives (hold established), or the lease
@@ -905,16 +907,29 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 
     let feedbackOmitted = false;
     if (opts.observeNativeOrder !== undefined) {
-      let admitted: TrustedInputAdmission;
-      try { admitted = await opts.observeNativeOrder(packet); }
-      catch { admitted = { ok: false, reason: 'reference-v2-unavailable' }; }
-      if (signalled || leaseSettled) return mapNoHold(settledLeaseOutcome ?? await leasePromise);
-      if (!admitted.ok) {
-	opts.err(`owenloop work agent-run: trusted order refusal (${admitted.reason}) — releasing ${order}`);
-	return releaseWith('unverified-consumed', 'unverified-consumed');
+      const signal = nativeAdmissionAbort.signal;
+      let delay = 500;
+      while (!signal.aborted) {
+	let admitted: TrustedInputAdmission;
+	try { admitted = await opts.observeNativeOrder(packet, signal); }
+	catch { admitted = { ok: false, reason: 'reference-v2-unavailable' }; }
+	if (signal.aborted) break;
+	if (admitted.ok) {
+	  packet = admitted.order;
+	  feedbackOmitted = admitted.feedbackOmitted === true;
+	  break;
+	}
+	if (!admitted.retryableTransport) {
+	  opts.err(`owenloop work agent-run: trusted order refusal (${admitted.reason}) — releasing ${order}`);
+	  return releaseWith('unverified-consumed', 'unverified-consumed');
+	}
+	const wait = Math.min(2_147_483_647, Math.max(delay, admitted.retryAfterMs ?? 0));
+	opts.err(`owenloop work agent-run: trusted order read failed (${admitted.reason}) for ${order}; retrying in ${wait}ms`);
+	try { await opts.sleep(wait, signal); }
+	catch (error) { if (!signal.aborted) throw error; }
+	delay = Math.min(30_000, delay * 2);
       }
-      packet = admitted.order;
-      feedbackOmitted = admitted.feedbackOmitted === true;
+      if (signal.aborted) return mapNoHold(settledLeaseOutcome ?? await leasePromise);
     }
 
     // Consume-side verification is the prompt boundary. Do this before loading
@@ -1850,6 +1865,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
   function stop(reason?: string): void {
     if (signalled) return;
     signalled = true;
+    nativeAdmissionAbort.abort();
     void teardown();
     lease.stop(reason ?? 'signal'); // release:true — hand the killed order back
   }

@@ -437,17 +437,16 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   }
   const client = hub;
   const reworkEnabled = env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] === 'omit-v1';
-  const observeNativeOrder = reworkEnabled ? async (order: OrderPacket) => {
-    if (token === undefined && deps.trustedInputV2Reader === undefined) {
-      return { ok: false as const, reason: 'reference-v2-unavailable' };
-    }
-    return createTrustedInputV2Admission({
+  const nativeAdmission = reworkEnabled && (token !== undefined || deps.trustedInputV2Reader !== undefined)
+    ? createTrustedInputV2Admission({
       reader: deps.trustedInputV2Reader ?? createTrustedReferenceV2Reader({
 	origin, getToken: async () => token!, expected: target,
       }),
       instructions, consumedVerifier, expected: target, omitUnsupportedFeedback: true,
-    }).observe(order);
-  } : undefined;
+    }) : undefined;
+  const observeNativeOrder = reworkEnabled ? async (order: OrderPacket, signal: AbortSignal) =>
+    nativeAdmission?.observe(order, signal) ?? { ok: false as const, reason: 'reference-v2-unavailable' }
+    : undefined;
 
   await loadHarnessModule(env['OWENLOOP_HARNESS_MODULE'], err);
 

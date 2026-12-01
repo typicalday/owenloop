@@ -13,6 +13,10 @@ const MAX_PATHS = 64;
 const MAX_DEPTH = 64;
 const MAX_NODES = 50_000;
 const MAX_MS = 5_000;
+const transientHttpStatuses = new Set([408, 429, 500, 502, 503, 504]);
+const transientNetworkCodes = new Set([
+  'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'ETIMEDOUT',
+]);
 const ORDER_FIELDS = new Set(['workflow', 'run', 'step', 'key', 'index', 'defDigest', 'inputs', 'outputs',
   'consumes', 'consumedFingerprint', 'consumesProof', 'consumesProofRelay', 'owes', 'workdir', 'cause',
   'capabilities', 'crews', 'reroutedFrom', 'modifier', 'escalated', 'model', 'worker', 'judge', 'spec', 'x']);
@@ -148,6 +152,28 @@ export function parseTrustedReferenceV2(raw: unknown, expected: { workflow: stri
 
 interface RawResponse { status: number; headers: IncomingHttpHeaders; body: string }
 
+/** Contains only bounded transport diagnostics, never request or response contents. */
+export class TrustedReferenceTransportError extends Error {
+  readonly detail: string;
+  readonly retryable: boolean;
+  readonly retryAfterMs: number | undefined;
+
+  constructor(detail: string, retryable: boolean, retryAfterMs?: number) {
+    super(`trusted reference v2 transport: ${detail}`);
+    this.detail = detail;
+    this.retryable = retryable;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function retryAfterMs(header: IncomingHttpHeaders['retry-after'], now: number): number | undefined {
+  if (typeof header !== 'string' || header.trim() === '') return undefined;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds * 1000);
+  const date = Date.parse(header);
+  return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
+}
+
 function postHttps(url: URL, token: string, body: string, remainingMs: number, ca?: string | Buffer, signal?: AbortSignal): Promise<RawResponse> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -156,7 +182,11 @@ function postHttps(url: URL, token: string, body: string, remainingMs: number, c
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (error) reject(error);
+      if (error) {
+	const code = (error as NodeJS.ErrnoException).code;
+	reject(code !== undefined && transientNetworkCodes.has(code)
+	  ? new TrustedReferenceTransportError(code, true) : error);
+      }
       else resolve(result!);
     };
     const req: ClientRequest = httpsRequest(url, { method: 'POST', ...(ca === undefined ? {} : { ca }),
@@ -164,6 +194,12 @@ function postHttps(url: URL, token: string, body: string, remainingMs: number, c
       authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json',
       'content-length': Buffer.byteLength(body), 'cache-control': 'no-store',
     } }, response => {
+      const status = response.statusCode ?? 0;
+      if (status !== 200) {
+	finish(undefined, { status, headers: response.headers, body: '' });
+	response.destroy();
+	return;
+      }
       const chunks: Buffer[] = [];
       let size = 0;
       response.on('data', (chunk: Buffer) => {
@@ -172,11 +208,11 @@ function postHttps(url: URL, token: string, body: string, remainingMs: number, c
 	chunks.push(chunk);
       });
       response.once('error', error => finish(error));
-      response.once('end', () => finish(undefined, { status: response.statusCode ?? 0,
+      response.once('end', () => finish(undefined, { status,
 	headers: response.headers, body: Buffer.concat(chunks).toString('utf8') }));
     });
     req.once('error', error => finish(error));
-    const timer = setTimeout(() => req.destroy(new Error('trusted reference v2 deadline exceeded')), remainingMs);
+    const timer = setTimeout(() => req.destroy(new TrustedReferenceTransportError('request timeout', true)), remainingMs);
     req.end(body);
   });
 }
@@ -236,8 +272,12 @@ export function createTrustedReferenceV2Reader(options: {
     const response = await postHttps(url, token, JSON.stringify({ ...options.expected, feedback }),
       remaining, options.trustedCa, signal);
     signal?.throwIfAborted();
-    if (remainingBudget() <= 0 || response.status !== 200
-      || !String(response.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')
+    if (response.status !== 200) {
+      const retryable = transientHttpStatuses.has(response.status);
+      throw new TrustedReferenceTransportError(`HTTP ${response.status}`, retryable,
+	retryable ? retryAfterMs(response.headers['retry-after'], now()) : undefined);
+    }
+    if (remainingBudget() <= 0 || !String(response.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')
       || !String(response.headers['cache-control'] ?? '').toLowerCase().split(',').map(part => part.trim()).includes('no-store')) {
       throw new Error('trusted reference v2 transport refused');
     }
