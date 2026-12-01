@@ -323,6 +323,8 @@ export interface StartArgs {
   approvals?: ApprovalRequester;
   /** Optional, adapter-resolved provider-silence recovery policy for this firing. */
   recoveryPolicy?: HarnessRecoveryPolicy;
+  /** Enable typed provider disconnects and cancel provider startup when the hold ends. */
+  streamRecoverySignal?: AbortSignal;
 }
 
 /**
@@ -352,7 +354,18 @@ export interface StartArgs {
  * miss.
  */
 export type DeliverArgs = Pick<StartArgs, 'cwd' | 'owenloopMcp' | 'permissions'> &
-  Pick<StartArgs, 'model' | 'effort' | 'approvals' | 'recoveryPolicy'>;
+  Pick<StartArgs, 'model' | 'effort' | 'approvals' | 'recoveryPolicy' | 'streamRecoverySignal'>;
+
+/** The issuing provider confirmed this turn ended after its response stream dropped. */
+export class HarnessStreamDisconnectedError extends Error {
+  constructor() {
+    super('provider response stream disconnected before completion');
+    this.name = 'HarnessStreamDisconnectedError';
+  }
+}
+
+/** A checked continuation with a synchronous fence immediately before starting. */
+export type PreparedStreamContinuation = (message: string, onEvent: (event: AgentEvent) => void) => Promise<void>;
 
 /** The neutral part of an adapter's opt-in silence recovery configuration. */
 export interface HarnessRecoveryPolicy {
@@ -464,6 +477,11 @@ export interface HarnessAdapter {
     args: DeliverArgs,
     onEvent: (e: AgentEvent) => void,
   ): Promise<void>;
+  /** Read the live turn history before the worker rechecks its authority to continue. */
+  prepareStreamContinuation?(
+    ref: HarnessSessionRef,
+    signal: AbortSignal,
+  ): Promise<PreparedStreamContinuation>;
   /** Tear the session down. Idempotent; an already-dead session is not an error. */
   stop(ref: HarnessSessionRef): Promise<void>;
   /**

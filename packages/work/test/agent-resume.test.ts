@@ -33,6 +33,7 @@ import {
 import type { NormalizedStepSpec } from '../src/bundle/types.ts';
 import { createFakeAdapter, type FakeAdapter } from '../src/harness/fake.ts';
 import {
+  HarnessStreamDisconnectedError,
   ResumeUnavailableError,
   type AgentEvent,
   type HarnessAdapter,
@@ -180,6 +181,9 @@ interface RunOpts {
   dirExists?: (p: string) => boolean;
   resumeTier?: ResumeTier;
   permissions?: StepPermissions;
+  observeNativeOrder?: AgentRunLoopOptions['observeNativeOrder'];
+  onSessionRecord?: (record: SessionRecord) => void;
+  now?: () => number;
   /** The loop's own run id. Must match the offered packet's run. */
   run?: string;
   /**
@@ -227,8 +231,10 @@ async function runLoop(o: RunOpts = {}): Promise<Ran> {
     // boundary. Admit the synthetic rejection thread so the loop can reach
     // the resume paths under test.
     consumedVerifier: async (order) => ({ ok: true as const, order, warnings: [] }),
+    ...(o.observeNativeOrder === undefined ? {} : { observeNativeOrder: o.observeNativeOrder }),
     appendSession: (rec) => {
       records.push(rec);
+      o.onSessionRecord?.(rec);
       if (o.store !== undefined) appendSession(o.store, rec);
     },
     nextAttempt: (task) => {
@@ -244,7 +250,7 @@ async function runLoop(o: RunOpts = {}): Promise<Ran> {
           : o.prev,
     dirExists: o.dirExists ?? ((): boolean => true),
     sleep: macrotaskSleep,
-    now: () => 1_000,
+    now: o.now ?? (() => 1_000),
     out: (l) => outs.push(l),
     err: (l) => errs.push(l),
     heartbeatIntervalMs: 60_000,
@@ -613,6 +619,92 @@ test('a NON-resume deliver failure is a failed turn, not a fallback — the hub 
   assert.match(ran.errs.join('\n'), /the turn failed \(the harness died mid-turn\) — confirming with the hub/);
   // The hub is still truth: the confirm poll saw the outcome, so this submitted.
   assert.equal(ran.records[ran.records.length - 1]!.status, 'submitted');
+});
+
+test('native disconnects keep the exact held assignment and thread across exponential backoff', async () => {
+  const ref: HarnessSessionRef = { harness: 'fake', token: 'same-native-thread' };
+  const held = rejectedOrder({ reasons: [] });
+  let observations = 0;
+  let starts = 0;
+  let continuations = 0;
+  let time = 1_000;
+  let expiresAt = 0;
+  const adapter: HarnessAdapter = {
+    id: 'fake', resumeTier: 'native-token', preflight: () => [],
+    async start(args, onEvent) {
+      assert.ok(args.streamRecoverySignal);
+      starts++;
+      onEvent({ kind: 'started', ref });
+      throw new HarnessStreamDisconnectedError();
+    },
+    async deliver() { assert.fail('ordinary deliver would replace the live holder'); },
+    async prepareStreamContinuation(target, signal) {
+      assert.deepEqual(target, ref);
+      assert.equal(signal.aborted, false);
+      return async (message) => {
+	assert.match(message, /get_order/);
+	assert.doesNotMatch(message, /# brief|the null check/);
+	assert.ok(time < expiresAt, 'a slow journal write must happen before observing the fresh witness');
+	if (++continuations === 1) throw new HarnessStreamDisconnectedError();
+      };
+    },
+    async stop() {},
+  };
+  const ran = await runLoop({
+    adapter,
+    prev: null,
+    responses: [held, held, held, held, held, rejectedOrder({ claimed: false, outcome: 'green' })],
+    now: () => time,
+    onSessionRecord: (record) => {
+      if (record.status === 'active' && record.updatedAt === time) time += 6_000;
+    },
+    observeNativeOrder: async (order) => {
+      observations++;
+      expiresAt = time + 5_000;
+      return {
+	ok: true, order, step: {} as import('../src/exec/instructions.ts').ResolvedHostedStep,
+	packetDigest: 'same-packet', witnessDigest: 'same-inputs', observedAt: time, expiresAt, inputs: [],
+      };
+    },
+  });
+  assert.equal(ran.outcome, 'submitted');
+  assert.equal(starts, 1);
+  assert.equal(continuations, 2);
+  assert.equal(observations, 3);
+  assert.match(ran.errs.join('\n'), /again in 500ms[\s\S]*again in 1000ms/);
+  assert.deepEqual(new Set(ran.records.map(row => row.token)), new Set([ref.token]));
+});
+
+test('a changed order while loading provider history blocks continuation', async () => {
+  const ref: HarnessSessionRef = { harness: 'fake', token: 'same-native-thread' };
+  const held = rejectedOrder({ reasons: [] });
+  let packetDigest = 'original';
+  let providerTurns = 0;
+  const adapter: HarnessAdapter = {
+    id: 'fake', resumeTier: 'native-token', preflight: () => [],
+    async start(_args, onEvent) {
+      onEvent({ kind: 'started', ref });
+      throw new HarnessStreamDisconnectedError();
+    },
+    async deliver() { assert.fail('ordinary deliver would replace the live holder'); },
+    async prepareStreamContinuation() {
+      await macrotaskSleep();
+      packetDigest = 'changed';
+      return async () => { providerTurns++; };
+    },
+    async stop() {},
+  };
+  const ran = await runLoop({
+    adapter,
+    prev: null,
+    responses: [held],
+    observeNativeOrder: async (order) => ({
+      ok: true, order, step: {} as import('../src/exec/instructions.ts').ResolvedHostedStep,
+      packetDigest, witnessDigest: 'same-inputs', observedAt: 1, expiresAt: 5_001, inputs: [],
+    }),
+  });
+  assert.equal(ran.outcome, 'unverified-consumed');
+  assert.equal(providerTurns, 0);
 });
 
 // ---- the watermark may never run ahead of the delivery -----------------------

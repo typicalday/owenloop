@@ -63,7 +63,7 @@
  * `{kind:'exited'}` and rejects with the underlying error.
  */
 import { existsSync } from 'node:fs';
-import { ResumeUnavailableError, NEUTRAL_PERMISSION_MODES, isNeutralPermissionMode } from './contract.ts';
+import { HarnessStreamDisconnectedError, ResumeUnavailableError, NEUTRAL_PERMISSION_MODES, isNeutralPermissionMode } from './contract.ts';
 import type {
   AgentEvent,
   ApprovalRequester,
@@ -634,6 +634,18 @@ export function readTurnCompleted(method: string, params: unknown): TurnOutcome 
   };
 }
 
+function isProviderStreamDisconnect(params: unknown): boolean {
+  const error = asMap(asMap(asMap(params)['turn'])['error']);
+  const info = error['codexErrorInfo'];
+  const disconnect = asMap(asMap(info)['responseStreamDisconnected']);
+  if (disconnect['httpStatusCode'] === null) return true;
+  // 0.146.0 reports the structured disconnect while reconnecting, but emits
+  // "other" with this exact prefix at final exhaustion, also with zero retries.
+  const message = str(error['message']);
+  return info === 'other' && (message === 'stream disconnected before completion: stream closed before response.completed'
+    || message?.startsWith('stream disconnected before completion: Transport error: network error:') === true);
+}
+
 /**
  * Read the final user-visible assistant reply from an app-server notification.
  *
@@ -750,6 +762,10 @@ export function readOwenloopMountFailure(method: string, params: unknown): strin
 /** One live session, keyed by thread id. */
 interface CodexSession {
   client: StdioRpcClient;
+  setTurnGate(gate: TurnGate): void;
+  effort: string | undefined;
+  recoverySignal: AbortSignal | undefined;
+  mayContinue?: TurnGate;
   /**
    * The LIVE turn's gate, stored on the session the moment the thread exists —
    * before `turn/start` is even sent.
@@ -793,6 +809,10 @@ interface TurnGate {
   onNotification(method: string, params: unknown): void;
   /** The last `turn/started` id seen. */
   currentTurnId(): string | undefined;
+  bind(threadId: unknown): void;
+  acknowledgeTurn(response: unknown): void;
+  disallowContinuation(): void;
+  canContinue(): boolean;
   fail(err: Error): void;
 }
 
@@ -811,10 +831,13 @@ interface TurnGate {
  * If the child dies before any `turn/completed`, the promise REJECTS with that
  * error and no `turn_ended` is synthesized — a dead process did not finish a turn.
  */
-function createTurnGate(onEvent: (e: AgentEvent) => void): TurnGate {
+function createTurnGate(onEvent: (e: AgentEvent) => void, recoverySignal?: AbortSignal): TurnGate {
   let settle: ((err?: Error) => void) | undefined;
   let turnId: string | undefined;
+  let threadId: string | undefined;
   let settled = false;
+  let continuationAllowed = true;
+  const beforeAck: Array<{ method: string; params: unknown }> = [];
 
   const promise = new Promise<void>((resolve, reject) => {
     settle = (err?: Error): void => {
@@ -839,13 +862,50 @@ function createTurnGate(onEvent: (e: AgentEvent) => void): TurnGate {
   // The executor above runs synchronously, so `settle` is assigned by here.
   const done = settle as (err?: Error) => void;
 
-  return {
+  const gate: TurnGate = {
     promise,
     currentTurnId: () => turnId,
+    bind: (id) => { threadId = str(id); },
+    acknowledgeTurn: (response) => {
+      if (recoverySignal === undefined || recoverySignal.aborted) return;
+      const acknowledged = str(asMap(asMap(response)['turn'])['id']);
+      if (acknowledged === undefined) {
+	done(new Error('app-server did not acknowledge a turn identity'));
+	return;
+      }
+      turnId = acknowledged;
+      for (const { method, params } of beforeAck.splice(0)) gate.onNotification(method, params);
+    },
+    disallowContinuation: () => { continuationAllowed = false; },
+    canContinue: () => continuationAllowed,
     fail: (err: Error) => done(err),
     onNotification(method: string, params: unknown): void {
+      if (recoverySignal?.aborted) return;
+      if (recoverySignal !== undefined && (method === 'turn/started' || method === 'turn/completed')) {
+	if (threadId === undefined || asMap(params)['threadId'] !== threadId) return;
+	const notifiedTurn = str(asMap(asMap(params)['turn'])['id']);
+	if (notifiedTurn === undefined) return;
+	if (settled) {
+	  if (method === 'turn/started' && notifiedTurn !== turnId) continuationAllowed = false;
+	  return;
+	}
+	if (turnId === undefined) {
+	  if (beforeAck.length === 16) done(new Error('too many app-server turn events before acknowledgement'));
+	  else beforeAck.push({ method, params });
+	  return;
+	}
+	if (notifiedTurn !== turnId) return;
+      }
       if (method === 'turn/started') {
         turnId = str(asMap(asMap(params)['turn'])['id']);
+      }
+      if (recoverySignal !== undefined && threadId !== undefined
+	&& (method === 'item/started' || method === 'item/completed')) {
+	const type = str(asMap(asMap(params)['item'])['type']);
+	if (type !== 'userMessage' && type !== 'reasoning' && type !== 'agentMessage') {
+	  // A tool may have taken effect even when its completion was lost.
+	  continuationAllowed = false;
+	}
       }
 
       const mounted = readOwenloopMountFailure(method, params);
@@ -855,6 +915,7 @@ function createTurnGate(onEvent: (e: AgentEvent) => void): TurnGate {
       if (finalResponse !== undefined) onEvent({ kind: 'assistant_response', text: finalResponse });
 
       if (mounted !== undefined) {
+	continuationAllowed = false;
         // A silent dead order otherwise: with no `submit` tool the agent can
         // never complete the order, so burning the turn's tokens is pointless.
         onEvent({ kind: 'exited', exitCode: null, error: mounted });
@@ -866,12 +927,18 @@ function createTurnGate(onEvent: (e: AgentEvent) => void): TurnGate {
       if (outcome === undefined) return;
       if (outcome.status === 'inProgress') return;
       if (outcome.status === 'failed') {
-        onEvent({ kind: 'exited', exitCode: null, error: outcome.error ?? 'turn failed' });
+	const disconnect = recoverySignal !== undefined && continuationAllowed && isProviderStreamDisconnect(params)
+	  ? new HarnessStreamDisconnectedError() : undefined;
+	onEvent({ kind: 'exited', exitCode: null, error: disconnect?.message ?? outcome.error ?? 'turn failed' });
+	onEvent({ kind: 'turn_ended' });
+	done(disconnect);
+	return;
       }
       onEvent({ kind: 'turn_ended' });
       done();
     },
   };
+  return gate;
 }
 
 /**
@@ -1116,6 +1183,7 @@ export function handleServerRequest(
 /** A spawned, handshaken app-server plus the one-shot `exited` reporter for it. */
 interface OpenedClient {
   client: StdioRpcClient;
+  setTurnGate(gate: TurnGate): void;
   /**
    * Emit `{kind:'exited'}` for THIS child at most once, whoever notices first.
    *
@@ -1138,7 +1206,9 @@ async function openClient(
   onEvent: (e: AgentEvent) => void,
   gate: TurnGate,
   approvals?: ApprovalRequester,
+  signal?: AbortSignal,
 ): Promise<OpenedClient> {
+  signal?.throwIfAborted();
   let exitReported = false;
   const reportExit = (exitCode: number | null, error: string | undefined): void => {
     if (exitReported) return;
@@ -1146,6 +1216,7 @@ async function openClient(
     onEvent({ kind: 'exited', exitCode, ...(error !== undefined ? { error } : {}) });
   };
 
+  const serverRequest = handleServerRequest(onEvent, approvals);
   const client = startStdioRpc({
     command: resolveBin(),
     args: [...APP_SERVER_ARGS],
@@ -1173,18 +1244,24 @@ async function openClient(
     // transport fires each server request without awaiting it (`void (async …)`
     // in `jsonrpc-stdio.ts`), so the reader keeps draining notifications, and no
     // timeout wraps a server request the way `client.request` wraps ours.
-    onServerRequest: handleServerRequest(onEvent, approvals),
+    onServerRequest: (method, params) => {
+      gate.disallowContinuation();
+      return serverRequest(method, params);
+    },
     onStderr: (line) => {
       const text = cap(line);
       onEvent({ kind: 'progress', text, failure: text });
     },
-    onExit: (code, signal) => {
-      reportExit(code, signal === null ? undefined : `killed by ${signal}`);
+    onExit: (code, exitSignal) => {
+      signal?.removeEventListener('abort', abort);
+      reportExit(code, exitSignal === null ? undefined : `killed by ${exitSignal}`);
       // Resolve-on-turn-end means a death BEFORE `turn/completed` is a failure,
       // not a finished turn. If the turn already ended this is a no-op.
-      gate.fail(new Error(`app-server exited (code=${String(code)}, signal=${String(signal)})`));
+      gate.fail(new Error(`app-server exited (code=${String(code)}, signal=${String(exitSignal)})`));
     },
   });
+  function abort(): void { void client.dispose(); }
+  signal?.addEventListener('abort', abort, { once: true });
 
   try {
     const init = await client.request<Record<string, unknown>>(
@@ -1192,6 +1269,7 @@ async function openClient(
       { clientInfo: CLIENT_INFO },
       SETUP_TIMEOUT_MS,
     );
+    signal?.throwIfAborted();
     client.notify('initialized', {});
     // The only place the running binary's own version is observable, and the
     // intended input to a `harness-versions.json` mismatch WARNING that is still
@@ -1203,7 +1281,7 @@ async function openClient(
       kind: 'progress',
       text: `app-server ready: userAgent=${str(init['userAgent']) ?? '(unknown)'}`,
     });
-    return { client, reportExit };
+    return { client, reportExit, setTurnGate: (next) => { gate = next; } };
   } catch (err) {
     // THE HANDSHAKE IS INSIDE THE TRY FOR A REASON. It is spawn-adjacent, so it
     // is tempting to treat it as part of "starting up" and leave the failure to
@@ -1301,10 +1379,71 @@ async function runTurn(
   gate: TurnGate,
   params: Record<string, unknown>,
 ): Promise<void> {
+  gate.bind(params['threadId']);
   // The RESPONSE acknowledges the turn's creation; it is NOT turn end. Awaiting
   // both means a server that answers late still cannot make us miss the
   // `turn/completed` that already settled the gate.
-  await Promise.all([client.request('turn/start', params, TURN_START_TIMEOUT_MS), gate.promise]);
+  const issued = client.request('turn/start', params, TURN_START_TIMEOUT_MS)
+    .then(response => gate.acknowledgeTurn(response));
+  await Promise.all([issued, gate.promise]);
+}
+
+async function provedToolFree(
+  session: CodexSession,
+  threadId: string,
+  gate: TurnGate,
+): Promise<boolean> {
+  const turnId = gate.currentTurnId();
+  if (turnId === undefined || session.recoverySignal?.aborted) return false;
+  try {
+    // Completion notifications can omit all items. This pinned app-server
+    // supports a full history read on the live thread, including failed turns.
+    const response = asMap(await session.client.request(
+      'thread/read', { threadId, includeTurns: true }, SETUP_TIMEOUT_MS,
+    ));
+    const thread = asMap(response['thread']);
+    if (thread['id'] !== threadId || !Array.isArray(thread['turns'])) return false;
+    const turns = thread['turns'].map(asMap);
+    const turn = turns.at(-1);
+    if (turn?.['id'] !== turnId || turns.slice(0, -1).some(earlier => earlier['id'] === turnId)) return false;
+    const items: unknown = turn['items'];
+    return gate.canContinue() && session.recoverySignal?.aborted !== true
+      && turn['itemsView'] === 'full' && turn['status'] === 'failed'
+      && Array.isArray(items) && items.length > 0 && items.every(item => {
+	const type = asMap(item)['type'];
+	return type === 'userMessage' || type === 'reasoning' || type === 'agentMessage';
+      });
+  } catch {
+    return false;
+  }
+}
+
+async function runSessionTurn(
+  threadId: string,
+  session: CodexSession,
+  gate: TurnGate,
+  message: string,
+): Promise<void> {
+  session.gate = gate;
+  try {
+    session.recoverySignal?.throwIfAborted();
+    await runTurn(session.client, gate, buildTurnStartParams(threadId, message, session.effort));
+  } catch (error) {
+    if (error instanceof HarnessStreamDisconnectedError) {
+      if (await provedToolFree(session, threadId, gate)) {
+	session.mayContinue = gate;
+	throw error;
+      }
+      // The turn ended. Preserve the ordinary failure path when the history
+      // cannot prove that a new turn would be safe.
+      return;
+    }
+    await abandonTurn(threadId, session);
+    throw error;
+  } finally {
+    session.turnId = gate.currentTurnId();
+    delete session.gate;
+  }
 }
 
 const KNOWN_FIELDS = new Set([
@@ -1413,11 +1552,12 @@ export const codexAdapter: HarnessAdapter = {
   },
 
   async start(args: StartArgs, onEvent: (e: AgentEvent) => void): Promise<HarnessSessionRef> {
-    const gate = createTurnGate(onEvent);
+    const signal = args.streamRecoverySignal;
+    const gate = createTurnGate(onEvent, signal);
     const startParams = buildThreadStartParams(args, onEvent);
     // Handshake failure disposes the child inside `openClient` — see the catch
     // there. Nothing is spawned and unowned by the time this rejects.
-    const { client, reportExit } = await openClient(args.cwd, onEvent, gate, args.approvals);
+    const { client, reportExit, setTurnGate } = await openClient(args.cwd, onEvent, gate, args.approvals, signal);
 
     let threadId: string;
     let reportedModel: string | undefined;
@@ -1427,6 +1567,7 @@ export const codexAdapter: HarnessAdapter = {
         startParams,
         SETUP_TIMEOUT_MS,
       );
+      signal?.throwIfAborted();
       const id = str(asMap(res['thread'])['id']);
       if (id === undefined) throw new Error('thread/start returned no thread id');
       threadId = id;
@@ -1445,25 +1586,19 @@ export const codexAdapter: HarnessAdapter = {
     const ref: HarnessSessionRef = { harness: HARNESS_ID, token: threadId };
     // The gate goes on the session BEFORE the turn is started, so a `stop` that
     // lands mid-turn can read the live turn id off it and interrupt.
-    const session: CodexSession = { client, startParams, gate };
+    const session: CodexSession = {
+      client, setTurnGate, startParams, effort: args.effort ?? args.permissions.effort, recoverySignal: signal,
+    };
     SESSIONS.set(threadId, session);
     // BEFORE the turn runs and before resolving: the caller persists the token
     // on this event, so a mid-turn crash still leaves a resumable record.
-    onEvent({ kind: 'started', ref, ...(reportedModel === undefined ? {} : { model: reportedModel }) });
-
     try {
-      await runTurn(
-        client,
-        gate,
-        buildTurnStartParams(threadId, args.brief, args.effort ?? args.permissions.effort),
-      );
-    } catch (err) {
+      onEvent({ kind: 'started', ref, ...(reportedModel === undefined ? {} : { model: reportedModel }) });
+    } catch (error) {
       await abandonTurn(threadId, session);
-      throw err;
-    } finally {
-      session.turnId = gate.currentTurnId();
-      delete session.gate;
+      throw error;
     }
+    await runSessionTurn(threadId, session, gate, args.brief);
     return ref;
   },
 
@@ -1491,21 +1626,20 @@ export const codexAdapter: HarnessAdapter = {
       throw new ResumeUnavailableError(`resume cwd no longer exists: ${args.cwd}`);
     }
 
-    const gate = createTurnGate(onEvent);
+    const signal = args.streamRecoverySignal;
+    const gate = createTurnGate(onEvent, signal);
     if (previous !== undefined) {
-      // ALWAYS a fresh app-server, even when this process still holds a live one.
-      // A live client's notifications are bound to the gate it was opened with,
-      // and the client exposes no rewire; reusing it would route this turn's
-      // `turn/completed` to the PREVIOUS turn's already-settled gate and hang
-      // this one forever. Resume is cheap; a hung order is not.
+      // A reoffer can change policy or the mounted holder. Resume with the
+      // current firing's options on a fresh app-server.
       SESSIONS.delete(ref.token);
       await previous.client.dispose();
     }
 
-    const { client, reportExit } = await openClient(args.cwd, onEvent, gate, args.approvals);
+    const { client, reportExit, setTurnGate } = await openClient(args.cwd, onEvent, gate, args.approvals, signal);
 
     try {
       await client.request('thread/resume', resumeParams, SETUP_TIMEOUT_MS);
+      signal?.throwIfAborted();
     } catch (err) {
       if (isResumeMiss(err)) {
         // The ONLY failure that rejects with ResumeUnavailableError. The caller
@@ -1524,28 +1658,39 @@ export const codexAdapter: HarnessAdapter = {
     }
 
     const session: CodexSession = {
-      client,
-      gate,
+      client, setTurnGate, effort: args.effort ?? args.permissions.effort, recoverySignal: signal,
       ...(startParams !== undefined ? { startParams } : {}),
     };
     SESSIONS.set(ref.token, session);
 
-    try {
-      // NEVER re-emits `started` — the contract forbids it on a resume.
-      await runTurn(
-        client,
-        gate,
-        // Phase 4: effort is a `turn/start` param, so a resumed turn has to
-        // re-supply it exactly as `start` does — same precedence rule.
-        buildTurnStartParams(ref.token, message, args.effort ?? args.permissions.effort),
-      );
-    } catch (err) {
-      await abandonTurn(ref.token, session);
-      throw err;
-    } finally {
-      session.turnId = gate.currentTurnId();
-      delete session.gate;
+    await runSessionTurn(ref.token, session, gate, message);
+  },
+
+  async prepareStreamContinuation(ref, signal) {
+    signal.throwIfAborted();
+    const session = SESSIONS.get(ref.token);
+    const previousGate = session?.mayContinue;
+    if (session === undefined || session.recoverySignal !== signal || session.gate !== undefined
+      || previousGate?.canContinue() !== true) {
+      throw new ResumeUnavailableError('the disconnected turn cannot continue in its original process');
     }
+    delete session.mayContinue;
+    const stillToolFree = await provedToolFree(session, ref.token, previousGate);
+    signal.throwIfAborted();
+    if (!stillToolFree) {
+      throw new ResumeUnavailableError('the disconnected turn is no longer safe to continue');
+    }
+    let used = false;
+    return async (message, onEvent) => {
+      signal.throwIfAborted();
+      if (used || !previousGate.canContinue() || SESSIONS.get(ref.token) !== session || session.gate !== undefined) {
+	throw new ResumeUnavailableError('the disconnected turn is no longer safe to continue');
+      }
+      used = true;
+      const gate = createTurnGate(onEvent, signal);
+      session.setTurnGate(gate);
+      await runSessionTurn(ref.token, session, gate, message);
+    };
   },
 
   async stop(ref: HarnessSessionRef): Promise<void> {

@@ -35,6 +35,7 @@ import {
 import { HOLD_MCP_TOOL_NAMES } from '../src/hold/mcp.ts';
 import { parseArgs as parseHoldArgs } from '../src/roles/hold.ts';
 import { normalizeStepPermissions } from '../src/harness/permissions.ts';
+import { HarnessStreamDisconnectedError } from '../src/harness/contract.ts';
 import type { AgentEvent, DeliverArgs, StartArgs } from '../src/harness/contract.ts';
 
 // ---------------------------------------------------------------------------
@@ -1381,6 +1382,7 @@ const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 const log = (o) => appendFileSync(spec.logFile, JSON.stringify(o) + '\\n');
 
 let elicitsOutstanding = 2;
+let turnCount = 0;
 
 function handle(m) {
   if (m.method === undefined && m.id !== undefined) {
@@ -1409,7 +1411,39 @@ function handle(m) {
     case 'thread/start':
       send({ id: m.id, result: { thread: { id: THREAD, sessionId: THREAD }, model: 'stub-selected-model' } });
       return;
+    case 'thread/read': {
+      const items = [{ type: 'userMessage' }];
+      if (spec.mode === 'stream-disconnect-with-tool') items.push({ type: 'mcpToolCall' });
+      const turns = [{ id: TURN, status: 'failed', itemsView: 'full', items }];
+      if (spec.mode === 'stream-disconnect-advanced') {
+	turns.push({ id: 'later-turn', status: 'completed', itemsView: 'full', items: [{ type: 'mcpToolCall' }] });
+      }
+      send({ id: m.id, result: { thread: { id: THREAD, turns } } });
+      return;
+    }
     case 'turn/start':
+      if (spec.mode.startsWith('stream-disconnect')) {
+	const id = turnCount++ === 0 ? TURN : '33333333-3333-4333-8333-333333333333';
+	const isFirst = id === TURN;
+	  if (!isFirst) {
+	    send({ method: 'turn/started', params: { threadId: THREAD, turn: { id: TURN, status: 'inProgress' } } });
+	    send({ method: 'turn/completed', params: {
+	      threadId: THREAD, turn: { id: TURN, status: 'failed', error: {
+		codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+	      } },
+	    } });
+	  }
+	  send({ method: 'turn/started', params: { threadId: THREAD, turn: { id, status: 'inProgress' } } });
+	  send({ id: m.id, result: { turn: { id, status: 'inProgress' } } });
+	const error = isFirst ? {
+	  codexErrorInfo: 'other',
+	  message: 'stream disconnected before completion: Transport error: network error: fixture',
+	} : null;
+	send({ method: 'turn/completed', params: { threadId: THREAD, turn: {
+	  id, status: isFirst ? 'failed' : 'completed', itemsView: 'notLoaded', items: [], error,
+	} } });
+	return;
+      }
       // The ACK, exactly as recorded: the turn is created, not finished.
       send({ id: m.id, result: { turn: { id: TURN, status: 'inProgress', error: null } } });
       send({ method: 'turn/started', params: { threadId: THREAD, turn: { id: TURN, status: 'inProgress' } } });
@@ -1485,6 +1519,42 @@ interface Stub {
   /** True while the stub process still exists. */
   alive(): boolean;
 }
+
+test('tool-free disconnect resumes on the same app-server and ignores the old turn', async (t) => {
+  const stub = useStub(t, 'stream-disconnect');
+  const signal = new AbortController().signal;
+  const ref = { harness: 'codex', token: STUB_THREAD };
+  const args: StartArgs = { ...deliverArgs(undefined, { cwd: stub.dir }), brief: 'initial task', streamRecoverySignal: signal };
+  await assert.rejects(codexAdapter.start(args, () => {}), HarnessStreamDisconnectedError);
+  const pid = stub.pid();
+  const resume = await codexAdapter.prepareStreamContinuation!(ref, signal);
+  await resume('continue once', () => {});
+  assert.equal(stub.pid(), pid);
+  assert.deepEqual(stub.received().map(call => call.method), [
+    'initialize', 'initialized', 'thread/start', 'turn/start', 'thread/read', 'thread/read', 'turn/start',
+  ]);
+  await codexAdapter.stop(ref);
+});
+
+test('a tool recorded in full failed-turn history blocks automatic continuation', async (t) => {
+  const stub = useStub(t, 'stream-disconnect-with-tool');
+  const signal = new AbortController().signal;
+  const args: StartArgs = { ...deliverArgs(undefined, { cwd: stub.dir }), brief: 'initial task', streamRecoverySignal: signal };
+  const ref = await codexAdapter.start(args, () => {});
+  await assert.rejects(codexAdapter.prepareStreamContinuation!(ref, signal), /cannot continue/);
+  assert.equal(stub.received().filter(call => call.method === 'turn/start').length, 1);
+  await codexAdapter.stop(ref);
+});
+
+test('a newer turn in the same thread blocks automatic continuation of an older turn', async (t) => {
+  const stub = useStub(t, 'stream-disconnect-advanced');
+  const signal = new AbortController().signal;
+  const args: StartArgs = { ...deliverArgs(undefined, { cwd: stub.dir }), brief: 'initial task', streamRecoverySignal: signal };
+  const ref = await codexAdapter.start(args, () => {});
+  await assert.rejects(codexAdapter.prepareStreamContinuation!(ref, signal), /cannot continue/);
+  assert.equal(stub.received().filter(call => call.method === 'turn/start').length, 1);
+  await codexAdapter.stop(ref);
+});
 
 /** Install the stub as `OWENLOOP_CODEX_BIN` for the duration of one test. */
 function useStub(t: { after(fn: () => void): void }, mode: string): Stub {
