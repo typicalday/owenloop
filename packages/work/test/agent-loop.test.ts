@@ -2385,6 +2385,65 @@ test('opted-in clean zero-input packets still require the independent observatio
   assert.deepEqual(adapter.calls, []);
 });
 
+test('native admission retries transient reads of the same held order with backoff', async () => {
+  const adapter = createFakeAdapter({ start: { events: [{ kind: 'turn_ended' }] } });
+  const first = agentOrder();
+  const { hub, calls } = mockHub({ getOrder: [first, agentOrder({ claimed: false, outcome: 'green' })] });
+  const delays: number[] = [];
+  const h = buildOpts({ hub, adapter, sleep: async (ms) => {
+    if (ms >= 500 && ms <= 30_000) delays.push(ms);
+    await macrotaskSleep();
+  } });
+  let reads = 0;
+  h.opts.observeNativeOrder = async (order, signal) => {
+    assert.equal(order, first.order);
+    assert.equal(signal.aborted, false);
+    assert.deepEqual(adapter.calls, []);
+    if (++reads <= 3) return { ok: false, retryableTransport: true, reason: 'reference-v2-unavailable: HTTP 502',
+      ...(reads === 2 ? { retryAfterMs: 4000 } : {}) };
+    return { ok: true, order, step: {} as never, packetDigest: 'packet', witnessDigest: 'witness',
+      inputs: [], observedAt: 0, expiresAt: 5_000 };
+  };
+  assert.equal(await createAgentRunLoop(h.opts).run(), 'submitted');
+  assert.equal(reads, 4);
+  assert.deepEqual(delays, [500, 4000, 2000]);
+  assert.equal(verbs(calls).includes('release'), false);
+  assert.equal(adapter.calls.filter(call => call.kind === 'start').length, 1);
+  assert.ok(h.errs.some(line => line.includes('HTTP 502') && line.includes('retrying in 2000ms')));
+});
+
+test('native admission cancels backoff when its lease is lost', async () => {
+  const adapter = createFakeAdapter();
+  const first = agentOrder();
+  const { hub, calls } = mockHub({ getOrder: [first] });
+  let endLease: (outcome: LeaseOutcome) => void;
+  const leaseEnd = new Promise<LeaseOutcome>(resolve => { endLease = resolve; });
+  const h = buildOpts({ hub, adapter,
+    leaseFactory: leaseOptions => ({
+      run() {
+	leaseOptions.onOrder?.(first);
+	return leaseEnd;
+      },
+      stop() { assert.fail('a lost lease must not be released'); },
+    }),
+    sleep: (ms, signal) => new Promise((_resolve, reject) => {
+      assert.equal(ms, 500);
+      assert.ok(signal);
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      endLease('lease-lost');
+    }),
+  });
+  let reads = 0;
+  h.opts.observeNativeOrder = async () => {
+    reads++;
+    return { ok: false, retryableTransport: true, reason: 'reference-v2-unavailable: HTTP 502' };
+  };
+  assert.equal(await createAgentRunLoop(h.opts).run(), 'lease-lost');
+  assert.equal(reads, 1);
+  assert.deepEqual(adapter.calls, []);
+  assert.deepEqual(calls, []);
+});
+
 // ---- stop() -----------------------------------------------------------------
 
 test('stop() tears the session down and releases the order', async () => {

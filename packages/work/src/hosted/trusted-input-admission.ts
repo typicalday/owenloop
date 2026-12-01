@@ -6,7 +6,7 @@ import type { ConsumedVerifier } from '../consumed-verifier.ts';
 import type { InstructionResolver, ResolvedHostedStep } from '../exec/instructions.ts';
 import type { OrderPacket } from '../hub/types.ts';
 import { bindTrustedReferenceV2 } from './trusted-input-binding.ts';
-import type { TrustedInputWitness, TrustedReferenceV2, TrustedReferenceV2Reader } from './trusted-reference-v2.ts';
+import { TrustedReferenceTransportError, type TrustedInputWitness, type TrustedReferenceV2, type TrustedReferenceV2Reader } from './trusted-reference-v2.ts';
 
 const MAX_OBSERVATION_MS = 5_000;
 const CLAIM_FACING_FIELDS = ['capabilities', 'crews', 'reroutedFrom', 'modifier', 'escalated',
@@ -54,7 +54,7 @@ export type TrustedInputAdmission = {
   expiresAt: number;
   inputs: TrustedInputWitness[];
   feedbackOmitted?: true;
-} | { ok: false; reason: string };
+} | { ok: false; reason: string; retryableTransport?: true; retryAfterMs?: number };
 
 export function hasUnsupportedFeedback(order: OrderPacket): boolean {
   return order.owes.some(owed => owed.reasons.length !== 0 || owed.judgmentRejects !== 0
@@ -81,6 +81,13 @@ export function createTrustedInputV2Admission(args: {
   const elapsedNow = args.elapsedNow ?? (() => performance.now());
   const clock = () => ({ wall: now(), elapsed: elapsedNow() });
   const refused = (reason: string): TrustedInputAdmission => ({ ok: false, reason });
+  const unavailable = (error: unknown, signal?: AbortSignal): TrustedInputAdmission => {
+    signal?.throwIfAborted();
+    if (!(error instanceof TrustedReferenceTransportError)) return refused('reference-v2-unavailable');
+    const reason = `reference-v2-unavailable: ${error.detail}`;
+    return { ok: false, reason, ...(error.retryable ? { retryableTransport: true } : {}),
+      ...(error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs }) };
+  };
   let canonicalWorkflow: string | undefined;
   return { async observe(privateOrder, signal) {
     signal?.throwIfAborted();
@@ -92,7 +99,7 @@ export function createTrustedInputV2Admission(args: {
     const omitFeedback = args.omitUnsupportedFeedback === true && hasFeedback;
     let response: Awaited<ReturnType<TrustedReferenceV2Reader['read']>>;
     try { response = await args.reader.read(signal, omitFeedback ? 'omit-v1' : undefined); }
-    catch { signal?.throwIfAborted();return refused('reference-v2-unavailable'); }
+    catch (error) { return unavailable(error, signal); }
     signal?.throwIfAborted();
     if (response.state !== 'available') return refused(`service-${response.state}`);
     const feedbackOmitted = response.feedback === 'omitted-v1';
@@ -173,7 +180,7 @@ export function createTrustedInputV2Admission(args: {
       started = finished;
       let renewed: Awaited<ReturnType<TrustedReferenceV2Reader['read']>>;
       try { renewed = await args.reader.read(signal, omitFeedback ? 'omit-v1' : undefined); }
-      catch { signal?.throwIfAborted();return refused('reference-v2-unavailable'); }
+      catch (error) { return unavailable(error, signal); }
       signal?.throwIfAborted();
       if (renewed.state !== 'available') return refused(`service-${renewed.state}`);
       if (valueDigestHex(renewed) !== initialDigest) return refused('claim-input-observation-changed');

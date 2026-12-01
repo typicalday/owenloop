@@ -13,7 +13,7 @@ import type { StepDef } from '../../../src/types.ts';
 import { def, input, step as testStep } from '../../../test/helpers.ts';
 import { bindTrustedReferenceV2 } from '../src/hosted/trusted-input-binding.ts';
 import { createTrustedInputV2Admission } from '../src/hosted/trusted-input-admission.ts';
-import { createTrustedReferenceV2Reader, parseTrustedReferenceV2 } from '../src/hosted/trusted-reference-v2.ts';
+import { createTrustedReferenceV2Reader, parseTrustedReferenceV2, TrustedReferenceTransportError } from '../src/hosted/trusted-reference-v2.ts';
 import type { TrustedReferenceV2 } from '../src/hosted/trusted-reference-v2.ts';
 
 const expected = { workflow: 'wf_example', run: 'run_example' };
@@ -134,6 +134,7 @@ test('worker-owned HTTPS POST binds bearer/body, refuses redirect, old Service, 
       assert.equal(req.headers.authorization, 'Bearer worker-secret');
       assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), expected);
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': cache,
+	...(status === 429 ? { 'retry-after': '3' } : {}),
 	...(status === 302 ? { location: 'https://elsewhere.example/steal' } : {}) });
       res.end(JSON.stringify(wire));
     });
@@ -145,10 +146,15 @@ test('worker-owned HTTPS POST binds bearer/body, refuses redirect, old Service, 
 	expected, getToken: async () => 'worker-secret', trustedCa: readFileSync(cert) });
       assert.deepEqual(await reader.read(), available());
       status = 302;
-      await assert.rejects(reader.read());
+      await assert.rejects(reader.read(), (error: unknown) => error instanceof TrustedReferenceTransportError
+	&& error.detail === 'HTTP 302' && !error.retryable);
       assert.equal(calls, 2, 'redirect target must never receive the bearer');
-      status = 404;
-      await assert.rejects(reader.read());
+      for (const candidate of [401, 403, 404, 408, 429, 502, 503, 504]) {
+	status = candidate;
+	await assert.rejects(reader.read(), (error: unknown) => error instanceof TrustedReferenceTransportError
+	  && error.detail === `HTTP ${candidate}` && error.retryable === (candidate >= 408)
+	  && error.retryAfterMs === (candidate === 429 ? 3000 : undefined));
+      }
       status = 200;
       wire = { ...available(), protocol: 'trusted-reference-read-v1' };
       await assert.rejects(reader.read());
