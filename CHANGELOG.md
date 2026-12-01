@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.52](https://github.com/typicalday/owenloop/compare/v0.5.51...v0.5.52) (2026-12-01)
+
+
+### Bug Fixes
+
+* **work:** honor witnessed absence in native model orders ([#423](https://github.com/typicalday/owenloop/issues/423)) ([d25d271](https://github.com/typicalday/owenloop/commit/d25d271ad4c68ccc5bc9aed9b0375771fe94c0a3))
+
 ## [0.5.51](https://github.com/typicalday/owenloop/compare/v0.5.50...v0.5.51) (2026-12-01)
 
 
