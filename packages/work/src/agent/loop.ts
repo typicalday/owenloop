@@ -1317,7 +1317,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     const initialBrief = (): string => {
       const brief = renderBrief(step.brief, spec);
       return feedbackOmitted
-	? `${brief}\n\nThis assignment was reoffered. Review feedback and the previous output are withheld pending verification. Use get_order to read the current inputs and complete the owed work.`
+	? `${brief}\n\nThis assignment was reoffered. Call get_order before revising your work. Use the current inputs and address any signed reviewer corrections it returns.`
 	: brief;
     };
     /** Built lazily: a cold start after a refused resume needs a FRESH one. */

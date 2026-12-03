@@ -10,7 +10,7 @@
  *
  * The second half is what stops a future `OWENLOOP_*` variable from silently
  * flowing to harness children. The first half is what makes the whole design
- * safe: the nine explicitly consumed child inputs are admitted, while the bearer
+ * safe: the explicitly consumed child inputs are admitted, while the bearer
  * and helper-only credential names remain denied.
  */
 import assert from 'node:assert/strict';
@@ -36,6 +36,8 @@ test('the admitted set includes only names with a reachable child consumer', () 
       'OWENLOOP_INSTRUCTION_CWD',
       'OWENLOOP_NATIVE_REWORK_FEEDBACK',
       'OWENLOOP_NO_KEYCHAIN',
+      'OWENLOOP_REVIEWER_WITNESS_KEY',
+      'OWENLOOP_REVIEWER_WITNESS_SOCKET',
       'OWENLOOP_RUN',
       'OWENLOOP_SESSION',
       'OWENLOOP_SHIFT_ID',
@@ -71,7 +73,7 @@ test('everything outside the OWENLOOP_ namespace passes through untouched', () =
   assert.deepEqual(filterOwenloopEnv(source), source);
 });
 
-test('inside the namespace the ten admitted inputs survive and everything else is denied', () => {
+test('inside the namespace admitted inputs survive and everything else is denied', () => {
   const out = filterOwenloopEnv({
     OWENLOOP_BUNDLE_DIR: '/bundle',
     OWENLOOP_CACHE_DIR: '/cache',
@@ -80,6 +82,8 @@ test('inside the namespace the ten admitted inputs survive and everything else i
     OWENLOOP_CREDENTIAL_COMMAND: '/bin/credential-helper',
     OWENLOOP_CREDENTIAL_COMMAND_TIMEOUT_MS: '2500',
     OWENLOOP_NO_KEYCHAIN: '1',
+    OWENLOOP_REVIEWER_WITNESS_KEY: '/trusted/reviewer.pub',
+    OWENLOOP_REVIEWER_WITNESS_SOCKET: '/trusted/history.sock',
     OWENLOOP_RUN: 'run-1',
     OWENLOOP_SESSION: 'sess-1',
     OWENLOOP_WORKFLOW: 'wf-1',
@@ -101,6 +105,8 @@ test('inside the namespace the ten admitted inputs survive and everything else i
     OWENLOOP_CREDENTIAL_COMMAND: '/bin/credential-helper',
     OWENLOOP_CREDENTIAL_COMMAND_TIMEOUT_MS: '2500',
     OWENLOOP_NO_KEYCHAIN: '1',
+    OWENLOOP_REVIEWER_WITNESS_KEY: '/trusted/reviewer.pub',
+    OWENLOOP_REVIEWER_WITNESS_SOCKET: '/trusted/history.sock',
     OWENLOOP_RUN: 'run-1',
     OWENLOOP_SESSION: 'sess-1',
     OWENLOOP_WORKFLOW: 'wf-1',

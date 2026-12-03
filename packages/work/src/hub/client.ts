@@ -67,6 +67,8 @@ export interface HubClientOptions {
   getToken: () => Promise<string>;
   /** Override the transport in tests; defaults to the global `fetch`. */
   fetchImpl?: typeof fetch;
+  /** Bind ordinary native claims for the opt-in signed reviewer protocol. */
+  reviewerFeedback?: boolean;
 }
 
 export interface HubClient {
@@ -251,7 +253,8 @@ export function createHubClient(opts: HubClientOptions): HubClient {
     whatsNext: async (req, signal) => {
       // A legacy targeted poll may create a claim before its response can be checked.
       const path = req.serve_commands ? 'command_lane/v1/whats_next' : 'whats_next';
-      const result = await post<WhatsNextResponse>(path, req, signal);
+      const result = await post<WhatsNextResponse>(path, opts.reviewerFeedback && !req.serve_commands
+	? { ...req, reviewer_feedback: 'lease-v1' } : req, signal);
       if (req.serve_commands && (result.command_lane !== 'grant-v1' || result.orders?.some(order => order.worker !== 'command'))) {
         throw new Error('Hub did not acknowledge a command-only grant lane; no work may be dispatched');
       }

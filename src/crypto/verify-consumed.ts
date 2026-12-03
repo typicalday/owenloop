@@ -174,7 +174,11 @@ function candidateFromGrant(raw: Uint8Array, targetKeyId: string): SignerCandida
   }
 }
 
-function deriveCandidate(input: VerifyConsumedInput, targetKeyId: string): SignerCandidate | ConsumedVerdict {
+type SubmissionVerificationContext = Omit<VerifyConsumedInput, 'value'>;
+type PriorSubmissionDigest = Omit<SubmissionVerificationContext, 'relay' | 'expectedVersion' | 'expectedWorkflow'>
+  & { digest: string; run: string; step: string; defDigest: string; expectedVersion: number; expectedWorkflow: string };
+
+function deriveCandidate(input: SubmissionVerificationContext, targetKeyId: string): SignerCandidate | ConsumedVerdict {
   if (input.orgRootPublicKey.trim() === '') return unverifiable('prerequisite: no org-root anchor is configured');
 
   let root: ReturnType<typeof publicKeyDescriptor>;
@@ -229,9 +233,24 @@ function chainOptions(options: VerifyConsumedOptions): ChainOptions {
 }
 
 /** Verify one consumed value and its producer's enrollment/scope evidence. */
-export async function verifyConsumed(
+export function verifyConsumed(
   input: VerifyConsumedInput,
   options: VerifyConsumedOptions = {},
+): Promise<ConsumedVerdict> {
+  return verifySubmission(input, options, () => valueDigestHex(input.value));
+}
+
+/** Verify the producer proof for the exact version and digest named by a signed
+ * reviewer correction. The historical value itself is not sent to the maker. */
+export function verifyPriorSubmissionDigest(input: PriorSubmissionDigest): Promise<ConsumedVerdict> {
+  return verifySubmission(input, {}, () => input.digest, input);
+}
+
+async function verifySubmission(
+  input: SubmissionVerificationContext,
+  options: VerifyConsumedOptions,
+  deliveredValueDigest: () => string,
+  source?: { run: string; step: string; defDigest: string },
 ): Promise<ConsumedVerdict> {
   if (input.proof === undefined) return { kind: 'absent' };
   if (!Number.isInteger(input.at) || input.at < 0) return invalid(`prerequisite: validation instant '${String(input.at)}' is not a non-negative integer`);
@@ -269,6 +288,9 @@ export async function verifyConsumed(
   if (input.relay === undefined && input.expectedWorkflow !== undefined && record.workflow !== input.expectedWorkflow) {
     return invalid(`workflow: signed submission workflow '${record.workflow}' does not match expected workflow '${input.expectedWorkflow}'`);
   }
+  if (source && (record.run !== source.run || record.step !== source.step || record.defDigest !== source.defDigest)) {
+    return invalid('definition: signed submission does not match the expected producer run, step, and definition');
+  }
 
   // Calls boundary: a relayed record was signed by the CHILD for its own
   // outcome. It is admitted for the parent path only when it was signed for
@@ -292,7 +314,7 @@ export async function verifyConsumed(
 
   let deliveredDigest: string;
   try {
-    deliveredDigest = valueDigestHex(input.value);
+    deliveredDigest = deliveredValueDigest();
   } catch (error) {
     return invalid(`value-digest: delivered artifact '${input.path}' cannot be canonically represented: ${error instanceof Error ? error.message : String(error)}`);
   }

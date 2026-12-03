@@ -98,6 +98,9 @@ export const ADMITTED_OWENLOOP_KEYS: ReadonlySet<string> = new Set([
   'OWENLOOP_INSTRUCTION_CWD',
   // Ordinary `hold --mcp` must use the same rework projection as its parent.
   'OWENLOOP_NATIVE_REWORK_FEEDBACK',
+  // The hold mount's public trust anchor and operator-owned Unix socket.
+  'OWENLOOP_REVIEWER_WITNESS_KEY',
+  'OWENLOOP_REVIEWER_WITNESS_SOCKET',
   // The step agent and anything it runs. Identifies the workflow instance.
   'OWENLOOP_WORKFLOW',
   // The step agent and anything it runs. Identifies the current run.

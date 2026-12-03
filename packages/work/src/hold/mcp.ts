@@ -52,8 +52,10 @@ import { buildSubmitProof, type SubmissionKeyManager } from '../submit-proof.ts'
 import { readSubmitValueFile } from '../submit-file.ts';
 import { readContainedFile } from '../contained-path.ts';
 import { normalizeSubmitValue } from '../submit-value.ts';
+import { valueDigestHex } from '../../../../src/crypto/canonical.ts';
 import type { SshProcessAdapter } from '../../../../src/crypto/ssh.ts';
 import type { ConsumedVerifier } from '../consumed-verifier.ts';
+import type { NativeReviewerFeedback, VerifiedReviewerCorrection } from '../hosted/reviewer-feedback.ts';
 import { hasUnsupportedFeedback, type TrustedInputAdmission } from '../hosted/trusted-input-admission.ts';
 import { createHoldLoop, type HoldLoop, type HoldOutcome } from './loop.ts';
 
@@ -81,6 +83,7 @@ export interface HoldMcpDeps {
     { ok: true; requiresInputWitness?: true } | { ok: false; reason: string }>;
   /** Independent Service v2 admission for held input paths, including present ones. */
   trustedInputV2?: { observe(order: OrderPacket, signal?: AbortSignal): Promise<TrustedInputAdmission> };
+  reviewerFeedback?: NativeReviewerFeedback;
   /** Includes zero-input packets, which otherwise use static compatibility. */
   requireTrustedInputV2?: boolean;
   /** Let a native model tool reread a transiently unavailable witness for its held order. */
@@ -158,7 +161,7 @@ function guessContentType(path: string): string {
  * particular, hub-carried static extensions, schema and previousValue do not
  * inherit authenticity from a valid consumes/reasons proof. */
 function orderView(res: GetOrderResponse, inputWitnesses?: Array<{ path: string; version: number; present: boolean }>,
-  feedbackOmitted?: true): unknown {
+  feedbackOmitted?: true, corrections?: VerifiedReviewerCorrection[]): unknown {
   const order = res.order;
   if (order === null) return { workflow: res.workflow, run: res.run, order: null };
   return {
@@ -174,7 +177,8 @@ function orderView(res: GetOrderResponse, inputWitnesses?: Array<{ path: string;
       outputs: order.outputs,
       consumes: order.consumes,
       ...(inputWitnesses === undefined ? {} : { inputWitnesses }),
-      ...(feedbackOmitted ? { reworkFeedback: 'withheld' } : {}),
+      ...(feedbackOmitted && !corrections?.length ? { reworkFeedback: 'withheld' } : {}),
+      ...(corrections?.length ? { reviewerCorrections: corrections } : {}),
       owes: order.owes.map((owed) => ({
 	path: owed.path,
 	...(owed.version === undefined ? {} : { version: owed.version }),
@@ -211,6 +215,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
   let inputWitnesses: Array<{ path: string; version: number; present: boolean }> | undefined;
   let firstContact: GetOrderResponse | undefined;
   let captured: GetOrderResponse | undefined;
+  let shownCorrections: { revision: number; digest: string } | undefined;
   // A newer failed observation invalidates requests already awaiting an older
   // witness. Their late completion cannot restore model data or write authority.
   let refusalRevision = 0;
@@ -295,6 +300,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
     observationLifetime.abort();
     observationLifetime = new AbortController();
     captured = undefined;
+    shownCorrections = undefined;
   }
 
   function identityGuard(res: GetOrderResponse): ToolResult | undefined {
@@ -424,8 +430,9 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
     }
   }
 
-  function gatedView(res: GetOrderResponse, revision: number, witnesses?: Array<{ path: string; version: number; present: boolean }>): ToolResult {
-    const result = textResult(orderView(res, witnesses, v2Pin?.feedbackOmitted));
+  function gatedView(res: GetOrderResponse, revision: number, witnesses?: Array<{ path: string; version: number; present: boolean }>,
+    corrections?: VerifiedReviewerCorrection[]): ToolResult {
+    const result = textResult(orderView(res, witnesses, v2Pin?.feedbackOmitted, corrections));
     gatedResults.set(result, { response: res, revision });
     return result;
   }
@@ -433,7 +440,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
   const getOrderTool: ToolRegistration = {
     name: 'get_order',
     description:
-      "Return the bound run's gated dynamic order state: consumed inputs, owed paths, and rejection reasons. Static task instructions and schemas come from the locally verified workflow definition or agent brief, not this tool. Takes no arguments.",
+      "Return the bound run's verified inputs, owed paths, and any signed reviewer corrections. Call this before submitting revised work. Static instructions and schemas come from the locally verified workflow definition or agent brief. Takes no arguments.",
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     handler: async (_args, ctx) => {
       const requestRevision = refusalRevision;
@@ -450,8 +457,12 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
 	  const afterGate = terminalGuard(refused === undefined ? requestRevision : undefined, ctx);
 	  if (afterGate !== undefined) return afterGate;
 	  if (refused !== undefined) return refused;
+	  const corrections = res.order ? await deps.reviewerFeedback?.read(res.order, controller.signal) : undefined;
+	  const afterFeedback = terminalGuard(requestRevision, ctx);
+	  if (afterFeedback !== undefined) return afterFeedback;
+	  if (corrections?.length) shownCorrections = { revision: requestRevision, digest: valueDigestHex(corrections) };
 	  captured = res;
-	  return gatedView(res, requestRevision, inputWitnesses);
+	  return gatedView(res, requestRevision, inputWitnesses, corrections);
 	} catch {
 	  const cancelled = terminalGuard(requestRevision, ctx);
 	  if (cancelled !== undefined) return cancelled;
@@ -587,6 +598,14 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
 	  const fresh = await hub.getOrder({ workflow, run, ...holderReq }, cancellation.signal);
 	  const refusedFresh = await gate(fresh, requestRevision, cancellation.signal);
 	  if (refusedFresh !== undefined) return refusedFresh;
+	  const corrections = fresh.order ? await deps.reviewerFeedback?.read(fresh.order, cancellation.signal) : undefined;
+	  if (corrections?.length && (shownCorrections?.revision !== requestRevision ||
+	      shownCorrections.digest !== valueDigestHex(corrections))) {
+	    return textResult({ error: 'Call get_order and address the signed reviewer corrections before submitting.' }, true);
+	  }
+	  if (shownCorrections?.revision === requestRevision && !corrections?.length) {
+	    return textResult({ error: 'Signed reviewer corrections are unavailable for this assignment.' }, true);
+	  }
 	}
 	const beforeSubmit = terminalGuard(requestRevision, ctx);
         if (beforeSubmit !== undefined) return beforeSubmit;
@@ -645,14 +664,21 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
       let active = true;
       ctx.onCancel(() => { if (active) cancellation.abort(); });
       try {
-	if (deps.trustedInputV2) {
-	  const current = await hub.getOrder({ workflow, run, ...holderReq }, cancellation.signal);
+	let current: GetOrderResponse | undefined;
+	if (deps.trustedInputV2 || deps.reviewerFeedback) {
+	  current = await hub.getOrder({ workflow, run, ...holderReq }, cancellation.signal);
 	  const refused = await gate(current, requestRevision, cancellation.signal);
 	  if (refused !== undefined) return refused;
 	  const afterGate = terminalGuard(requestRevision, ctx);
 	  if (afterGate !== undefined) return afterGate;
 	}
-        const res = await hub.reject({ workflow, run, path, text, ...(requested === undefined ? {} : { requested }) });
+        const request = { workflow, run, path, text, ...(requested === undefined ? {} : { requested }) };
+        if (deps.reviewerFeedback && (!current?.order || !v2Pin)) {
+	  return textResult({ error: 'Signed rejection requires a verified held order' }, true);
+	}
+        const signed = deps.reviewerFeedback
+	  ? await deps.reviewerFeedback.reject(request, current!.order!, cancellation.signal) : undefined;
+        const res = signed ?? await hub.reject(request);
         if (res.closed === true) loop.stop('submitted', { release: false });
         return textResult({ ok: res.ok, closed: res.closed ?? false, text: res.text });
       } catch (e) {

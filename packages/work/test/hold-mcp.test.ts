@@ -1261,6 +1261,7 @@ test('put_file_artifact refuses once the hold is terminal', async () => {
 // Hermetic input-boundary tests, not deployed workflow acceptance evidence.
 function optionalInputHolder(cfg: { required?: boolean; producer?: boolean; supplied?: boolean;
   workdir?: string; canonicalChild?: boolean; conditional?: boolean; admissionNow?: () => number; proofHook?: () => Promise<void>;
+  reviewerFeedback?: Parameters<typeof createHoldMcp>[0]['reviewerFeedback'];
   omitUnsupportedFeedback?: boolean } = {}) {
   const definition = buildDef({ name: 'optional-input-holder',
     inputs: [{ name: 'optional', seedOwed: cfg.required ?? false }],
@@ -1304,6 +1305,7 @@ function optionalInputHolder(cfg: { required?: boolean; producer?: boolean; supp
   const { hub, calls } = mockHub({ getOrder: response });
   const mount = createHoldMcp(deps(hub, { trustedInputV2, workdir: cfg.workdir ?? process.cwd(),
     requireTrustedInputV2: cfg.omitUnsupportedFeedback,
+    reviewerFeedback: cfg.reviewerFeedback,
     ...(cfg.conditional ? { tools: ['get_order'], owedVersionMode: 'conditional-v1' } : {}),
     // Legacy exact membership refuses this order. The service witness must
     // be consulted; accepting via a softened legacy verifier would fail.
@@ -1535,6 +1537,34 @@ test('opt-in native rework exposes current inputs and owed versions while withho
   assert.equal((await submit.handler({ path: 'plan', value: {} }, ctx)).isError, undefined);
   Object.assign(f.wire, { feedback: undefined });
   assert.equal((await submit.handler({ path: 'plan', value: {} }, ctx)).isError, true);
+  assert.equal(f.calls.filter(call => call.verb === 'submit').length, 1);
+});
+
+test('replacement maker must receive current signed corrections before submitting', async () => {
+  let reason: string | undefined = 'Include untracked files in the acceptance check';
+  const f = optionalInputHolder({ supplied: true, omitUnsupportedFeedback: true, reviewerFeedback: {
+    async read() { return reason ? [{ path: 'plan', rejectedVersion: 1, reviewer: 'audit', reason }] : []; },
+    async reject() { throw new Error('unexpected rejection'); },
+    async close() {},
+  } });
+  const owed = f.response.order!.owes[0]!;
+  owed.version = f.wire.order.owes[0]!.version = 2;
+  owed.reasons = [{ text: 'unsigned history', at: 1, action: 'reject', by: 'audit', kind: 'judgment' }];
+  Object.assign(f.wire, { feedback: 'omitted-v1' });
+  const get = () => tool(f.mount.tools, 'get_order').handler({}, ctx);
+  const submit = () => tool(f.mount.tools, 'submit').handler({ path: 'plan', value: {} }, ctx);
+  assert.match(parse(await submit()).error, /Call get_order/);
+  const first = await get();
+  assert.equal(parse(first).order.reviewerCorrections[0].reason, reason);
+  assert.equal(parse(first).order.reworkFeedback, undefined);
+  assert.doesNotMatch(JSON.stringify(first), /unsigned history/);
+  reason = undefined;
+  assert.match(parse(await submit()).error, /unavailable/);
+  reason = 'Check staged, unstaged, and untracked files';
+  assert.match(parse(await submit()).error, /Call get_order/);
+  assert.equal(f.calls.some(call => call.verb === 'submit'), false);
+  assert.equal(parse(await get()).order.reviewerCorrections[0].reason, reason);
+  assert.equal((await submit()).isError, undefined);
   assert.equal(f.calls.filter(call => call.verb === 'submit').length, 1);
 });
 
