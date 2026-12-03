@@ -176,7 +176,7 @@ function candidateFromGrant(raw: Uint8Array, targetKeyId: string): SignerCandida
 
 type SubmissionVerificationContext = Omit<VerifyConsumedInput, 'value'>;
 type PriorSubmissionDigest = Omit<SubmissionVerificationContext, 'relay' | 'expectedVersion' | 'expectedWorkflow'>
-  & { digest: string; step: string; defDigest: string; expectedVersion: number; expectedWorkflow: string };
+  & { digest: string; run: string; step: string; defDigest: string; expectedVersion: number; expectedWorkflow: string };
 
 function deriveCandidate(input: SubmissionVerificationContext, targetKeyId: string): SignerCandidate | ConsumedVerdict {
   if (input.orgRootPublicKey.trim() === '') return unverifiable('prerequisite: no org-root anchor is configured');
@@ -243,14 +243,14 @@ export function verifyConsumed(
 /** Verify the producer proof for the exact version and digest named by a signed
  * reviewer correction. The historical value itself is not sent to the maker. */
 export function verifyPriorSubmissionDigest(input: PriorSubmissionDigest): Promise<ConsumedVerdict> {
-  return verifySubmission(input, {}, () => input.digest, { step: input.step, defDigest: input.defDigest });
+  return verifySubmission(input, {}, () => input.digest, input);
 }
 
 async function verifySubmission(
   input: SubmissionVerificationContext,
   options: VerifyConsumedOptions,
   deliveredValueDigest: () => string,
-  source?: { step: string; defDigest: string },
+  source?: { run: string; step: string; defDigest: string },
 ): Promise<ConsumedVerdict> {
   if (input.proof === undefined) return { kind: 'absent' };
   if (!Number.isInteger(input.at) || input.at < 0) return invalid(`prerequisite: validation instant '${String(input.at)}' is not a non-negative integer`);
@@ -288,8 +288,8 @@ async function verifySubmission(
   if (input.relay === undefined && input.expectedWorkflow !== undefined && record.workflow !== input.expectedWorkflow) {
     return invalid(`workflow: signed submission workflow '${record.workflow}' does not match expected workflow '${input.expectedWorkflow}'`);
   }
-  if (source && (record.step !== source.step || record.defDigest !== source.defDigest)) {
-    return invalid('definition: signed submission does not match the expected producer step and definition');
+  if (source && (record.run !== source.run || record.step !== source.step || record.defDigest !== source.defDigest)) {
+    return invalid('definition: signed submission does not match the expected producer run, step, and definition');
   }
 
   // Calls boundary: a relayed record was signed by the CHILD for its own

@@ -30,6 +30,7 @@ test('native feedback verifies a signed correction and retries the identical rej
   const origin = 'https://reviewer.example.test';
   const workflow = 'wf_' + '1'.repeat(24), frame = 'wf_' + '2'.repeat(24);
   const maker = 'run_' + '3'.repeat(24), reviewer = 'run_' + '4'.repeat(24);
+  const originalMaker = 'run_' + '5'.repeat(24);
   const defDigest = 'a'.repeat(64), principal = 'proof-auditor', pool = 'audit', org = 'staging-org';
   const keyPath = join(dir, 'root');
   execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', keyPath]);
@@ -54,17 +55,18 @@ test('native feedback verifies a signed correction and retries the identical rej
   writeFileSync(join(grantsDir(env), 'reviewer.grant.dsse'), envelope);
   writeFileSync(join(grantsDir(env), 'maker.grant.dsse'), makerEnvelope);
   const checkpointText = JSON.stringify({ type: 'owenloop.reviewer-roster-checkpoint.v1', org, workflow,
-    rootPublicKey: rootKey, pool, sequence: 1, rosterSha256: valueDigestHex([envelope, makerEnvelope]
+    rootPublicKey: rootKey, witnessPublicKey: readFileSync(witnessKeyPath + '.pub', 'utf8').trim().split(/\s+/, 2).join(' '),
+    pool, sequence: 1, rosterSha256: valueDigestHex([envelope, makerEnvelope]
       .map(bytes => createHash('sha256').update(bytes).digest('hex')).sort()) });
   const checkpoint = { statement: checkpointText, digest: valueDigestHex(checkpointText),
     signature: (await rootSigner.sign(Buffer.from(checkpointText))).sig.toString('base64') };
 
   const path = 'executionPackage';
-  const step = 'pstack-work-audit';
+  const step = 'audit';
   const reason = 'Please check the total.';
   const previous = { total: 14 };
   const previousProof = await keyManager.withSigningKey(makerRef, makerPath => signSubmission(buildSubmissionRecord({
-    run: 'run_' + '5'.repeat(24), workflow: frame, defDigest, step: 'pstack-work-plan', key: '',
+    run: originalMaker, workflow: frame, defDigest, step: 'planner', key: '',
     produced: [{ artifact: path, version: 1, value: previous }], consumedFingerprint: {},
     producerKeyId: makerKey.keyid, timestamp: Date.now(),
   }), createSshSigner({ namespace: DSSE_SSH_NAMESPACE, signKeyPath: makerPath })));
@@ -86,13 +88,14 @@ test('native feedback verifies a signed correction and retries the identical rej
     protocol: 'reviewer-feedback-v1', workflow, frame, run: maker, definitionDigest: defDigest, orderDigest: 'b'.repeat(64),
     checkpoint, corrections: [{ path, version: 2, proposal, signature: await sign(proposal),
       previousValueDigest: valueDigestHex(previous), historyDigest: valueDigestHex([]), ordinal: 1,
-      prior: { version: 1, proof: previousProof } }],
+      prior: { version: 1, run: originalMaker, proof: previousProof } }],
   };
   let refuseWitness = false;
   const witnessed = {
-    type: 'owenloop.reviewer-feedback-head.v1', workflow, frame, run: maker, step: 'pstack-work-plan', definitionDigest: defDigest,
+    type: 'owenloop.reviewer-feedback-head.v1', workflow, frame, run: maker, step: 'planner', definitionDigest: defDigest,
     orderDigest: response.orderDigest, policy: 'signed', owed: [{ path, version: 2 }], corrections: [{
       path, rejectedVersion: 1, priorValueDigest: valueDigestHex(previous), priorProofDigest: valueDigestHex(previousProof),
+      producerRun: originalMaker,
       reviewerOrderDigest: 'c'.repeat(64), proposalDigest: valueDigestHex(proposal), historyDigest: valueDigestHex([]), ordinal: 1,
       checkpointDigest: checkpoint.digest,
     }],
@@ -100,7 +103,8 @@ test('native feedback verifies a signed correction and retries the identical rej
   const witnessedIntent = {
     type: 'owenloop.reviewer-feedback-intent.v1', org, workflow, frame, reviewerRun: reviewer,
     reviewerOrderDigest: 'c'.repeat(64), path, version: 1, priorValueDigest: valueDigestHex(previous),
-    proposalDigest: valueDigestHex(proposal), historyDigest: valueDigestHex([]), ordinal: 1, checkpointDigest: checkpoint.digest,
+    priorProofDigest: valueDigestHex(previousProof), proposalDigest: valueDigestHex(proposal),
+    historyDigest: valueDigestHex([]), ordinal: 1, checkpointDigest: checkpoint.digest,
   };
   const witness = createServer(async (request, reply) => {
     try {
@@ -120,7 +124,7 @@ test('native feedback verifies a signed correction and retries the identical rej
   await new Promise<void>((resolve, reject) => witness.once('error', reject).listen(socketPath, resolve));
   t.after(() => witness.close());
   const packet = {
-    workflow: frame, run: maker, defDigest, step: 'pstack-work-plan', key: '', inputs: [], outputs: [path], consumes: {},
+    workflow: frame, run: maker, defDigest, step: 'planner', key: '', inputs: [], outputs: [path], consumes: {},
     owes: [{ path, version: 2, reasons: [], judgmentRejects: 0, schemaRejects: 0 }],
   } satisfies OrderPacket;
   const credential = `rs1.rs_${'0'.repeat(36)}.${'s'.repeat(43)}`;
@@ -174,7 +178,7 @@ test('native feedback verifies a signed correction and retries the identical rej
 
   const nativeAuditor = create(reviewer);
   const held = { ...packet, run: reviewer, step, inputs: [path], consumes: { [path]: previous },
-    consumedFingerprint: { [path]: 1 }, outputs: [], owes: [] };
+    consumesProof: JSON.stringify({ [path]: previousProof }), consumedFingerprint: { [path]: 1 }, outputs: [], owes: [] };
   refuseWitness = true;
   await assert.rejects(nativeAuditor.reject({ workflow, run: reviewer, path, text: reason }, held), /witness refused/);
   assert.equal(attempts.length, 0);

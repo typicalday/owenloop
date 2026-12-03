@@ -23,6 +23,7 @@ export interface ReviewerHistoryCorrection {
   rejectedVersion: number;
   priorValueDigest: string;
   priorProofDigest: string;
+  producerRun: string;
   reviewerOrderDigest: string;
   proposalDigest: string;
   historyDigest: string;
@@ -30,7 +31,7 @@ export interface ReviewerHistoryCorrection {
   checkpointDigest: string;
 }
 
-export type ReviewerPendingJudgment = Omit<ReviewerHistoryCorrection, 'rejectedVersion' | 'priorProofDigest'>
+export type ReviewerPendingJudgment = Omit<ReviewerHistoryCorrection, 'rejectedVersion' | 'producerRun'>
   & { org: string; workflow: string; frame: string; reviewerRun: string; version: number };
 
 /** The Unix-socket authority runs outside the worker and Hub trust domains.
@@ -48,16 +49,22 @@ export function assertLegacyReviewerAssignment(env: Record<string, string | unde
   return assertWitness(env, '/v1/legacy', 'owenloop.reviewer-feedback-legacy.v1', assignment, signal);
 }
 
+export function reviewerWitnessPublicKey(env: Record<string, string | undefined>): string {
+  const keyPath = env['OWENLOOP_REVIEWER_WITNESS_KEY'];
+  if (!keyPath || !isAbsolute(keyPath) || !lstatSync(keyPath).isFile()) {
+    throw new Error('Independent reviewer history witness public key is unavailable');
+  }
+  return readFileSync(keyPath, 'utf8').trim().split(/\s+/).slice(0, 2).join(' ');
+}
+
 async function assertWitness(env: Record<string, string | undefined>, path: string, type: string,
   fields: ReviewerHistoryHead | ReviewerPendingJudgment |
     Pick<ReviewerHistoryHead, 'workflow' | 'frame' | 'run' | 'step' | 'definitionDigest'>, signal?: AbortSignal) {
   const socketPath = env['OWENLOOP_REVIEWER_WITNESS_SOCKET'];
-  const keyPath = env['OWENLOOP_REVIEWER_WITNESS_KEY'];
-  if (!socketPath || !keyPath || !isAbsolute(socketPath) || !isAbsolute(keyPath) ||
-      !lstatSync(socketPath).isSocket() || !lstatSync(keyPath).isFile()) {
+  if (!socketPath || !isAbsolute(socketPath) || !lstatSync(socketPath).isSocket()) {
     throw new Error('Independent reviewer history witness is unavailable');
   }
-  const publicKey = readFileSync(keyPath, 'utf8').trim();
+  const publicKey = reviewerWitnessPublicKey(env);
   const statement = JSON.stringify({ type, nonce: randomBytes(32).toString('hex'), expiresAt: Date.now() + 5_000, ...fields });
   const abort = AbortSignal.timeout(3000);
   const response = await new Promise<string>((resolve, reject) => {
@@ -90,6 +97,7 @@ async function assertWitness(env: Record<string, string | undefined>, path: stri
     if (!await signer.verify(Buffer.from(statement), decodeBase64Strict(proof.signature))) throw new Error('Reviewer history witness signature refused');
     abort.throwIfAborted();
     signal?.throwIfAborted();
+    return { statement, signature: proof.signature as string };
   } finally {
     signer.dispose?.();
   }

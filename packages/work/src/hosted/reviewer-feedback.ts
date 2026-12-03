@@ -9,7 +9,7 @@ import { loadGrants, loadRevocations, resolveOrgRoot } from '../../../../src/cry
 import { createSshSigner } from '../../../../src/crypto/ssh.ts';
 import { verifyPriorSubmissionDigest } from '../../../../src/crypto/verify-consumed.ts';
 import type { OrderPacket, RejectRequest, RejectResponse } from '../hub/types.ts';
-import { assertLegacyReviewerAssignment, assertReviewerHistoryHead, assertReviewerPendingJudgment,
+import { assertLegacyReviewerAssignment, assertReviewerHistoryHead, assertReviewerPendingJudgment, reviewerWitnessPublicKey,
   type ReviewerHistoryCorrection } from './reviewer-history-witness.ts';
 
 const MAX_RESPONSE = 512 * 1024;
@@ -60,6 +60,7 @@ async function verifiedCheckpoint(value: unknown, workflow: string, env: Record<
   if (policy.type !== 'owenloop.reviewer-roster-checkpoint.v1' || policy.workflow !== workflow ||
       typeof policy.org !== 'string' || typeof policy.pool !== 'string' || !Number.isSafeInteger(policy.sequence) ||
       policy.rootPublicKey !== trust.rootKey || policy.rosterSha256 !== trust.hash ||
+      policy.witnessPublicKey === trust.rootKey || policy.witnessPublicKey !== reviewerWitnessPublicKey(env) ||
       checkpoint.digest !== valueDigestHex(checkpoint.statement) ||
       !await verify(trust.rootKey, checkpoint.statement as string, checkpoint.signature)) {
     throw new Error('Reviewer checkpoint does not match the locally trusted roster');
@@ -225,6 +226,7 @@ export function createNativeReviewerFeedback(opts: ReviewerFeedbackOptions): Nat
 	    proposal.historyDigest !== correction.historyDigest || typeof proposal.historyDigest !== 'string' || !hex.test(proposal.historyDigest) ||
 	    typeof proposal.previousValueDigest !== 'string' || !hex.test(proposal.previousValueDigest) ||
 	    proposal.previousValueDigest !== correction.previousValueDigest || prior.version !== proposal.version ||
+	    typeof prior.run !== 'string' || !/^run_[a-f0-9]{24}$/.test(prior.run) || prior.run === order.run || prior.run === proposal.run ||
 	    typeof prior.proof !== 'string' || prior.proof.length > 65_536 ||
 	    binding.version !== proposal.version || binding.principal !== proposal.principal ||
 	    binding.root !== policy.rootKey || binding.pool !== policy.pool || binding.signatureFormat !== 'sshsig' ||
@@ -232,7 +234,7 @@ export function createNativeReviewerFeedback(opts: ReviewerFeedbackOptions): Nat
 	const key = publicKey(binding.key);
 	const { rootKey, grants, revocations, at } = policy;
 	const source = await verifyPriorSubmissionDigest({ path, digest: proposal.previousValueDigest, proof: prior.proof,
-	  expectedWorkflow: order.workflow, expectedVersion: version - 1, step: order.step, defDigest: order.defDigest,
+	  expectedWorkflow: order.workflow, expectedVersion: version - 1, run: prior.run, step: order.step, defDigest: order.defDigest,
 	  orgRootPublicKey: rootKey, grants, revocations, at, demand: {} });
 	const verdict = await validateProducer({ targetKeyId: fingerprint(binding.key), orgRootPublicKey: rootKey,
 	  grants, revocations, at, demand: { pool: policy.pool } });
@@ -244,7 +246,8 @@ export function createNativeReviewerFeedback(opts: ReviewerFeedbackOptions): Nat
 	  throw new Error('Reviewer correction signatures refused');
 	}
 	head.push({ path, rejectedVersion: version - 1,
-	  priorValueDigest: proposal.previousValueDigest, priorProofDigest: valueDigestHex(prior.proof), reviewerOrderDigest: binding.orderDigest,
+	  priorValueDigest: proposal.previousValueDigest, priorProofDigest: valueDigestHex(prior.proof),
+	  producerRun: prior.run, reviewerOrderDigest: binding.orderDigest,
 	  proposalDigest: valueDigestHex(correction.proposal), historyDigest: proposal.historyDigest,
 	  ordinal: proposal.ordinal, checkpointDigest: String(policy.checkpoint),
 	});
@@ -273,6 +276,14 @@ export function createNativeReviewerFeedback(opts: ReviewerFeedbackOptions): Nat
 	return undefined;
       }
       const credential = current.credential;
+      const proofMap = order.consumesProof;
+      if (typeof proofMap !== 'string' || proofMap.length > MAX_RESPONSE) {
+	throw new Error('Signed rejection requires the original producer proof');
+      }
+      const consumedProof = record(JSON.parse(proofMap))[path];
+      if (typeof consumedProof !== 'string' || consumedProof.length > 65_536) {
+	throw new Error('Signed rejection requires a bounded original producer proof');
+      }
       const keys = new PrincipalKeyManager({ env: opts.env });
       const ref = keys.resolveRef(origin.origin, 'agent');
       if (!ref) throw new Error('Enrolled agent signing key is unavailable');
@@ -315,14 +326,15 @@ export function createNativeReviewerFeedback(opts: ReviewerFeedbackOptions): Nat
 	    assignment.statement !== body.statement || assignment.possession !== body.possession) {
 	  throw new Error('Signed rejection proposal does not match the reviewed input');
 	}
-	await assertReviewerPendingJudgment(opts.env, {
+	const intent = await assertReviewerPendingJudgment(opts.env, {
 	  org: policy.org, workflow: current.workflow, frame: order.workflow, reviewerRun: order.run,
 	  reviewerOrderDigest: binding.orderDigest as string, path, version,
-	  priorValueDigest: proposal.previousValueDigest as string, proposalDigest: valueDigestHex(response.proposal),
+	  priorValueDigest: proposal.previousValueDigest as string, priorProofDigest: valueDigestHex(consumedProof),
+	  proposalDigest: valueDigestHex(response.proposal),
 	  historyDigest: proposal.historyDigest, ordinal: proposal.ordinal, checkpointDigest: String(policy.checkpoint),
 	}, signal);
 	policy.assertCurrent();
-	const rejection = { ...body, phase: 'reject', proposal: response.proposal,
+	const rejection = { ...body, phase: 'reject', proposal: response.proposal, intent,
 	  signature: await sign(response.proposal as string) };
 	const retrySignal = signal ?? AbortSignal.timeout(30_000);
 	let backoff = 250;
