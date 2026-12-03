@@ -54,6 +54,7 @@ import { readContainedFile } from '../contained-path.ts';
 import { normalizeSubmitValue } from '../submit-value.ts';
 import type { SshProcessAdapter } from '../../../../src/crypto/ssh.ts';
 import type { ConsumedVerifier } from '../consumed-verifier.ts';
+import type { NativeReviewerFeedback, VerifiedReviewerCorrection } from '../hosted/reviewer-feedback.ts';
 import { hasUnsupportedFeedback, type TrustedInputAdmission } from '../hosted/trusted-input-admission.ts';
 import { createHoldLoop, type HoldLoop, type HoldOutcome } from './loop.ts';
 
@@ -81,6 +82,7 @@ export interface HoldMcpDeps {
     { ok: true; requiresInputWitness?: true } | { ok: false; reason: string }>;
   /** Independent Service v2 admission for held input paths, including present ones. */
   trustedInputV2?: { observe(order: OrderPacket, signal?: AbortSignal): Promise<TrustedInputAdmission> };
+  reviewerFeedback?: NativeReviewerFeedback;
   /** Includes zero-input packets, which otherwise use static compatibility. */
   requireTrustedInputV2?: boolean;
   /** Let a native model tool reread a transiently unavailable witness for its held order. */
@@ -158,7 +160,7 @@ function guessContentType(path: string): string {
  * particular, hub-carried static extensions, schema and previousValue do not
  * inherit authenticity from a valid consumes/reasons proof. */
 function orderView(res: GetOrderResponse, inputWitnesses?: Array<{ path: string; version: number; present: boolean }>,
-  feedbackOmitted?: true): unknown {
+  feedbackOmitted?: true, corrections?: VerifiedReviewerCorrection[]): unknown {
   const order = res.order;
   if (order === null) return { workflow: res.workflow, run: res.run, order: null };
   return {
@@ -175,6 +177,7 @@ function orderView(res: GetOrderResponse, inputWitnesses?: Array<{ path: string;
       consumes: order.consumes,
       ...(inputWitnesses === undefined ? {} : { inputWitnesses }),
       ...(feedbackOmitted ? { reworkFeedback: 'withheld' } : {}),
+      ...(corrections?.length ? { reviewerCorrections: corrections } : {}),
       owes: order.owes.map((owed) => ({
 	path: owed.path,
 	...(owed.version === undefined ? {} : { version: owed.version }),
@@ -424,8 +427,9 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
     }
   }
 
-  function gatedView(res: GetOrderResponse, revision: number, witnesses?: Array<{ path: string; version: number; present: boolean }>): ToolResult {
-    const result = textResult(orderView(res, witnesses, v2Pin?.feedbackOmitted));
+  function gatedView(res: GetOrderResponse, revision: number, witnesses?: Array<{ path: string; version: number; present: boolean }>,
+    corrections?: VerifiedReviewerCorrection[]): ToolResult {
+    const result = textResult(orderView(res, witnesses, v2Pin?.feedbackOmitted, corrections));
     gatedResults.set(result, { response: res, revision });
     return result;
   }
@@ -450,8 +454,15 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
 	  const afterGate = terminalGuard(refused === undefined ? requestRevision : undefined, ctx);
 	  if (afterGate !== undefined) return afterGate;
 	  if (refused !== undefined) return refused;
+	  const corrections = res.order && v2Pin?.feedbackOmitted
+	    ? await deps.reviewerFeedback?.read(res.order, controller.signal).catch(() => {
+		deps.err('Signed reviewer correction unavailable for the held order');
+		return undefined;
+	      }) : undefined;
+	  const afterFeedback = terminalGuard(requestRevision, ctx);
+	  if (afterFeedback !== undefined) return afterFeedback;
 	  captured = res;
-	  return gatedView(res, requestRevision, inputWitnesses);
+	  return gatedView(res, requestRevision, inputWitnesses, corrections);
 	} catch {
 	  const cancelled = terminalGuard(requestRevision, ctx);
 	  if (cancelled !== undefined) return cancelled;
@@ -645,14 +656,21 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
       let active = true;
       ctx.onCancel(() => { if (active) cancellation.abort(); });
       try {
-	if (deps.trustedInputV2) {
-	  const current = await hub.getOrder({ workflow, run, ...holderReq }, cancellation.signal);
+	let current: GetOrderResponse | undefined;
+	if (deps.trustedInputV2 || deps.reviewerFeedback) {
+	  current = await hub.getOrder({ workflow, run, ...holderReq }, cancellation.signal);
 	  const refused = await gate(current, requestRevision, cancellation.signal);
 	  if (refused !== undefined) return refused;
 	  const afterGate = terminalGuard(requestRevision, ctx);
 	  if (afterGate !== undefined) return afterGate;
 	}
-        const res = await hub.reject({ workflow, run, path, text, ...(requested === undefined ? {} : { requested }) });
+        const request = { workflow, run, path, text, ...(requested === undefined ? {} : { requested }) };
+        if (deps.reviewerFeedback && (!current?.order || !v2Pin)) {
+	  return textResult({ error: 'Signed rejection requires a verified held order' }, true);
+	}
+        const res = deps.reviewerFeedback
+	  ? await deps.reviewerFeedback.reject(request, current!.order!, cancellation.signal)
+	  : await hub.reject(request);
         if (res.closed === true) loop.stop('submitted', { release: false });
         return textResult({ ok: res.ok, closed: res.closed ?? false, text: res.text });
       } catch (e) {

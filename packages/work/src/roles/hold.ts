@@ -60,6 +60,7 @@ import { createDefaultHostedOrderAdapter, type HostedOrderResult } from '../host
 import { createVerifiedHostedHoldMcp } from '../hosted/verified-hold-mcp.ts';
 import { createTrustedInputV2Admission } from '../hosted/trusted-input-admission.ts';
 import { createTrustedReferenceV2Reader, type TrustedReferenceV2Reader } from '../hosted/trusted-reference-v2.ts';
+import { createNativeReviewerFeedback } from '../hosted/reviewer-feedback.ts';
 import { buildSubmitProof } from '../submit-proof.ts';
 import { createConsumedVerifier } from '../consumed-verifier.ts';
 import { createDefaultStoreInstructionResolver, type InstructionResolver } from '../exec/instructions.ts';
@@ -420,7 +421,11 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   if (parsed.mcp) {
     let modelResolver = deps.modelInstructionResolver;
     const consumedVerifier = createConsumedVerifier({ env, now: () => Date.now() });
-    const nativeRework = !parsed.verifiedHosted && env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] === 'omit-v1';
+    const signedRework = !parsed.verifiedHosted && env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] === 'signed-v1';
+    const nativeRework = !parsed.verifiedHosted && (signedRework || env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] === 'omit-v1');
+    const reviewerFeedback = signedRework ? createNativeReviewerFeedback({
+      origin, workflow: target.workflow, run: target.run, getToken: async () => token, env,
+    }) : undefined;
     // Build the Service reader lazily for all declared input paths, whether
     // supplied or absent, and unsupported feedback. Empty zero-input static
     // orders retain their compatibility; producer proofs are not actor grants.
@@ -468,6 +473,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
       env,
       consumedVerifier,
       requireTrustedInputV2: nativeRework,
+      ...(reviewerFeedback ? { reviewerFeedback } : {}),
       retryTrustedInputReads: nativeRework && parsed.neverRelease === true,
       ...(parsed.verifiedHosted ? { owedVersionMode: 'conditional-v1' as const } : {}),
       ...(!parsed.verifiedHosted || deps.hostedAdapter === undefined
@@ -534,6 +540,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     });
     const outcome = await mount.loop.run();
     await eof;
+    await reviewerFeedback?.close().catch(() => {});
     return exitCodeFor(outcome);
   }
 

@@ -436,7 +436,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     hub = createHubClient({ origin, getToken: async () => token! });
   }
   const client = hub;
-  const reworkEnabled = env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] === 'omit-v1';
+  const reworkEnabled = ['omit-v1', 'signed-v1'].includes(env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] ?? '');
   let nativeAdmission: ReturnType<typeof createTrustedInputV2Admission> | undefined;
   const observeNativeOrder = reworkEnabled ? async (order: OrderPacket, signal: AbortSignal) => {
     if (token === undefined && deps.trustedInputV2Reader === undefined) {
