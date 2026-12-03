@@ -41,7 +41,7 @@ export function assertReviewerHistoryHead(env: Record<string, string | undefined
 }
 
 export function assertReviewerPendingJudgment(env: Record<string, string | undefined>, pending: ReviewerPendingJudgment, signal?: AbortSignal) {
-  return assertWitness(env, '/v1/prepare', 'owenloop.reviewer-feedback-intent.v1', pending, signal);
+  return assertWitness(env, '/v1/prepare', 'owenloop.reviewer-feedback-intent.v1', { ...pending, commitWhile: 'same-held-assignment' }, signal);
 }
 
 export function assertLegacyReviewerAssignment(env: Record<string, string | undefined>,
@@ -58,14 +58,14 @@ export function reviewerWitnessPublicKey(env: Record<string, string | undefined>
 }
 
 async function assertWitness(env: Record<string, string | undefined>, path: string, type: string,
-  fields: ReviewerHistoryHead | ReviewerPendingJudgment |
+  fields: ReviewerHistoryHead | (ReviewerPendingJudgment & { commitWhile: 'same-held-assignment' }) |
     Pick<ReviewerHistoryHead, 'workflow' | 'frame' | 'run' | 'step' | 'definitionDigest'>, signal?: AbortSignal) {
   const socketPath = env['OWENLOOP_REVIEWER_WITNESS_SOCKET'];
   if (!socketPath || !isAbsolute(socketPath) || !lstatSync(socketPath).isSocket()) {
     throw new Error('Independent reviewer history witness is unavailable');
   }
   const publicKey = reviewerWitnessPublicKey(env);
-  const statement = JSON.stringify({ type, nonce: randomBytes(32).toString('hex'), expiresAt: Date.now() + 5_000, ...fields });
+  const statement = JSON.stringify({ type, nonce: randomBytes(32).toString('hex'), challengeExpiresAt: Date.now() + 5_000, ...fields });
   const abort = AbortSignal.timeout(3000);
   const response = await new Promise<string>((resolve, reject) => {
     const req = request({ socketPath, path, method: 'POST',

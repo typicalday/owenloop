@@ -105,15 +105,16 @@ test('native feedback verifies a signed correction and retries the identical rej
     reviewerOrderDigest: 'c'.repeat(64), path, version: 1, priorValueDigest: valueDigestHex(previous),
     priorProofDigest: valueDigestHex(previousProof), proposalDigest: valueDigestHex(proposal),
     historyDigest: valueDigestHex([]), ordinal: 1, checkpointDigest: checkpoint.digest,
+    commitWhile: 'same-held-assignment',
   };
   const witness = createServer(async (request, reply) => {
     try {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       const text = Buffer.concat(chunks).toString('utf8');
-      const { nonce, expiresAt, ...head } = JSON.parse(text);
+      const { nonce, challengeExpiresAt, ...head } = JSON.parse(text);
       assert.match(nonce, /^[a-f0-9]{64}$/);
-      assert(expiresAt >= Date.now() && expiresAt <= Date.now() + 5_000);
+      assert(challengeExpiresAt >= Date.now() && challengeExpiresAt <= Date.now() + 5_000);
       assert.deepEqual(head, request.url === '/v1/prepare' ? witnessedIntent : witnessed);
       if (refuseWitness) throw new Error('stale history');
       reply.end(JSON.stringify({ statement: text, signature: (await witnessSigner.sign(Buffer.from(text))).sig.toString('base64') }));
