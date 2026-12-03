@@ -808,6 +808,9 @@ After the Service supports the rework projection, operators can set
 checks each assignment with the Service before starting. On rework the model
 receives current verified inputs and owed output versions with
 `reworkFeedback: "withheld"`. Review text and the previous output stay private.
+Use a Service that supports `complete_groups/v1/whats_next` for native rework.
+This claim lane defers a partial exclusive offer while its sibling is waiting
+for a human answer.
 
 Route siblings can be submitted when the Service projects them as owed by the
 current run. An older Service that cannot project a sibling's issued target

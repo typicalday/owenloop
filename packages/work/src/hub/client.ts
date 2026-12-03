@@ -69,6 +69,8 @@ export interface HubClientOptions {
   fetchImpl?: typeof fetch;
   /** Bind ordinary native claims for the opt-in signed reviewer protocol. */
   reviewerFeedback?: boolean;
+  /** Defer exclusive reoffers that are incomplete because a sibling is held. */
+  completeGroups?: boolean;
 }
 
 export interface HubClient {
@@ -252,9 +254,18 @@ export function createHubClient(opts: HubClientOptions): HubClient {
   return {
     whatsNext: async (req, signal) => {
       // A legacy targeted poll may create a claim before its response can be checked.
-      const path = req.serve_commands ? 'command_lane/v1/whats_next' : 'whats_next';
-      const result = await post<WhatsNextResponse>(path, opts.reviewerFeedback && !req.serve_commands
-	? { ...req, reviewer_feedback: 'lease-v1' } : req, signal);
+      const completeGroups = opts.completeGroups === true && !!req.workflow && !req.serve_commands;
+      const path = req.serve_commands ? 'command_lane/v1/whats_next'
+	: completeGroups ? 'complete_groups/v1/whats_next' : 'whats_next';
+      const body = req.serve_commands ? req : {
+	...req,
+	...(opts.reviewerFeedback ? { reviewer_feedback: 'lease-v1' } : {}),
+	...(completeGroups ? { complete_groups: 'question-hold-v1' } : {}),
+      };
+      const result = await post<WhatsNextResponse>(path, body, signal);
+      if (completeGroups && result.complete_groups !== 'question-hold-v1') {
+	throw new Error('Hub did not acknowledge the complete-group claim lane; no work may be dispatched');
+      }
       if (req.serve_commands && (result.command_lane !== 'grant-v1' || result.orders?.some(order => order.worker !== 'command'))) {
         throw new Error('Hub did not acknowledge a command-only grant lane; no work may be dispatched');
       }
