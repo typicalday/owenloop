@@ -536,8 +536,10 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     parsed.workRoots !== undefined && parsed.workRoots.length > 0
       ? parsed.workRoots.map((entry) => resolve(process.cwd(), entry))
       : resolveAllowedWorkdirRoots(env, settings.allowedWorkdirRoots, process.cwd());
+  const reworkFeedback = env['OWENLOOP_NATIVE_REWORK_FEEDBACK'];
   const hub = createHubClient({ origin, getToken: async () => token,
-    reviewerFeedback: env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] === 'signed-v1' });
+    reviewerFeedback: reworkFeedback === 'signed-v1',
+    completeGroups: reworkFeedback === 'omit-v1' || reworkFeedback === 'signed-v1' });
   const monotonicNow = () => performance.now();
   const home = [env.HOME, env.USERPROFILE].find(
     (value) => value !== undefined && value.trim() !== '',

@@ -333,6 +333,45 @@ test('command-only transport carries opt-in and refuses a legacy or mixed respon
   }
 });
 
+test('complete groups are requested only by opted-in native workflow polls', async () => {
+  const captured: Captured[] = [];
+  const fetchImpl = fakeFetch(captured, { body: { text: '', command_lane: 'grant-v1', complete_groups: 'question-hold-v1', orders: [] } });
+  const request = { workflow: 'wf1', serve_capabilities: [] };
+  const options = { origin: 'https://hub.example', getToken: async () => 'test', fetchImpl };
+  await createHubClient(options).whatsNext(request);
+  const optedIn = createHubClient({ ...options, completeGroups: true });
+  await optedIn.whatsNext(request);
+  await createHubClient({ ...options, completeGroups: true, reviewerFeedback: true }).whatsNext(request);
+  await optedIn.whatsNext({ serve_capabilities: [] });
+  await optedIn.whatsNext({ ...request, serve_commands: true });
+  assert.deepEqual(captured.map(entry => entry.body), [
+    request,
+    { ...request, complete_groups: 'question-hold-v1' },
+    { ...request, complete_groups: 'question-hold-v1', reviewer_feedback: 'lease-v1' },
+    { serve_capabilities: [] },
+    { ...request, serve_commands: true },
+  ]);
+  assert.deepEqual(captured.map(entry => entry.url.split('/api/')[1]), [
+    'whats_next', 'complete_groups/v1/whats_next', 'complete_groups/v1/whats_next',
+    'whats_next', 'command_lane/v1/whats_next',
+  ]);
+});
+
+test('a missing or unacknowledged complete-group lane never falls back to a legacy claim', async () => {
+  for (const response of [
+    { status: 404, body: { error: 'not_found' } },
+    { body: { text: '', orders: [] } },
+    { body: { text: '', orders: [], complete_groups: 'unknown-version' } },
+  ]) {
+    const captured: Captured[] = [];
+    const optedIn = createHubClient({ origin: 'https://hub.example', getToken: async () => 'test',
+      fetchImpl: fakeFetch(captured, response), completeGroups: true });
+    await assert.rejects(optedIn.whatsNext({ workflow: 'wf1', serve_capabilities: [] }),
+      response.status === 404 ? HubError : /did not acknowledge the complete-group claim lane/);
+    assert.deepEqual(captured.map(entry => entry.url), ['https://hub.example/api/complete_groups/v1/whats_next']);
+  }
+});
+
 for (const verb of ['get', 'conditional', 'bytes'] as const) {
   for (const status of [200, 307, 308]) {
     test(`Hub redirect origin binding: ${verb} HTTP ${status}`, async () => {

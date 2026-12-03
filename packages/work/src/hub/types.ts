@@ -91,6 +91,7 @@ export interface InboxInstance {
 export interface WhatsNextResponse extends HubResponse {
   /** Feature acknowledgement only; not an execution or integrity proof. */
   command_lane?: 'grant-v1';
+  complete_groups?: 'question-hold-v1';
   /** Per-workflow mode: the instance id echoed back. */
   workflow?: string;
   /** Per-workflow mode: the def name (used to locate the cached bundle). */
