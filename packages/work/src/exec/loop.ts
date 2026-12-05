@@ -46,7 +46,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { isExistingDirectory, isWorkdirAllowed } from '../agent/workdir.ts';
-import { createLeaseLoop, type LeaseOutcome } from '../lease/loop.ts';
+import { createLeaseLoop, type LeaseOutcome, type StopOptions } from '../lease/loop.ts';
 import type { HubClient } from '../hub/client.ts';
 import { HubError, type ContactHolder, type GetOrderResponse, type OrderPacket, type SubmitRequest } from '../hub/types.ts';
 import type { CommandRunner, CommandResult, RunningCommand } from './runner.ts';
@@ -163,8 +163,8 @@ export interface ExecLoopOptions {
 
 export interface ExecLoop {
   run(): Promise<ExecOutcome>;
-  /** Final breath: kill the command group and release. Wired to SIGINT/SIGTERM. */
-  stop(reason?: string): void;
+  /** Kill the command group. Trusted launchers can retain the order while reconciling an uncertain execution. */
+  stop(reason?: string, options?: StopOptions): void;
 }
 
 function errMsg(e: unknown): string {
@@ -804,7 +804,7 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
       // the done branch won the race. Plan decision 1: NO receipt for killed
       // work — a submit here would race the release/re-offer. stop() already
       // took the targeted release; just wait for it.
-      opts.err(`owenloop work exec: signalled — killed work gets no receipt, released ${workflow}/${runId}`);
+      opts.err(`owenloop work exec: stopped — no receipt sent for ${workflow}/${runId}`);
       await leasePromise;
       return 'killed';
     }
@@ -1321,7 +1321,7 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
       if (outcome.t === 'lease') {
         await cmd.kill(); // no receipt — a submit now would race the re-offer
         if (signalled) {
-          opts.err(`owenloop work exec: signalled mid-run — killed the command group, released ${workflow}/${runId}`);
+	  opts.err(`owenloop work exec: stopped mid-run — killed the command group for ${workflow}/${runId}`);
           return 'killed';
         }
         opts.err(`owenloop work exec: lease ${outcome.o} while the command ran — killed the command, no receipt submitted`);
@@ -1336,12 +1336,12 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
     }
   }
 
-  function stop(reason?: string): void {
+  function stop(reason?: string, options?: StopOptions): void {
     if (signalled) return;
     signalled = true;
     signingCancel?.abort();
     if (running !== undefined) void running.kill();
-    lease.stop(reason ?? 'signal'); // release:true — hand the killed order back
+    lease.stop(reason ?? 'signal', options);
   }
 
   return { run, stop };
