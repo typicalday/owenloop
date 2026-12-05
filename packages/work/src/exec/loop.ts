@@ -53,16 +53,15 @@ import type { CommandRunner, CommandResult, RunningCommand } from './runner.ts';
 import type { InstructionResolver } from './instructions.ts';
 import { PAYLOAD_FILE_ENV, PAYLOAD_MAX_BYTES, readPayloadFile, resolvePayload } from './payload.ts';
 import { buildReceipt, type CommandReceipt } from './receipt.ts';
-import { buildSubmitProof, type SubmissionKeyManager } from '../submit-proof.ts';
+import { buildSubmitProof, outputVersionForSubmission, type SubmissionKeyManager } from '../submit-proof.ts';
 import type { SshProcessAdapter } from '../../../../src/crypto/ssh.ts';
 
 /** sha256 of the empty byte string — the hash for a run with no captured output. */
 const EMPTY_HASH = createHash('sha256').digest('hex');
 
-/** Submit retries are intentionally narrow: 429 is known not to reach the verb. */
-const SUBMIT_MAX_ATTEMPTS = 3;
-const SUBMIT_RETRY_WINDOW_MS = 30_000;
-const SUBMIT_FALLBACK_DELAYS_MS = [5_000, 10_000] as const;
+const SUBMIT_RATE_LIMIT_WINDOW_MS = 30_000;
+const SUBMIT_RATE_LIMIT_DELAYS_MS = [5_000, 10_000] as const;
+const SUBMIT_GATEWAY_MAX_DELAY_MS = 30_000;
 const SUBMIT_ERROR_DETAIL_MAX_CHARS = 160;
 
 /**
@@ -172,6 +171,10 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+function isTemporaryGatewayStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
 /**
  * Keep edge response bodies out of the run log without changing HubError's
  * transport contract for other callers. In particular, Cloudflare's HTML 1015
@@ -180,6 +183,7 @@ function errMsg(e: unknown): string {
 function formatSubmitError(e: unknown): string {
   if (!(e instanceof HubError)) return errMsg(e);
   if (e.status === 429) return 'HTTP 429 (rate limited)';
+  if (isTemporaryGatewayStatus(e.status)) return `HTTP ${e.status} (temporary gateway failure)`;
 
   const detail = e.message.replace(/\s+/g, ' ').trim();
   const boundedDetail =
@@ -937,8 +941,7 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
         return failSubmit(owe.path, e);
       }
 
-      // One logical receipt gets one request object. A retry replays these same
-      // fields (including the proof) rather than producing a fresh signature.
+      // One logical receipt gets one value, proof, and version condition.
       const submitRequest: SubmitRequest = Object.freeze({
         workflow,
         run: runId,
@@ -947,6 +950,12 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
         ...(proof !== undefined ? { proof } : {}),
         holder: opts.holder,
       });
+      const expectedVersion = outputVersionForSubmission(order, owe.path);
+      const submitConditional = hub.submitConditional?.bind(hub);
+      const fencedRequest = expectedVersion !== undefined && Number.isSafeInteger(expectedVersion) && expectedVersion > 0
+	? Object.freeze({ ...submitRequest, expectedVersion }) : undefined;
+      let sendConditional = fencedRequest !== undefined && submitConditional !== undefined
+	? () => submitConditional(fencedRequest) : undefined;
       const retryStartedAt = opts.now();
       const monotonicNow = opts.monotonicNow ?? (() => performance.now());
       const retryStartedElapsed = monotonicNow();
@@ -961,33 +970,80 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
 	lastElapsed = elapsed;
 	// Wall rollback cannot extend the elapsed-time ceiling. Forward wall
 	// movement may shorten it, including time spent waiting for a 429 ACK.
-	return SUBMIT_RETRY_WINDOW_MS - Math.max(0, wall - retryStartedAt, elapsed - retryStartedElapsed);
+	return SUBMIT_RATE_LIMIT_WINDOW_MS - Math.max(0, wall - retryStartedAt, elapsed - retryStartedElapsed);
       };
-      let res: Awaited<ReturnType<HubClient['submit']>> | undefined;
+      let res: Awaited<ReturnType<HubClient['submit']>>;
+      let rateLimitRetries = 0;
+      let waitingOnRateLimit = false;
+      let gatewayDelay = 1_000;
+      let gatewayResultUnconfirmed = false;
+      const unconfirmedReceipt = async (reason: string): Promise<ExecOutcome> => {
+	opts.err(`owenloop work exec: receipt for ${workflow}/${runId} ${owe.path} is unconfirmed: ${reason}`);
+	lease.stop('submit-unconfirmed', { release: false });
+	await leasePromise;
+	return 'submit-failed';
+      };
 
-      for (let attempt = 1; attempt <= SUBMIT_MAX_ATTEMPTS; attempt++) {
+      for (;;) {
 	// A signed proof or an earlier ACK cannot revive a stopped/lost lease.
 	// Consume already-sent ACKs normally; fence only sends not yet begun.
-	if (signalled || leaseOutcome !== undefined) return mapNoHold(await leasePromise!);
-	if (attempt > 1 && retryRemaining() <= 0) {
-	  return failSubmit(owe.path, new Error('submit retry window exhausted'));
+	if (signalled || leaseOutcome !== undefined) {
+	  const final = await leasePromise!;
+	  return !signalled && gatewayResultUnconfirmed && final === 'completed'
+	    ? unconfirmedReceipt('the Hub closed the order before acknowledging submission') : mapNoHold(final);
 	}
-        try {
-          res = await hub.submit(submitRequest);
-          break;
-        } catch (e) {
-          const retryable = e instanceof HubError && e.status === 429;
-          if (!retryable || attempt === SUBMIT_MAX_ATTEMPTS) return failSubmit(owe.path, e);
+	if (waitingOnRateLimit && retryRemaining() <= 0) {
+	  const reason = 'submit retry window exhausted';
+	  return gatewayResultUnconfirmed ? unconfirmedReceipt(reason) : failSubmit(owe.path, new Error(reason));
+	}
+	try {
+	  if (sendConditional !== undefined) {
+	    // Fence the first request too. After a timeout, it may still reach
+	    // the Hub after the retry has written the original target version.
+	    const acknowledgment = await sendConditional();
+	    if (acknowledgment.conditionApplied !== 'expected-version-v1' || acknowledgment.repaired === true) {
+	      return unconfirmedReceipt('the Hub did not acknowledge the original output version');
+	    }
+	    res = acknowledgment;
+	  } else {
+	    res = await hub.submit(submitRequest);
+	  }
+	  break;
+	} catch (e) {
+	  // Older Hubs have no conditional route. Only a definite missing route
+	  // before any ambiguous send permits falling back to the legacy verb.
+	  if (sendConditional !== undefined && !gatewayResultUnconfirmed
+	    && e instanceof HubError && e.status === 404 && e.code === undefined) {
+	    sendConditional = undefined;
+	    continue;
+	  }
+	  if (!(e instanceof HubError) || (e.status !== 429 && !isTemporaryGatewayStatus(e.status))) {
+	    return gatewayResultUnconfirmed ? unconfirmedReceipt(formatSubmitError(e)) : failSubmit(owe.path, e);
+	  }
+	  waitingOnRateLimit = e.status === 429;
+	  if (!waitingOnRateLimit) {
+	    gatewayResultUnconfirmed = true;
+	    if (sendConditional === undefined) {
+	      return unconfirmedReceipt('the Hub cannot retry the original output version safely');
+	    }
+	  }
 
-          const delay = e.retryAfterMs ?? SUBMIT_FALLBACK_DELAYS_MS[attempt - 1]!;
-	  const remaining = retryRemaining();
-          // Never retry ahead of a server delay, nor hold this receipt beyond
-          // the bounded retry window just because a malformed/large header said to.
-	  if (!Number.isFinite(delay) || delay < 0 || delay >= remaining) return failSubmit(owe.path, e);
+	  const fallback = waitingOnRateLimit ? SUBMIT_RATE_LIMIT_DELAYS_MS[rateLimitRetries] : gatewayDelay;
+	  const baseDelay = e.retryAfterMs ?? fallback;
+	  const delay = waitingOnRateLimit ? baseDelay : Math.max(gatewayDelay, baseDelay ?? 0);
+	  const remaining = waitingOnRateLimit ? retryRemaining() : 2_147_483_648;
+	  if (fallback === undefined || delay === undefined || !Number.isFinite(delay) || delay < 0 || delay >= remaining) {
+	    return gatewayResultUnconfirmed ? unconfirmedReceipt(formatSubmitError(e)) : failSubmit(owe.path, e);
+	  }
+	  if (waitingOnRateLimit) {
+	    rateLimitRetries++;
+	  } else {
+	    gatewayDelay = Math.min(gatewayDelay * 2, SUBMIT_GATEWAY_MAX_DELAY_MS);
+	  }
 
           opts.err(
             `owenloop work exec: submit to ${owe.path} failed: ${formatSubmitError(e)}; ` +
-              `retrying attempt ${attempt + 1}/${SUBMIT_MAX_ATTEMPTS} after ${delay}ms`,
+	      `retrying the same receipt after ${delay}ms`,
           );
           const leaseOutcome = await waitForSubmitRetry(delay);
           // stop() marks this worker as signalled before its best-effort release
@@ -1001,17 +1057,18 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
             return 'killed';
           }
           if (leaseOutcome !== undefined) {
+	    if (gatewayResultUnconfirmed && leaseOutcome === 'completed') {
+	      return unconfirmedReceipt('the Hub closed the order before acknowledging submission');
+	    }
             opts.err(`owenloop work exec: lease ${leaseOutcome} while waiting to retry submit to ${owe.path} — no further receipt sent`);
             return mapLeaseDuringRun(leaseOutcome);
           }
         }
       }
 
-      // Each non-success attempt returns from this function, so this only
-      // satisfies TypeScript's control-flow analysis after the bounded loop.
-      if (res === undefined) return failSubmit(owe.path, new Error('submit retry ended without a response'));
       const outcome = res.outcome;
       if (outcome !== 'green' && outcome !== 'submitted') {
+	if (gatewayResultUnconfirmed) return unconfirmedReceipt(`versioned submission outcome ${outcome ?? 'unknown'}`);
         opts.err(`owenloop work exec: submit to ${owe.path} rejected (${outcome ?? 'unknown'}): ${res.text}`);
         // born-rejected ⇒ the claim is already gone, no release; otherwise a
         // targeted release is idempotent and harmless.

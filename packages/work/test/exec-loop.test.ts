@@ -229,6 +229,10 @@ function mockHub(cfg: MockCfg): { hub: HubClient; calls: Call[]; submits: Submit
   return { hub, calls, submits };
 }
 
+function acknowledgeConditionalSubmits(hub: HubClient): void {
+  hub.submitConditional = async request => ({ ...await hub.submit(request), conditionApplied: 'expected-version-v1' });
+}
+
 // ---- fake runner ------------------------------------------------------------
 
 function result(exitCode: number | null, extra: Partial<CommandResult> = {}): CommandResult {
@@ -1969,6 +1973,148 @@ test('429 submit fallback delays are 5s then 10s and run the command once', asyn
   assert.equal(fr.starts.length, 1);
 });
 
+test('gateway failures back off while the order is held and replay one receipt', async () => {
+  const clock = controlledClock();
+  const fr = fakeRunner();
+  const { hub, calls, submits } = mockHub({
+    getOrder: [commandOrder()],
+    submit: [...[502, 503, 504, 502, 503, 504, 502].map(status => new HubError(status, 'edge unavailable', undefined, 0)), 'green'],
+  });
+  acknowledgeConditionalSubmits(hub);
+  const loop = createExecLoop(
+    baseOpts(hub, fr.runner, { sleep: clock.sleep, now: clock.now, heartbeatIntervalMs: 1_000_000 }),
+  );
+  const pending = loop.run();
+  await macrotaskSleep();
+  fr.resolve(result(0));
+  const delays = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
+  for (const delay of delays) {
+    await macrotaskSleep();
+    clock.release(delay);
+  }
+
+  assert.equal(await pending, 'submitted');
+  assert.deepEqual(clock.released, delays);
+  assert.equal(fr.starts.length, 1);
+  assert.equal(submits.length, delays.length + 1);
+  const requests = only(calls, 'submit');
+  assert.equal((requests[0]!.arg as { expectedVersion?: number }).expectedVersion, 1);
+  for (const request of requests.slice(1)) assert.equal(request.arg, requests[0]!.arg);
+  assert.equal(only(calls, 'release').length, 0);
+});
+
+test('a run closed after a gateway failure reports an unconfirmed receipt without releasing it', async () => {
+  const clock = controlledClock();
+  const fr = fakeRunner();
+  const errors: string[] = [];
+  const { hub, calls, submits } = mockHub({
+    getOrder: [commandOrder()],
+    submit: [new HubError(502, 'lost response'), new HubError(409, 'run closed', 'run_closed')],
+  });
+  acknowledgeConditionalSubmits(hub);
+  const loop = createExecLoop(baseOpts(hub, fr.runner, {
+    sleep: clock.sleep, now: clock.now, heartbeatIntervalMs: 1_000_000, err: line => errors.push(line),
+  }));
+  const pending = loop.run();
+  await macrotaskSleep();
+  fr.resolve(result(0));
+  await macrotaskSleep();
+  clock.release(1_000);
+
+  assert.equal(await pending, 'submit-failed');
+  assert.match(errors.join('\n'), /unconfirmed: HTTP 409 \(run_closed\)/);
+  assert.equal(submits.length, 2);
+  assert.equal(fr.starts.length, 1);
+  assert.equal(only(calls, 'release').length, 0);
+});
+
+test('a late initial request cannot write a new version after the retry succeeds', async () => {
+  const clock = controlledClock();
+  const fr = fakeRunner();
+  const { hub, calls } = mockHub({ getOrder: [commandOrder({ owes: ['first', 'second'] })] });
+  let version = 0;
+  let deliverOriginal: (() => void) | undefined;
+  const commit = (expectedVersion: number) => {
+    if (version + 1 !== expectedVersion) throw new HubError(409, 'version already written', 'stale_submit_condition');
+    version = expectedVersion;
+  };
+  hub.submit = async () => { throw new Error('the first request also requires a version condition'); };
+  hub.submitConditional = async request => {
+    assert.equal(request.expectedVersion, 1);
+    if (request.path === 'first') {
+      if (deliverOriginal === undefined) {
+	deliverOriginal = () => commit(request.expectedVersion);
+	throw new HubError(504, 'response timeout before the first request reached the commit');
+      }
+      commit(request.expectedVersion);
+      assert.throws(deliverOriginal, { code: 'stale_submit_condition' });
+    }
+    return { outcome: 'green', conditionApplied: 'expected-version-v1', text: '' };
+  };
+  const loop = createExecLoop(baseOpts(hub, fr.runner, {
+    sleep: clock.sleep, now: clock.now, heartbeatIntervalMs: 1_000_000,
+  }));
+  const pending = loop.run();
+  await macrotaskSleep();
+  fr.resolve(result(0));
+  await macrotaskSleep();
+  clock.release(1_000);
+
+  assert.equal(await pending, 'submitted');
+  assert.equal(version, 1);
+  assert.equal(fr.starts.length, 1);
+  assert.equal(only(calls, 'release').length, 0);
+});
+
+test('a repaired version response cannot acknowledge a receipt the Hub did not store', async () => {
+  const clock = controlledClock();
+  const fr = fakeRunner();
+  const { hub, calls } = mockHub({ getOrder: [commandOrder()] });
+  let sends = 0;
+  hub.submitConditional = async request => {
+    assert.equal(request.expectedVersion, 1);
+    if (++sends === 1) throw new HubError(502, 'lost response');
+    return { outcome: 'green', repaired: true, conditionApplied: 'expected-version-v1', text: '' };
+  };
+  const loop = createExecLoop(baseOpts(hub, fr.runner, {
+    sleep: clock.sleep, now: clock.now, heartbeatIntervalMs: 1_000_000,
+  }));
+  const pending = loop.run();
+  await macrotaskSleep();
+  fr.resolve(result(0));
+  await macrotaskSleep();
+  clock.release(1_000);
+
+  assert.equal(await pending, 'submit-failed');
+  assert.equal(sends, 2);
+  assert.equal(only(calls, 'release').length, 0);
+});
+
+test('a gateway failure through a legacy client leaves the result unconfirmed without replay', async () => {
+  const fr = fakeRunner();
+  const { hub, calls, submits } = mockHub({ getOrder: [commandOrder()], submit: [new HubError(502, 'lost response')] });
+  const loop = createExecLoop(baseOpts(hub, fr.runner));
+  const pending = loop.run();
+  await macrotaskSleep();
+  fr.resolve(result(0));
+
+  assert.equal(await pending, 'submit-failed');
+  assert.equal(submits.length, 1);
+  assert.equal(only(calls, 'release').length, 0);
+});
+
+test('a missing conditional route can fall back before any ambiguous submission', async () => {
+  const fr = fakeRunner();
+  const { hub, submits } = mockHub({ getOrder: [commandOrder()] });
+  hub.submitConditional = async () => { throw new HubError(404, 'route not found'); };
+  const pending = createExecLoop(baseOpts(hub, fr.runner)).run();
+  await macrotaskSleep();
+  fr.resolve(result(0));
+
+  assert.equal(await pending, 'submitted');
+  assert.equal(submits.length, 1);
+});
+
 test('three 429 submits exhaust the retry bound and release once', async () => {
   const clock = controlledClock();
   const fr = fakeRunner();
@@ -2013,8 +2159,8 @@ test('a Retry-After outside the retry window fails without an early retry', asyn
   assert.equal(only(calls, 'release').length, 1);
 });
 
-test('503 and generic submit failures each make one attempt only', async () => {
-  for (const error of [new HubError(503, 'gateway'), new Error('network down')]) {
+test('HTTP 500 and generic submit failures each make one attempt only', async () => {
+  for (const error of [new HubError(500, 'internal failure'), new Error('network down')]) {
     const fr = fakeRunner();
     const { hub, calls, submits } = mockHub({ getOrder: [commandOrder()], submit: [error] });
     const loop = createExecLoop(baseOpts(hub, fr.runner));
@@ -2058,26 +2204,29 @@ test('a 429 submit log is classified and never includes a large response body', 
   assert.ok(log.length < 500);
 });
 
-test('a terminal lease during submit backoff sends no second submit', async () => {
-  const clock = controlledClock();
-  const fr = fakeRunner();
-  const { hub, submits } = mockHub({
-    getOrder: [commandOrder()],
-    heartbeat: () => {
-      throw new HubError(403, 'forbidden');
-    },
-    submit: [new HubError(429, 'limited'), 'green'],
-  });
-  const loop = createExecLoop(baseOpts(hub, fr.runner, { sleep: clock.sleep, now: clock.now, heartbeatIntervalMs: 1_000 }));
-  const p = loop.run();
-  await macrotaskSleep();
-  fr.resolve(result(0));
-  await macrotaskSleep();
-  clock.release(1_000); // heartbeat wins the lease race while the 5s retry waits
+for (const status of [429, 502]) {
+  test(`a terminal lease during HTTP ${status} submit backoff sends no second submit`, async () => {
+    const clock = controlledClock();
+    const fr = fakeRunner();
+    const { hub, submits } = mockHub({
+      getOrder: [commandOrder()],
+      heartbeat: () => {
+	throw new HubError(403, 'forbidden');
+      },
+      submit: [new HubError(status, 'retry later', undefined, 5_000), 'green'],
+    });
+    acknowledgeConditionalSubmits(hub);
+    const loop = createExecLoop(baseOpts(hub, fr.runner, { sleep: clock.sleep, now: clock.now, heartbeatIntervalMs: 1_000 }));
+    const p = loop.run();
+    await macrotaskSleep();
+    fr.resolve(result(0));
+    await macrotaskSleep();
+    clock.release(1_000); // heartbeat becomes terminal before the retry wakes
 
-  assert.equal(await p, 'ownership-error');
-  assert.equal(submits.length, 1);
-});
+    assert.equal(await p, 'ownership-error');
+    assert.equal(submits.length, 1);
+  });
+}
 
 test('stop during submit backoff sends no second submit', async () => {
   const clock = controlledClock();
