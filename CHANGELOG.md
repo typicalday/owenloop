@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.59](https://github.com/typicalday/owenloop/compare/v0.5.58...v0.5.59) (2026-12-05)
+
+
+### Bug Fixes
+
+* retain uncertain orders when protected command launchers stop ([#437](https://github.com/typicalday/owenloop/issues/437)) ([4394052](https://github.com/typicalday/owenloop/commit/4394052db319b591ea7f6c968e5fbe86dc51dd3c))
+
 ## [0.5.58](https://github.com/typicalday/owenloop/compare/v0.5.57...v0.5.58) (2026-12-05)
 
 
