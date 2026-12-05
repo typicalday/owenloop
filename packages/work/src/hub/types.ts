@@ -483,6 +483,8 @@ export interface SubmitResponse extends HubResponse {
 
 export interface ConditionalSubmitResponse extends SubmitResponse {
   conditionApplied: 'expected-version-v1';
+  /** The Hub repaired closure around an earlier value without storing this request's receipt. */
+  repaired?: boolean;
 }
 
 // ---- file artifacts ---------------------------------------------------------

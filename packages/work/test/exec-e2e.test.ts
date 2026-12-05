@@ -253,9 +253,10 @@ steps:
 	res.writeHead(403);res.end(JSON.stringify({ error: 'fixture claim revoked' }));return;
       }
       if (req.url === '/api/get_order') res.end(JSON.stringify(order));
-      else if (req.url === '/api/submit') {
+      else if (req.url === '/api/submit/conditional-v1') {
 	const body = JSON.parse(raw);assert.equal(typeof body.proof, 'string');
-	res.end(JSON.stringify({ text: '', outcome: 'green', closed: true }));
+	assert.equal(body.expectedVersion, 1);
+	res.end(JSON.stringify({ text: '', outcome: 'green', closed: true, conditionApplied: 'expected-version-v1' }));
       } else res.end(JSON.stringify({ text: '' }));
     });
     await new Promise<void>(resolve => server.listen(0, 'localhost', resolve));
@@ -304,7 +305,8 @@ if (sign) {
       })]);
       assert.equal(outcome, ending === 'healthy' ? 0 : 1, stderr);
       assert.equal(existsSync(signingProcess.keyPath), false, 'own materialized private key must be removed before process exit');
-      assert.equal(seen.filter(path => path === '/api/submit').length, ending === 'healthy' ? 1 : 0);
+      assert.equal(seen.filter(path => path === '/api/submit/conditional-v1').length, ending === 'healthy' ? 1 : 0);
+      assert.equal(seen.includes('/api/submit'), false);
       assert.equal(seen.filter(path => path === '/api/release').length, ending === 'stop' ? 1 : 0);
       if (ending !== 'healthy') {
 	assert.equal(existsSync(finished), false, 'cancelled signer must not finish normally');
