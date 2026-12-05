@@ -2399,6 +2399,32 @@ test('a signal mid-run kills the command group, releases, and exits killed', asy
   assert.equal(only(calls, 'release').length, 1);
 });
 
+test('a protected launcher can stop without releasing or escalating an uncertain order', async () => {
+  const fr = fakeRunner();
+  const { hub, calls } = mockHub({ getOrder: [commandOrder()] });
+  const loop = createExecLoop(baseOpts(hub, fr.runner));
+  const pending = loop.run();
+  await macrotaskSleep();
+  assert.equal(fr.starts.length, 1);
+  loop.stop('protected launch result unconfirmed', { release: false });
+  fr.resolve(result(null));
+
+  assert.equal(await pending, 'killed');
+  for (const verb of ['submit', 'ask', 'release']) assert.equal(only(calls, verb).length, 0);
+});
+
+test('a protected launcher can refuse an invalid command without asking or releasing', async () => {
+  const { hub, calls } = mockHub({ getOrder: [commandOrder({ command: 'unexpected command' })] });
+  const runner: CommandRunner = { start() {
+    loop.stop('protected launch admission refused', { release: false });
+    throw new Error('refused before launching the command');
+  } };
+  const loop = createExecLoop(baseOpts(hub, runner));
+
+  assert.equal(await loop.run(), 'killed');
+  for (const verb of ['submit', 'ask', 'release']) assert.equal(only(calls, verb).length, 0);
+});
+
 test('no receipt when the killed command settles BEFORE the release resolves the lease', async () => {
   // The submit-after-kill race: stop() TERMs the command, which dies in
   // milliseconds, while the lease only resolves after the release HTTP
