@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.58](https://github.com/typicalday/owenloop/compare/v0.5.57...v0.5.58) (2026-12-05)
+
+
+### Bug Fixes
+
+* retry command receipts safely after gateway errors ([#435](https://github.com/typicalday/owenloop/issues/435)) ([9236f56](https://github.com/typicalday/owenloop/commit/9236f56529d33a23f4d563ad9afddfda5b132ef2))
+* retry command receipts with a version guard after gateway errors ([9236f56](https://github.com/typicalday/owenloop/commit/9236f56529d33a23f4d563ad9afddfda5b132ef2))
+
 ## [0.5.57](https://github.com/typicalday/owenloop/compare/v0.5.56...v0.5.57) (2026-12-03)
 
 
