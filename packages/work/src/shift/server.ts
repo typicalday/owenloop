@@ -43,6 +43,7 @@ export interface ShiftDaemonOptions {
   now: () => number;
   startedAt: number;
   shiftId?: string;
+  origin?: string;
   workflow?: string;
   err: (line: string) => void;
   /**
@@ -352,6 +353,7 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
     const shift = opts.loop.getShift();
     return {
       name: shift.name,
+      ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
       ...(opts.workflow !== undefined ? { workflow: opts.workflow } : {}),
       serve_crews: shift.serveCrews,
       ...capacity(),

@@ -8,6 +8,13 @@ import { pathToFileURL } from 'node:url';
  * must never enter the npm package.
  */
 export const PLUGIN_FILES = Object.freeze([
+  'plugins/antigravity/plugin.json',
+  'plugins/antigravity/skills/author/SKILL.md',
+  'plugins/antigravity/skills/conduct/SKILL.md',
+  'plugins/antigravity/skills/ephemeral/SKILL.md',
+  'plugins/antigravity/skills/graduate/SKILL.md',
+  'plugins/antigravity/skills/plan/SKILL.md',
+  'plugins/antigravity/skills/shift/SKILL.md',
   'plugins/claude-code/.claude-plugin/marketplace.json',
   'plugins/claude-code/plugin/.claude-plugin/plugin.json',
   'plugins/claude-code/plugin/.mcp.json',

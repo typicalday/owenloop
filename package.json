@@ -45,6 +45,7 @@
     "examples/workflows",
     "plugins/claude-code",
     "plugins/codex",
+    "plugins/antigravity",
     "docs",
     "CHANGELOG.md"
   ],
