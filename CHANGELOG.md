@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.60](https://github.com/typicalday/owenloop/compare/v0.5.59...v0.5.60) (2026-12-10)
+
+
+### Features
+
+* add Antigravity operator support ([#439](https://github.com/typicalday/owenloop/issues/439)) ([391228a](https://github.com/typicalday/owenloop/commit/391228ae9493f02446b333c5edffc995f371c0b4))
+
 ## [0.5.59](https://github.com/typicalday/owenloop/compare/v0.5.58...v0.5.59) (2026-12-05)
 
 
