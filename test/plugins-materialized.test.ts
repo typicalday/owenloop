@@ -10,6 +10,7 @@
  * would let `check` repair the drift that this test is meant to detect.
  */
 
+import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -81,3 +82,7 @@ for (const { name, source, materialized } of MIRRORS) {
     }
   });
 }
+
+test('Antigravity skills derived from shared sources are current', () => {
+  execFileSync(process.execPath, [join(import.meta.dirname, '..', 'scripts', 'materialize-plugins.mjs'), '--check-antigravity']);
+});

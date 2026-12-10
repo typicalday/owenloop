@@ -33,6 +33,7 @@
  * Global: --db <path> (env OWENLOOP_DB), --defs <dir> (env OWENLOOP_DEFS), --verbose.
  */
 
+import { antigravityDetected, inspectAntigravityPlugin, installAntigravityPlugin } from './antigravity-plugin.ts';
 import { verifyInvocationDefinition } from './store/def-source.ts';
 import { withWorkflowSnapshotStoreGuard } from './store/snapshot-guard.ts';
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -417,6 +418,7 @@ const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   'terminal',
   'recursive',
   'with-token',
+  'antigravity-only',
   'dry-run',
   'force',
   // `add --recover` takes NO value: `add --recover acme/widgets` must keep
@@ -1627,6 +1629,7 @@ ${' '.repeat(41)}and escalations. Unrelated to the local \`show\`, which reads r
   crew member add <crewId> <principalKind> <principalId> [--hub <url>]   add a member or agent to a crew
   crew member rm <crewId> <principalId> [--hub <url>]   remove a principal from a crew
   setup [--hub <url>] [--new-agent <name> | --replace-agent <name>] [--crews <a,b>] [--scopes <a,b>] [--reuse-ssh-key <path>]   converge this machine's install: human login, agent credential, signing keys, owenloop settings, plugins (idempotent)
+  setup --antigravity-only [--hub <url>]   configure the Antigravity plugin with existing Owenloop credentials
   doctor [--hub <url>]                    check this machine's owenloop install and report each piece (read-only)
   roster show [crew]                      print the offline four-layer roster cascade and provenance
     roster org [--hub <url>]              read the live hub org-global and per-crew rosters (human credential)
@@ -1746,7 +1749,7 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   // not built here.
   ['routing', cmdOpts('hub', 'workflow', 'limit', 'position')],
   ['crew', cmdOpts('hub', 'kind', 'owner')],
-  ['setup', cmdOpts('hub', 'new-agent', 'replace-agent', 'crews', 'scopes', 'reuse-ssh-key')],
+  ['setup', cmdOpts('hub', 'new-agent', 'replace-agent', 'crews', 'scopes', 'reuse-ssh-key', 'antigravity-only')],
   ['doctor', cmdOpts('hub')],
   ['roster', cmdOpts('hub', 'crew', 'candidate', 'display-name', 'model', 'as')],
   ['enrollments', cmdOpts('hub')],
@@ -8916,6 +8919,17 @@ async function registerMachineEnrollment(
  * `mainAsync`).
  */
 async function dispatchSetup(io: CliIO, args: Args): Promise<number> {
+  if (flag(args, 'antigravity-only')) {
+    for (const option of ['new-agent', 'replace-agent', 'crews', 'scopes', 'reuse-ssh-key']) {
+      if (last(args, option) !== undefined) throw new CliError(`--antigravity-only cannot be combined with --${option}`);
+    }
+    const origin = resolveSetupHub(io, args);
+    const step = setupAntigravity(io, origin);
+    const ok = step.action !== 'noted';
+    print(io, { ok, hub: origin, steps: [step] });
+    return ok ? 0 : 1;
+  }
+
   // --- usage validation, before any I/O ---
   const newAgent = last(args, 'new-agent');
   const replaceAgent = last(args, 'replace-agent');
@@ -9192,12 +9206,28 @@ async function dispatchSetup(io: CliIO, args: Args): Promise<number> {
     steps.push({ step: `plugin (${pluginState.id})`, ...outcome });
   }
 
+  if (antigravityDetected(io.env)) steps.push(setupAntigravity(io, origin));
+
   // --- [8/8] doctor pass ---
   io.err('[8/8] doctor');
   const doctor = await runDoctor(io, origin);
 
   print(io, { ok: doctor.ok, hub: origin, steps, doctor: { ok: doctor.ok, checks: doctor.checks } });
   return doctor.ok ? 0 : 1;
+}
+
+function setupAntigravity(io: CliIO, origin: string): SetupStep {
+  const step = 'plugin (antigravity)';
+  try {
+    const changed = installAntigravityPlugin(io.env, origin, packageVersion().trim());
+    const detail = changed ? `configured for ${origin}` : `already configured for ${origin}`;
+    io.err(`✓ ${step}: ${detail}`);
+    return { step, action: changed ? 'done' : 'skipped', detail };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    io.err(`! ${step}: ${detail}`);
+    return { step, action: 'noted', detail };
+  }
 }
 
 /**
@@ -9450,6 +9480,18 @@ async function runDoctor(io: CliIO, origin: string): Promise<DoctorResult> {
 		);
       }
     }
+  }
+
+  if (antigravityDetected(io.env)) {
+    const finding = inspectAntigravityPlugin(io.env, origin, packageVersion().trim());
+    record(
+      'plugin (antigravity)',
+      finding === null,
+      finding === null
+	? `plugin files configured for ${origin}`
+	: `${finding} — run owenloop setup --antigravity-only`,
+      PLUGIN_CHECK_FATAL,
+    );
   }
 
   return { ok: coreOk, checks };

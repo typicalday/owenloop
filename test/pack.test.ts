@@ -172,7 +172,7 @@ test('npm pack excludes local state, scaffolding, and repo-only files', () => {
   }
 });
 
-test('npm pack ships exactly the Claude Code and Codex consumer plugin files', () => {
+test('npm pack ships exactly the allowlisted consumer plugin files', () => {
   const packed = packedFiles().filter((file) => file.startsWith('plugins/')).sort();
   assert.deepEqual(packed, [...PLUGIN_FILES].sort());
 });

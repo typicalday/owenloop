@@ -672,7 +672,7 @@ owenloop shift status [--state-dir <p>]
 With a daemon, status exits `0` and prints:
 
 ```json
-{ "name": "host/project#abc123", "serve_crews": ["alpha"], "cap": 3, "free": 3, "running": 0, "agent_ceiling": 2, "attended_at": null, "started_at": 1738000000000, "last_poll_at": 1738000005000, "cycles_completed": 1 }
+{ "name": "host/project#abc123", "origin": "https://api.owenloop.com", "serve_crews": ["alpha"], "cap": 3, "free": 3, "running": 0, "agent_ceiling": 2, "attended_at": null, "started_at": 1738000000000, "last_poll_at": 1738000005000, "cycles_completed": 1 }
 ```
 
 `agent_ceiling` is the effective maximum number of `agent-run` children after
@@ -3011,7 +3011,7 @@ rekey and store a Scoped Identity credential, ensure the three principal
 signing keys, relay a signed machine enrollment grant, and write only
 `hubOrigin` in the execution settings file while preserving its other keys.
 The plugin step probes and, when needed, converges the bundled `owenloop` plugin
-for each available harness: Claude Code and Codex. Plugin convergence is
+for each available host: Claude Code, Codex, and Antigravity. Plugin convergence is
 non-fatal and setup continues when a harness is missing, the bundled marketplace
 root is unavailable, or a plugin command fails. A second run with the expected
 plugin version already installed performs no plugin writes when its effective
@@ -3058,13 +3058,42 @@ MCP launch is verified safe. The steps:
    doctor but does not cause repeated setup writes. An absolute marketplace,
    cache, install, or source location is not unsafe by itself—the effective
    command and arguments determine the verdict. If the bundled marketplace root
-   is unavailable, setup prints manual commands instead.
+   is unavailable, setup prints manual commands instead. Antigravity setup
+   installs the native plugin when its personal config exists.
 8. **doctor** — a final [`doctor`](#doctor--check-a-machines-install) pass over
    the same surfaces, whose result becomes setup's exit code.
 
 Progress lines (the `[n/8]` headers and `✓`/`✗` marks) go to **stderr**; the
 final machine-readable summary — `{ ok, hub, steps, doctor }` — goes to
 **stdout**.
+
+### Antigravity
+
+On a machine already onboarded to Owenloop, run:
+
+```sh
+owenloop setup --antigravity-only --hub https://api.owenloop.com
+```
+
+This installs or refreshes Owenloop in `~/.gemini/config/plugins/owenloop/`.
+It uses the selected hub, the existing Owenloop credential store, and the local
+`owenloop mcp` process so signed submissions and ephemeral workflows have the
+same capabilities as other desktop hosts. The installation uses absolute
+Node and Owenloop paths so Antigravity can launch it from the desktop. Run
+setup again if you move Owenloop or replace the selected Node installation.
+
+In Antigravity, check **Customizations → Installed → Plugins** for **Owenloop**.
+Ask Antigravity to list your Owenloop workflows, or invoke one of the six skills
+by name in a prompt. The server appears as `owenloop_hub`. Core catalog,
+status, and gate tools load eagerly. The other tools load on demand, along with
+the server's instructions. Owenloop adds no always-on workspace rule.
+
+Skills that use the Owenloop CLI, such as `conduct` and `shift`, use
+Antigravity's normal terminal and MCP permissions. If the terminal sandbox
+blocks the local CLI, approve the specific command in Antigravity or start
+the shift from a terminal you control. Keep worker crews on a supported
+`owenloop work agent-run` harness. Antigravity can supervise those crews and
+operate caller-owned ephemeral runs.
 
 ### Choosing the Scoped Identity (Flow A vs Flow B)
 

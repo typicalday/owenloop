@@ -359,6 +359,7 @@ export interface ShiftCapacity {
 
 export interface ShiftStatus {
   name: string;
+  origin?: string;
   workflow?: string;
   serve_crews: string[];
   cap: number;

@@ -786,6 +786,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
       now,
       startedAt,
       shiftId,
+      origin,
       ...(parsed.workflow !== undefined ? { workflow: parsed.workflow } : {}),
       err: (line) => process.stderr.write(`${line}\n`),
       // The daemon's self-made records (`event-queue-overflow`, `ended`) go

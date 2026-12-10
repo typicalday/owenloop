@@ -389,7 +389,7 @@ looks like:
   as scratch discipline rather than standing infrastructure.
 
 The engine doesn't know or care which of these is ticking it — an order is an
-order. The Owenloop Claude Code and Codex plugins provide six hub-native skills:
+order. The Owenloop plugins for Claude Code, Codex, and Antigravity provide six hub-native skills:
 
 - [`conduct`](plugins/_skills/conduct/SKILL.md) — supervise one existing workflow
   through a scoped Shift, check its status, and relay human gates.
@@ -406,7 +406,9 @@ order. The Owenloop Claude Code and Codex plugins provide six hub-native skills:
   workload through the blocking Shift loop and relay human gates.
 
 Put the `owenloop` CLI on `PATH` and run `owenloop setup`; the setup flow converges
-the bundled Claude Code and Codex plugins on that same CLI and hub connection.
+the available plugins on that same CLI and hub connection. If your machine is
+already onboarded, `owenloop setup --antigravity-only --hub https://api.owenloop.com`
+installs just the Antigravity plugin for production. See [Antigravity setup](docs/cli.md#antigravity).
 
 ---
 
@@ -553,12 +555,12 @@ provide an absolute isolated directory; `XDG_CONFIG_HOME` is not consulted).
 For
 a non-default account,
 setup only prints the `OWENLOOP_ACCOUNT=<name>` instruction. Setup probes and,
-when needed, converges the bundled `owenloop` plugins for Claude Code and Codex.
+when needed, converges the bundled `owenloop` plugins for Claude Code, Codex,
+and Antigravity.
 Plugin convergence is non-fatal; a missing harness or failed plugin command does
 not fail setup. A second run with the expected plugin version already installed
 performs no plugin writes when its effective MCP launch is verified safe.
-`owenloop doctor` is the read-only counterpart: it checks both harness plugin
-states, including the effective `owenloop mcp` command and arguments, Codex's
+`owenloop doctor` is the read-only counterpart: it checks the installed plugin files. For Claude Code and Codex the checks include the effective `owenloop mcp` command and arguments, Codex's
 `PATH` pass-through, and PATH availability. It reports same-version absolute or
 worktree launch declarations as drift, but does not treat a plugin's absolute
 marketplace or cache location as a launch verdict. A known unsafe declaration is
@@ -567,7 +569,7 @@ repaired by the existing non-fatal `owenloop setup` convergence flow. See
 [`doctor`](docs/cli.md#doctor--check-a-machines-install) in `docs/cli.md`.
 
 Driving the hub from an MCP host instead? `owenloop mcp` serves the hub control
-plane to a local MCP host (Claude Code) over stdio — MCP hosts spawn it, you
+plane to a local MCP host over stdio — MCP hosts spawn it, you
 don't run it yourself — authenticating as your logged-in human credential and
 never surfacing a token to the model. See the
 [`mcp`](docs/cli.md#mcp--stdio-control-plane-server-for-mcp-hosts) section in `docs/cli.md`.

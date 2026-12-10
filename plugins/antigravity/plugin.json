@@ -1,0 +1,6 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "owenloop",
+  "displayName": "Owenloop",
+  "description": "Author Owenloop workflows, supervise crews, and run ephemeral work against your configured hub."
+}
