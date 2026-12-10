@@ -1,6 +1,6 @@
 {
   "name": "owenloop",
-  "version": "0.5.59",
+  "version": "0.5.60",
   "description": "Codex plugin for the owenloop workflow engine.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json"
