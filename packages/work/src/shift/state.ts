@@ -21,6 +21,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -28,6 +29,7 @@ import { randomBytes } from 'node:crypto';
 import { basename, join, resolve } from 'node:path';
 
 export const DEFAULT_RESERVATION_MAX_AGE_MS = 2 * 60_000;
+export const MANAGED_SHIFTS_DIR_NAME = 's';
 
 export interface ChildRecord {
   workflow: string;
@@ -39,6 +41,8 @@ export interface ChildRecord {
   def?: string;
   hash?: string;
   step?: string;
+  /** Matched crews reported by the hub at offer time; omitted when unknown. */
+  matchedCrews?: string[];
   /** Present only between PID persistence and opening the child's start gate. */
   gateToken?: string;
 }
@@ -51,6 +55,8 @@ export interface ChildReservation {
   token: string;
   childKind: 'exec' | 'agent-run';
   step?: string;
+  /** Matched crews reported by the hub at offer time; omitted when unknown. */
+  matchedCrews?: string[];
 }
 
 type StateRecord = ChildRecord | ChildReservation;
@@ -61,6 +67,7 @@ export interface ReservationRequest {
   reservedAt: number;
   childKind: 'exec' | 'agent-run';
   step?: string;
+  matchedCrews?: string[];
 }
 
 export interface ReservedChild {
@@ -90,6 +97,89 @@ export function resolveStateDir(env: Record<string, string | undefined>, overrid
   const home = env['HOME'];
   if (home !== undefined && home.trim() !== '') return resolve(home, '.local', 'state', 'owenloop', 'exec');
   throw new Error('cannot locate a state directory: set OWENLOOP_STATE_DIR, XDG_STATE_HOME, or HOME');
+}
+
+/** Root directory where managed multi-shift subdirectories live under a base state dir. */
+export function managedShiftsRoot(baseStateDir: string): string {
+  return join(resolve(baseStateDir), MANAGED_SHIFTS_DIR_NAME);
+}
+
+/**
+ * Derive an isolated state directory for one managed shift incarnation under
+ * `<baseStateDir>/s/<slot>`. Uses a 6-hex-character prefix of `shiftId`
+ * (matching the auto-generated shift name suffix) so the Unix socket and
+ * startup lock add only 9 bytes and stay well under macOS's 104-byte address
+ * limit while preventing collisions between independent shifts.
+ */
+export function managedShiftStateDir(baseStateDir: string, shiftId: string): string {
+  const hex = shiftId.replace(/^shf_/u, '').replace(/-/gu, '').slice(0, 6);
+  if (!/^[a-f0-9]{6,32}$/u.test(hex)) {
+    throw new Error(`invalid shift id '${shiftId}' for managed state directory`);
+  }
+  return join(managedShiftsRoot(baseStateDir), hex);
+}
+
+/**
+ * List the base state directory plus every managed shift subdirectory currently
+ * present under `<baseStateDir>/s/*`. Pure best-effort discovery; never throws.
+ */
+export function listManagedStateDirs(baseStateDir: string): string[] {
+  const base = resolve(baseStateDir);
+  const dirs = [base];
+  const root = managedShiftsRoot(base);
+  let entries: string[];
+  try {
+    entries = readdirSync(root).sort();
+  } catch {
+    return dirs;
+  }
+  for (const entry of entries) {
+    if (entry.startsWith('.')) continue;
+    dirs.push(join(root, entry));
+  }
+  return dirs;
+}
+
+/**
+ * Remove a managed shift subdirectory when it has no live/pending dispatch
+ * records, no start gates, and no socket or startup lock files. Best-effort
+ * housekeeping so stopped shifts do not accumulate empty directories forever.
+ */
+export function cleanupEmptyManagedStateDir(
+  stateDir: string,
+  options: { minAgeMs?: number; now?: number } = {},
+): boolean {
+  if (options.minAgeMs !== undefined && options.minAgeMs > 0) {
+    try {
+      const mtimeMs = statSync(stateDir).mtimeMs;
+      const now = options.now ?? Date.now();
+      if (now - mtimeMs < options.minAgeMs) return false;
+    } catch {
+      return false;
+    }
+  }
+  let entries: string[];
+  try {
+    entries = readdirSync(stateDir);
+  } catch {
+    return false;
+  }
+  const hasLiveArtifacts = entries.some(
+    (name) =>
+      (name.endsWith('.json') && name !== '.dispatch.lock.owner.json') ||
+      name.endsWith('.gate') ||
+      name === 'shift.sock' ||
+      name === 'shift.sock.lock' ||
+      name === 'shift.log' ||
+      name.endsWith('.log'),
+  );
+  if (hasLiveArtifacts) return false;
+  try {
+    rmSync(stateDir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -226,6 +316,9 @@ export function reserveChild(stateDir: string, request: ReservationRequest): Res
     token,
     childKind: request.childKind,
     ...(request.step !== undefined ? { step: request.step } : {}),
+    ...(request.matchedCrews !== undefined && request.matchedCrews.length > 0
+      ? { matchedCrews: [...request.matchedCrews] }
+      : {}),
   };
 
   durableExclusiveWrite(gatePath, 'wait\n');
@@ -289,6 +382,9 @@ function readOneStateRecord(path: string): StateRecord | undefined {
   if (basename(path) !== `${safeRun(parsed['run'])}.json`) {
     throw new ShiftStateRecordError(path, 'the canonical record pathname does not match its run identity');
   }
+  const validMatchedCrews = (value: unknown): boolean =>
+    value === undefined ||
+    (Array.isArray(value) && value.every((entry) => typeof entry === 'string' && entry.trim() !== ''));
   if (parsed['recordType'] === 'reservation') {
     if (
       typeof parsed['reservedAt'] !== 'number' ||
@@ -297,7 +393,8 @@ function readOneStateRecord(path: string): StateRecord | undefined {
       typeof parsed['token'] !== 'string' ||
       !/^[a-f0-9]{32}$/u.test(parsed['token']) ||
       (parsed['childKind'] !== 'exec' && parsed['childKind'] !== 'agent-run') ||
-      (parsed['step'] !== undefined && typeof parsed['step'] !== 'string')
+      (parsed['step'] !== undefined && typeof parsed['step'] !== 'string') ||
+      !validMatchedCrews(parsed['matchedCrews'])
     ) {
       throw new ShiftStateRecordError(path, 'the canonical reservation fields are malformed');
     }
@@ -315,6 +412,7 @@ function readOneStateRecord(path: string): StateRecord | undefined {
     (parsed['def'] !== undefined && typeof parsed['def'] !== 'string') ||
     (parsed['hash'] !== undefined && typeof parsed['hash'] !== 'string') ||
     (parsed['step'] !== undefined && typeof parsed['step'] !== 'string') ||
+    !validMatchedCrews(parsed['matchedCrews']) ||
     (parsed['gateToken'] !== undefined && (
       typeof parsed['gateToken'] !== 'string' ||
       !/^[a-f0-9]{32}$/u.test(parsed['gateToken'])

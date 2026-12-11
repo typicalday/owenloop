@@ -257,6 +257,18 @@ export function registerShiftLogOwner(logDir: string, stateDir: string): string 
 }
 
 /**
+ * Remove a shift's `.owners/` claim after its managed state directory has no
+ * remaining in-flight records. Best-effort; never throws.
+ */
+export function unregisterShiftLogOwner(logDir: string, stateDir: string): void {
+  try {
+    rmSync(join(logOwnersDir(resolve(logDir)), ownerClaimName(stateDir)), { force: true });
+  } catch {
+    // Best-effort cleanup; stale claims are harmless.
+  }
+}
+
+/**
  * Every state directory that has claimed `logDir`, plus `ownStateDir` — which is
  * included unconditionally so a sweep is never LESS informed than it was before
  * the registry existed, even if the claim write failed or the directory is
@@ -396,6 +408,14 @@ export interface PrepareShiftLogDirOptions {
   settingsMaxAgeMs?: number | undefined;
   /** This shift's ALREADY-RESOLVED state directory (absolute — see `resolveStateDir`). */
   stateDir: string;
+  /**
+   * Fallback log directory when `--log-dir`, `OWENLOOP_SHIFT_LOG_DIR`, and
+   * `settings.shiftLogDir` are all unset. Defaults to `stateDir`; managed
+   * multi-shift daemons pass their shared `baseStateDir` so `shift.log` and
+   * `<run>.log` remain in the documented location while `.owners/` tracks each
+   * shift's isolated `stateDir`.
+   */
+  defaultLogDir?: string | undefined;
   now: number;
   /** Operator-facing report sink. Every line is prefixed with `label`. */
   err: (line: string) => void;
@@ -442,7 +462,7 @@ export interface PreparedShiftLogDir {
  * than reaping its live workers' logs.
  */
 export function prepareShiftLogDir(o: PrepareShiftLogDirOptions): PreparedShiftLogDir {
-  const dir = resolveShiftLogDir(o.flagDir, o.env, o.settingsLogDir, o.stateDir);
+  const dir = resolveShiftLogDir(o.flagDir, o.env, o.settingsLogDir, o.defaultLogDir ?? o.stateDir);
   const maxAgeMs = resolveShiftLogMaxAgeMs(o.flagMaxAgeMs, o.env, o.settingsMaxAgeMs);
   try {
     // 0700 WHEN THIS CALL CREATES THE DIRECTORY. The directory holds worker

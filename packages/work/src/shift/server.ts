@@ -14,6 +14,7 @@ import {
   unlinkSync,
   type Stats,
 } from 'node:fs';
+import { dirname } from 'node:path';
 import { createServer, createConnection, type Server, type Socket } from 'node:net';
 
 import type { HubClient } from '../hub/client.ts';
@@ -38,6 +39,16 @@ import { truncateEventToBytes } from './truncate.ts';
 export interface ShiftDaemonOptions {
   socketPath: string;
   stateDir: string;
+  /**
+   * Optional shared startup lock socket (e.g. `<baseStateDir>/s/.name.lock`)
+   * held across `beforeBind` and socket `listen()` to serialize concurrent
+   * explicit-name starts without a TOCTOU race.
+   */
+  sharedStartupLockPath?: string;
+  /** Optional check executed inside `sharedStartupLockPath` immediately before binding. */
+  beforeBind?: () => Promise<void>;
+  /** Invoked once the Unix socket is bound and listening, right before the loop starts. */
+  onListening?: () => void;
   loop: ShiftLoop;
   hub: HubClient;
   now: () => number;
@@ -177,6 +188,12 @@ async function bindStartupLock(path: string): Promise<Server> {
   }
 }
 
+function shellQuoteArg(value: string): string {
+  return /^[a-zA-Z0-9][a-zA-Z0-9_.:/#-]*$/u.test(value)
+    ? value
+    : `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 /**
  * Acquire an atomic, probeable startup lock.
  *
@@ -184,9 +201,9 @@ async function bindStartupLock(path: string): Promise<Server> {
  * point, and a crashed owner leaves a socket path that a successor can probe;
  * ownership therefore does not depend on a PID that the OS could later reuse.
  */
-async function acquireStartupLock(socketPath: string): Promise<StartupLock> {
-  const lockPath = shiftStartupLockPath(socketPath);
-  const waitUntil = Date.now() + 2_000;
+async function acquireLockSocket(lockPath: string, targetPath: string, waitMs = 2_000): Promise<StartupLock> {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const waitUntil = Date.now() + waitMs;
   for (;;) {
     try {
       const lockServer = await bindStartupLock(lockPath);
@@ -218,7 +235,7 @@ async function acquireStartupLock(socketPath: string): Promise<StartupLock> {
     const probe = await probeSocket(lockPath);
     if (probe === 'active') {
       if (Date.now() >= waitUntil) {
-        throw new Error(`cannot start shift daemon: another daemon is starting at ${socketPath}`);
+        throw new Error(`cannot start shift daemon: another daemon is starting at ${targetPath}`);
       }
       await new Promise<void>((resolve) => setTimeout(resolve, 10));
       continue;
@@ -242,6 +259,10 @@ async function acquireStartupLock(socketPath: string): Promise<StartupLock> {
       if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw error;
     }
   }
+}
+
+async function acquireStartupLock(socketPath: string): Promise<StartupLock> {
+  return acquireLockSocket(shiftStartupLockPath(socketPath), socketPath);
 }
 
 function releaseStartupLock(lock: StartupLock): void {
@@ -302,6 +323,18 @@ function validateRequest(value: unknown): ShiftRequest | ShiftError {
       serve_crews: crews.map((crew) => (crew as string).trim()),
     };
   }
+  if (op === 'add_crews' || op === 'remove_crews') {
+    const crews = obj['crews'];
+    if (!Array.isArray(crews) || crews.length === 0 || !crews.every((crew) => typeof crew === 'string' && crew.trim() !== '' && crew.trim().length <= 200)) {
+      return errorResponse(`${op} crews must be a non-empty array of non-empty crew names`);
+    }
+    const deduped: string[] = [];
+    for (const raw of crews) {
+      const trimmed = (raw as string).trim();
+      if (!deduped.includes(trimmed)) deduped.push(trimmed);
+    }
+    return { op, crews: deduped };
+  }
   return errorResponse(typeof op === 'string' ? `unknown operation '${op}'` : 'request requires an operation');
 }
 
@@ -315,6 +348,7 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
   let loopPromise: Promise<number> | undefined;
   let parked: ParkedNext | undefined;
   let shutdownGraceTimer: NodeJS.Timeout | undefined;
+  let scopeMutationChain: Promise<void> = Promise.resolve();
   const connections = new Set<Socket>();
   const shutdownSockets = new Set<Socket>();
   const events: ShiftEvent[] = [];
@@ -351,8 +385,29 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
 
   const status = (): ShiftStatus => {
     const shift = opts.loop.getShift();
+    const snapshot = opts.loop.getStatusSnapshot?.();
+    if (snapshot !== undefined) {
+      return {
+        name: shift.name,
+        ...(opts.shiftId !== undefined ? { shift_id: opts.shiftId } : {}),
+        ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
+        ...(opts.workflow !== undefined ? { workflow: opts.workflow } : {}),
+        serve_crews: shift.serveCrews,
+        cap: snapshot.cap,
+        free: snapshot.free,
+        running: snapshot.running,
+        agent_ceiling: opts.loop.agentCeiling(),
+        attended_at: opts.loop.getAttendedAt() ?? null,
+        started_at: opts.startedAt,
+        last_poll_at: opts.loop.getLastPollAt() ?? null,
+        cycles_completed: opts.loop.getCyclesCompleted(),
+        in_flight: snapshot.inFlight,
+      };
+    }
+    const inFlight = opts.loop.getInFlight?.();
     return {
       name: shift.name,
+      ...(opts.shiftId !== undefined ? { shift_id: opts.shiftId } : {}),
       ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
       ...(opts.workflow !== undefined ? { workflow: opts.workflow } : {}),
       serve_crews: shift.serveCrews,
@@ -362,7 +417,14 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       started_at: opts.startedAt,
       last_poll_at: opts.loop.getLastPollAt() ?? null,
       cycles_completed: opts.loop.getCyclesCompleted(),
+      ...(inFlight !== undefined ? { in_flight: inFlight } : {}),
     };
+  };
+
+  const runSerializedScopeMutation = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = scopeMutationChain.then(fn, fn);
+    scopeMutationChain = next.then(() => undefined, () => undefined);
+    return next;
   };
 
   const respond = (socket: Socket, response: ShiftResponse): void => {
@@ -597,9 +659,69 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       return;
     }
     if (parsed.op === 'clock_in') {
-      // validateRequest completed all validation before this mutation.
-      opts.loop.setShift({ name: parsed.name, serveCrews: parsed.serve_crews });
-      respond(socket, status());
+      const result = await runSerializedScopeMutation(async (): Promise<ShiftResponse> => {
+        if (shutdownStarted) return errorResponse('shift daemon is ending');
+        // validateRequest completed all validation before this mutation.
+        opts.loop.setShift({ name: parsed.name, serveCrews: parsed.serve_crews });
+        await opts.loop.settleScopeChange?.();
+        return status();
+      });
+      respond(socket, result);
+      return;
+    }
+    if (parsed.op === 'add_crews') {
+      const result = await runSerializedScopeMutation(async (): Promise<ShiftResponse> => {
+        if (shutdownStarted) return errorResponse('shift daemon is ending');
+        const current = opts.loop.getShift();
+        if (current.serveCrews.length === 0) {
+          return errorResponse(
+            `cannot add crews to shift '${current.name}': it was started with --all and already covers all crews`,
+          );
+        }
+        const merged = [...current.serveCrews];
+        let changed = false;
+        for (const crew of parsed.crews) {
+          if (!merged.includes(crew)) {
+            merged.push(crew);
+            changed = true;
+          }
+        }
+        if (changed) {
+          opts.loop.setShift({ serveCrews: merged });
+          await opts.loop.settleScopeChange?.();
+        }
+        return status();
+      });
+      respond(socket, result);
+      return;
+    }
+    if (parsed.op === 'remove_crews') {
+      const result = await runSerializedScopeMutation(async (): Promise<ShiftResponse> => {
+        if (shutdownStarted) return errorResponse('shift daemon is ending');
+        const current = opts.loop.getShift();
+        if (current.serveCrews.length === 0) {
+          return errorResponse(
+            `cannot remove crew(s) from shift '${current.name}': it was started with --all (serves every crew). ` +
+              `End it with 'owenloop shift end --shift ${shellQuoteArg(current.name)}' and start a shift with explicit crews instead.`,
+          );
+        }
+        const toRemove = new Set(parsed.crews);
+        const remaining = current.serveCrews.filter((crew) => !toRemove.has(crew));
+        if (remaining.length === 0) {
+          const requestedList = parsed.crews.map((crew) => `'${crew}'`).join(', ');
+          return errorResponse(
+            `cannot remove ${requestedList}: that would leave shift '${current.name}' with no crews ` +
+              `(an empty crew list is not allowed and will never widen to --all). ` +
+              `Run 'owenloop shift end --shift ${shellQuoteArg(current.name)}' to stop taking new work while in-flight steps finish.`,
+          );
+        }
+        if (remaining.length !== current.serveCrews.length) {
+          opts.loop.setShift({ serveCrews: remaining });
+          await opts.loop.settleScopeChange?.();
+        }
+        return status();
+      });
+      respond(socket, result);
       return;
     }
     if (parsed.op === 'end') {
@@ -689,68 +811,76 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
   };
 
   const openSocket = async (): Promise<void> => {
-    mkdirSync(opts.stateDir, { recursive: true });
-    const startupLock = await acquireStartupLock(opts.socketPath);
+    const sharedLock = opts.sharedStartupLockPath !== undefined
+      ? await acquireLockSocket(opts.sharedStartupLockPath, opts.sharedStartupLockPath, 10_000)
+      : undefined;
     try {
+      await opts.beforeBind?.();
+      mkdirSync(opts.stateDir, { recursive: true });
+      const startupLock = await acquireStartupLock(opts.socketPath);
       try {
-        const current = lstatSync(opts.socketPath);
-        if (!current.isSocket()) {
-          throw new Error(`cannot start shift daemon: ${opts.socketPath} exists and is not a socket`);
-        }
-        const probedIdentity = fileIdentity(current);
-        const probe = await probeSocket(opts.socketPath);
-        if (probe === 'active') throw new Error(`cannot start shift daemon: another daemon is active at ${opts.socketPath}`);
         try {
-          const beforeUnlink = lstatSync(opts.socketPath);
-          if (!sameFileIdentity(probedIdentity, fileIdentity(beforeUnlink))) {
-            throw new Error(`cannot start shift daemon: socket changed while checking ${opts.socketPath}`);
+          const current = lstatSync(opts.socketPath);
+          if (!current.isSocket()) {
+            throw new Error(`cannot start shift daemon: ${opts.socketPath} exists and is not a socket`);
           }
-          // ACCEPTED LIMITATION: this lstat-then-unlink sequence is not
-          // atomic. A same-user hostile local process could substitute the
-          // path between the check and unlink, but the 0600 socket is in the
-          // user's own state directory, where that process already has direct
-          // write access.
-          unlinkSync(opts.socketPath);
+          const probedIdentity = fileIdentity(current);
+          const probe = await probeSocket(opts.socketPath);
+          if (probe === 'active') throw new Error(`cannot start shift daemon: another daemon is active at ${opts.socketPath}`);
+          try {
+            const beforeUnlink = lstatSync(opts.socketPath);
+            if (!sameFileIdentity(probedIdentity, fileIdentity(beforeUnlink))) {
+              throw new Error(`cannot start shift daemon: socket changed while checking ${opts.socketPath}`);
+            }
+            // ACCEPTED LIMITATION: this lstat-then-unlink sequence is not
+            // atomic. A same-user hostile local process could substitute the
+            // path between the check and unlink, but the 0600 socket is in the
+            // user's own state directory, where that process already has direct
+            // write access.
+            unlinkSync(opts.socketPath);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw error;
+          }
         } catch (error) {
-          if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw error;
+          const code = (error as NodeJS.ErrnoException | undefined)?.code;
+          if (code !== 'ENOENT') throw error;
         }
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if (code !== 'ENOENT') throw error;
-      }
 
-      const nextServer = createServer(handleConnection);
-      server = nextServer;
-      await new Promise<void>((resolve, reject) => {
-        const onError = (error: Error): void => {
-          nextServer.off('listening', onListening);
-          server = undefined;
-          try { nextServer.close(); } catch { /* not listening */ }
-          reject(error);
-        };
-        const onListening = (): void => {
-          nextServer.off('error', onError);
-          resolve();
-        };
-        nextServer.once('error', onError);
-        nextServer.once('listening', onListening);
-        nextServer.listen(shiftSocketAddress(opts.socketPath));
-      });
-      try {
-        chmodSync(opts.socketPath, 0o600);
-        socketIdentity = fileIdentity(lstatSync(opts.socketPath));
-        opened = true;
-      } catch (error) {
-        server = undefined;
+        const nextServer = createServer(handleConnection);
+        server = nextServer;
+        await new Promise<void>((resolve, reject) => {
+          const onError = (error: Error): void => {
+            nextServer.off('listening', onListening);
+            server = undefined;
+            try { nextServer.close(); } catch { /* not listening */ }
+            reject(error);
+          };
+          const onListening = (): void => {
+            nextServer.off('error', onError);
+            resolve();
+          };
+          nextServer.once('error', onError);
+          nextServer.once('listening', onListening);
+          nextServer.listen(shiftSocketAddress(opts.socketPath));
+        });
         try {
-          nextServer.close();
-        } catch {
-          // best effort
+          chmodSync(opts.socketPath, 0o600);
+          socketIdentity = fileIdentity(lstatSync(opts.socketPath));
+          opened = true;
+        } catch (error) {
+          server = undefined;
+          try {
+            nextServer.close();
+          } catch {
+            // best effort
+          }
+          throw error;
         }
-        throw error;
+      } finally {
+        releaseStartupLock(startupLock);
       }
     } finally {
-      releaseStartupLock(startupLock);
+      if (sharedLock !== undefined) releaseStartupLock(sharedLock);
     }
   };
 
@@ -770,6 +900,7 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
         await closeListening();
         return 0;
       }
+      opts.onListening?.();
       loopPromise = opts.loop.run();
       // A signal or explicit stop can arrive in the small window between
       // binding the socket and starting the loop. Re-apply the stop after the

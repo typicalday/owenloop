@@ -27,6 +27,8 @@ export type ShiftRequest =
   | { op: 'next'; wait_ms: number }
   | { op: 'status' }
   | { op: 'clock_in'; serve_crews: string[]; name: string }
+  | { op: 'add_crews'; crews: string[] }
+  | { op: 'remove_crews'; crews: string[] }
   | { op: 'end' };
 
 export interface DispatchedEvent {
@@ -184,7 +186,8 @@ export interface OrderDroppedEvent {
     | 'agent-lane-closed'
     | 'dispatch-cap-full'
     | 'agent-cap-full'
-    | 'claim-expired';
+    | 'claim-expired'
+    | 'scope-changed';
   message: string;
 }
 
@@ -357,8 +360,19 @@ export interface ShiftCapacity {
   events: ShiftEvent[];
 }
 
+export interface ShiftInFlightItem {
+  workflow: string;
+  run: string;
+  step?: string;
+  kind: 'exec' | 'agent-run';
+  pid?: number;
+  /** Matched crews reported by the hub at offer time; omitted when unknown. */
+  crews?: string[];
+}
+
 export interface ShiftStatus {
   name: string;
+  shift_id?: string;
   origin?: string;
   workflow?: string;
   serve_crews: string[];
@@ -377,6 +391,8 @@ export interface ShiftStatus {
    */
   last_poll_at: number | null;
   cycles_completed: number;
+  /** Live and reserved in-flight children, when supplied by the runtime. */
+  in_flight?: ShiftInFlightItem[];
 }
 
 export interface ShiftError {

@@ -45,17 +45,23 @@ an error, and never a reason for Codex to mark the goal `blocked`.
    relay its output verbatim and stop. Do not invent a workaround or continue
    against an unprepared definition.
 2. Obtain an explicit crew scope before starting a new daemon. Run
-   `owenloop shift status` and inspect the daemon's exact served scope.
-   Reuse a compatible existing daemon when possible.
+   `owenloop shift list` (or `owenloop shift status`) and inspect the running
+   daemon(s) and their exact served scope. Reuse a compatible existing daemon
+   when possible.
    - If the status reports no daemon, start `owenloop shift start <crew...>` as
      a background process owned by the current session and state that the
-     daemon ends with the session. A human-started terminal or tmux daemon is
-     the durable alternative.
+     daemon ends with the session (the same applies when `shift list` returns
+     an empty list). A human-started terminal or tmux daemon is the durable
+     alternative.
    - If the status reports an existing daemon serving an incompatible scope,
      relay the exact status and ask the human how to proceed before ending,
      restarting, or changing that daemon's scope. Do not start a second daemon
      or silently repurpose the existing daemon. Changing scope affects the
      whole shift.
+   - When multiple shifts are running on the machine, pass `--shift <name|id>`
+     on every `status`, `next`, and `end` call (and give any dedicated
+     session-owned daemon a distinct `--name <n>` if the human asks to start
+     one alongside another shift).
    Never silently use all crews; use `owenloop shift start --all` only after
    explicit confirmation.
 3. Create the target with `owenloop create <workflow>` unless the human
@@ -66,8 +72,8 @@ an error, and never a reason for Codex to mark the goal `blocked`.
 ## Attend the target through one blocking park
 
 Run one park at a time: keep only one blocking `owenloop shift next --wait 90`
-call outstanding. After each park returns, follow this order before any next
-park:
+call outstanding (with `--shift <name|id>` when more than one shift is running).
+After each park returns, follow this order before any next park:
 
 1. Process and report the returned capacity and events. Relay command failures
    verbatim. Cap every status or log excerpt at the last **4 lines** per item;
@@ -97,7 +103,8 @@ park:
 
 Do not end a pre-existing shared shift. If conduct started a session-owned
 daemon solely for this target, state that lifecycle at startup and run
-`owenloop shift end` after the target closes. Ending that session-owned daemon
+`owenloop shift end` (with `--shift <name|id>` when multiple shifts are
+running) after the target closes. Ending that session-owned daemon
 is cleanup; it does not change the separate rule that a user-requested standing
 shift requires an explicit human end request.
 

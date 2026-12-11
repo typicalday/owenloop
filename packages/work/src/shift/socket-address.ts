@@ -28,7 +28,7 @@ export function shiftSocketAddress(path: string, platform: NodeJS.Platform = pro
 
   throw new Error(
     `Shift socket path exceeds the ${limit}-byte limit on ${platform}: ${path} ` +
-    `(${Buffer.byteLength(path)} bytes). Run Shift from the state directory with --state-dir . or choose a shorter --state-dir.`,
+    `(${Buffer.byteLength(path)} bytes). Run Shift from the state directory with --state-dir . or choose a shorter --state-dir (for example, --state-dir /tmp/ol-shift).`,
   );
 }
 
