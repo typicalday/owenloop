@@ -28,14 +28,14 @@ const SRC = fileURLToPath(new URL('../src', import.meta.url));
 const HARNESS = join(SRC, 'harness');
 
 /** Vendor names no neutral harness file may mention, in code OR in a comment. */
-const VENDOR_RE = /claude|codex|anthropic|openai/i;
+const VENDOR_RE = /claude|codex|anthropic|openai|antigravity|opencode/i;
 
 /**
  * The per-harness adapter modules, allowlisted BY EXACT PATH up front so that
  * Phase 2A and Phase 2B can land their adapters without editing this test.
  * Paths are relative to `src/harness/`, `/`-separated.
  */
-const VENDOR_ALLOWLIST = new Set(['claude.ts', 'codex.ts']);
+const VENDOR_ALLOWLIST = new Set(['claude.ts', 'codex.ts', 'antigravity.ts', 'opencode.ts']);
 
 /** Every `.ts` file under `dir`, as `/`-separated paths relative to `dir`. */
 function tsFilesUnder(dir: string): string[] {

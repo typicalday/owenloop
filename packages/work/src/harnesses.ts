@@ -36,3 +36,5 @@
  */
 import './harness/claude.ts';
 import './harness/codex.ts';
+import './harness/antigravity.ts';
+import './harness/opencode.ts';

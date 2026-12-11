@@ -57,7 +57,7 @@ const REPO = fileURLToPath(new URL('../../..', import.meta.url));
 
 /** The SAME literal `test/harness-isolation.test.ts` uses. Duplicated on
  *  purpose — see this file's header. */
-const VENDOR_RE = /claude|codex|anthropic|openai/i;
+const VENDOR_RE = /claude|codex|anthropic|openai|antigravity|opencode/i;
 
 /** The directories that become the published runtime. */
 const SCOPE = ['packages/work/src', 'bin'];
@@ -70,6 +70,8 @@ const SCOPE = ['packages/work/src', 'bin'];
 const ALLOWLIST = new Map<string, string>([
   ['packages/work/src/harness/claude.ts', 'the Claude Code adapter module itself'],
   ['packages/work/src/harness/codex.ts', 'the Codex adapter module itself'],
+  ['packages/work/src/harness/antigravity.ts', 'the Antigravity ACP adapter module itself'],
+  ['packages/work/src/harness/opencode.ts', 'the OpenCode ACP adapter module itself'],
   [
     'packages/work/src/bundle/fetch.ts',
     "LEGACY_BAG_KEY — the dead on-the-wire step-extension key, kept so the parser can " +

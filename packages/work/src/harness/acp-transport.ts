@@ -1,0 +1,1181 @@
+/**
+ * Shared Agent Client Protocol (ACP v1) stdio transport and adapter factory.
+ *
+ * VENDOR-NEUTRAL BY MANDATE. `test/harness-isolation.test.ts` and
+ * `test/vendor-gate.test.ts` enforce that no neutral file under `src/harness/`
+ * names any harness vendor in code or comments. Every vendor-specific binary
+ * name, flag, mode name, env knob, and error pattern lives in the thin adapter
+ * modules that call `createAcpAdapter(...)`.
+ *
+ * Protocol flow (ACP v1 over newline-delimited JSON-RPC 2.0 stdio):
+ *  1. `initialize({ protocolVersion: 1, clientCapabilities: {}, clientInfo })`
+ *  2. `session/new({ cwd, mcpServers })` (or `session/load({ sessionId, cwd, mcpServers })` on resume)
+ *  3. Optional `session/set_mode` / `session/set_config_option` (`model`, effort)
+ *  4. `session/prompt({ sessionId, prompt: [{ type: 'text', text }] })`
+ *     - Streams `session/update` notifications while running
+ *     - Handles `session/request_permission` server requests through the host gatekeeper
+ *     - Resolves at turn end with `{ stopReason }`
+ *  5. Best-effort `session/cancel({ sessionId })` (only when a turn is live) +
+ *     process-group disposal on `stop(ref)`
+ */
+import { existsSync } from 'node:fs';
+import {
+  isNeutralPermissionMode,
+  NEUTRAL_PERMISSION_MODES,
+  ResumeUnavailableError,
+} from './contract.ts';
+import type {
+  AgentEvent,
+  DeliverArgs,
+  FilesystemPermission,
+  HarnessAdapter,
+  HarnessSessionRef,
+  NeutralPermissionModeMap,
+  PermissionIssue,
+  StartArgs,
+  StepPermissions,
+} from './contract.ts';
+import type { LintFinding } from './types.ts';
+import { ADMITTED_OWENLOOP_KEYS, filterOwenloopEnv } from './child-env.ts';
+import { dangerousCommand, isInside } from './gatekeeper.ts';
+import { startStdioRpc, type StdioRpcClient } from './jsonrpc-stdio.ts';
+import { normalizeStepPermissions, validateHarnessOptions } from './permissions.ts';
+
+/** ACP protocol major version spoken by this transport. */
+export const ACP_PROTOCOL_VERSION = 1;
+
+const OWENLOOP_MCP_NAME = 'owenloop';
+const CLIENT_INFO = { name: 'owenloop', version: '0.1.0' } as const;
+const SETUP_TIMEOUT_MS = 30_000;
+const PROMPT_TIMEOUT_MS = 60 * 60_000;
+const CANCEL_SETTLE_MS = 2_000;
+const PROGRESS_TEXT_CAP = 2_000;
+const MAX_CACHED_TOOL_CALLS = 256;
+
+const MOUNT_ENV_KEEP = ['HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME'] as const;
+
+const OWN_MCP_TOOLS = ['get_order', 'submit', 'reject', 'ask', 'put_file_artifact'] as const;
+const HOLD_VALUE_FLAGS = new Set([
+  '--order', '--workflow', '--session', '--origin', '--as', '--shift',
+  '--heartbeat-interval', '--jump-tolerance',
+]);
+
+const BASE_KNOWN_FIELDS = [
+  'name',
+  'description',
+  'tools',
+  'disallowedTools',
+  'filesystem',
+  'network',
+  'permissionMode',
+  'maxTurns',
+  'model',
+  'effort',
+  'mcpServers',
+] as const;
+
+const PATH_INPUT_KEYS = [
+  'path',
+  'file_path',
+  'filePath',
+  'notebook_path',
+  'Path',
+  'AbsolutePath',
+  'TargetFile',
+  'File',
+  'DirectoryPath',
+  'SearchPath',
+  'SearchDirectory',
+  'cwd',
+  'Cwd',
+  'workdir',
+  'WorkingDirectory',
+  'dir',
+  'directory',
+  'root',
+  'source',
+  'src',
+  'dest',
+  'destination',
+  'target',
+  'paths',
+  'files',
+  'Paths',
+  'Files',
+  'TargetFiles',
+  'Directories',
+] as const;
+
+const COMMAND_INPUT_KEYS = ['command', 'CommandLine', 'cmd'] as const;
+
+export type AcpGatePolicy = 'allow-all' | 'classifier' | 'human-gate';
+
+export interface AcpMcpEnvEntry {
+  name: string;
+  value: string;
+}
+
+export interface AcpMcpServerSpec {
+  name: string;
+  command: string;
+  args: string[];
+  env: AcpMcpEnvEntry[];
+}
+
+export interface AcpPermissionOption {
+  optionId: string;
+  name?: string;
+  kind?: string;
+}
+
+export interface AcpToolCallInfo {
+  toolCallId: string;
+  /** Display name (`rawName ?? title ?? 'tool'`). */
+  name: string;
+  /** Explicit wire `toolCall.name` without `title` fallback (for strict matching). */
+  rawName?: string;
+  title?: string;
+  kind?: string;
+  locations: string[];
+  rawInput: Record<string, unknown>;
+}
+
+export type AcpGateVerdict =
+  | { decision: 'allow' }
+  | { decision: 'escalate'; reason: string };
+
+export interface AcpAdapterConfig {
+  /** Registry harness id. */
+  id: string;
+  /** Resolve the executable path or bare command name. */
+  resolveBin(): string;
+  /** Arguments passed to the executable to launch its ACP stdio server. */
+  spawnArgs: readonly string[];
+  /**
+   * Optional child environment hook invoked AFTER `filterOwenloopEnv(process.env)`.
+   * The returned env is filtered again through `filterOwenloopEnv` so no adapter
+   * can bypass the `OWENLOOP_*` namespace allowlist.
+   */
+  buildEnv?(
+    filteredBaseEnv: Record<string, string | undefined>,
+    permissions: StepPermissions,
+  ): Record<string, string | undefined>;
+  /** Native mode strings accepted by this ACP server. */
+  nativeModes: ReadonlySet<string>;
+  /** Exhaustive neutral `permissionMode` mapping (`null` refuses in preflight). */
+  neutralPermissionModes: NeutralPermissionModeMap;
+  /** Human-readable reason used when a neutral `permissionMode` maps to `null`. */
+  unsupportedPermissionModeReason?(mode: string): string;
+  /** Map normalized permissions to the ACP `session/set_mode` modeId (if any). */
+  resolveSessionMode(permissions: StepPermissions): string | undefined;
+  /** Map normalized permissions to the host-side ACP permission gate policy. */
+  resolveGatePolicy(permissions: StepPermissions): AcpGatePolicy;
+  /** Optional `configId` used with `session/set_config_option` for `effort`. */
+  effortConfigId?: string;
+  /**
+   * Recognizes a tool call targeting the worker-mounted `owenloop` MCP server
+   * so `submit`/`ask`/`get_order` are never stranded under `ask` or `auto-safe`.
+   */
+  isOwnMcpToolCall?(
+    toolCall: AcpToolCallInfo,
+    allowedOwnTools: ReadonlySet<string>,
+  ): boolean;
+  /** True only when the server explicitly reports that the session token is unknown. */
+  isResumeMiss(err: unknown): boolean;
+  /** Human-facing interactive CLI resume command for `owenloop work sessions`. */
+  resumeCommand(ref: HarnessSessionRef): { command: string; args: string[] };
+  /** Extra adapter-specific bag keys recognized by `lintStep`. */
+  extraKnownFields?: readonly string[];
+}
+
+function isPlainMap(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function asMap(v: unknown): Record<string, unknown> {
+  return isPlainMap(v) ? v : {};
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' && v !== '' ? v : undefined;
+}
+
+function cap(text: string): string {
+  return text.length > PROGRESS_TEXT_CAP ? `${text.slice(0, PROGRESS_TEXT_CAP)}…` : text;
+}
+
+function describe(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function sleepUnref(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref();
+  });
+}
+
+function noop(): void {
+  /* settled promise at teardown is informational */
+}
+
+/** Validate and read the `--mcp-tools` positive selector from the holder argv. */
+export function readOwnMcpTools(args: readonly string[]): string[] {
+  let selected: string[] = [...OWN_MCP_TOOLS];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (HOLD_VALUE_FLAGS.has(arg)) {
+      i++;
+      continue;
+    }
+    if (!arg.startsWith('--mcp-tools')) continue;
+    let value: string | undefined;
+    if (arg === '--mcp-tools') value = args[++i];
+    else if (arg.startsWith('--mcp-tools=')) value = arg.slice('--mcp-tools='.length);
+    else throw new Error('malformed --mcp-tools selector');
+    if (value === undefined) throw new Error('missing value for --mcp-tools');
+    const names = value.split(',');
+    if (names.some((name) => name === '')) {
+      throw new Error('--mcp-tools must be a comma-separated list with no empty names');
+    }
+    if (names.some((name) => !(OWN_MCP_TOOLS as readonly string[]).includes(name))) {
+      throw new Error(`--mcp-tools must name only supported own tools: ${OWN_MCP_TOOLS.join(',')}`);
+    }
+    if (new Set(names).size !== names.length) {
+      throw new Error('--mcp-tools must not contain duplicate names');
+    }
+    selected = names;
+  }
+  return selected;
+}
+
+/** Forward only admitted `OWENLOOP_*` keys plus XDG/HOME roots to the holder mount. */
+export function buildMountEnvList(
+  source: Record<string, string | undefined> = process.env,
+): AcpMcpEnvEntry[] {
+  const out: AcpMcpEnvEntry[] = [];
+  for (const [name, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    if (ADMITTED_OWENLOOP_KEYS.has(name) || (MOUNT_ENV_KEEP as readonly string[]).includes(name)) {
+      out.push({ name, value });
+    }
+  }
+  return out;
+}
+
+/** Build the ACP v1 `mcpServers` list. Worker-owned `owenloop` always wins clashes. */
+export function buildAcpMcpServers(
+  owenloopMcp: { command: string; args: string[] },
+  extensions: Record<string, unknown>,
+  envSource: Record<string, string | undefined> = process.env,
+): AcpMcpServerSpec[] {
+  // Always validate the holder tool selector even though ACP servers do not
+  // take a per-server tool allow-list field.
+  readOwnMcpTools(owenloopMcp.args);
+
+  const servers: AcpMcpServerSpec[] = [];
+  const extra = extensions['mcpServers'];
+  if (isPlainMap(extra)) {
+    for (const [name, raw] of Object.entries(extra)) {
+      if (name === OWENLOOP_MCP_NAME) continue;
+      if (!isPlainMap(raw)) continue;
+      const command = str(raw['command']);
+      if (command === undefined) continue;
+      const args = Array.isArray(raw['args'])
+        ? raw['args'].filter((a): a is string => typeof a === 'string')
+        : [];
+      const env: AcpMcpEnvEntry[] = [];
+      if (isPlainMap(raw['env'])) {
+        for (const [k, v] of Object.entries(raw['env'])) {
+          if (typeof v === 'string') env.push({ name: k, value: v });
+        }
+      } else if (Array.isArray(raw['env'])) {
+        for (const entry of raw['env']) {
+          const item = asMap(entry);
+          const k = str(item['name']);
+          const v = typeof item['value'] === 'string' ? item['value'] : undefined;
+          if (k !== undefined && v !== undefined) env.push({ name: k, value: v });
+        }
+      }
+      servers.push({ name, command, args, env });
+    }
+  }
+
+  servers.push({
+    name: OWENLOOP_MCP_NAME,
+    command: owenloopMcp.command,
+    args: [...owenloopMcp.args],
+    env: buildMountEnvList(envSource),
+  });
+  return servers;
+}
+
+export function acpPreflight(config: AcpAdapterConfig, permissions: StepPermissions): PermissionIssue[] {
+  const issues: PermissionIssue[] = [];
+  const acceptedModes = new Set<string>([...config.nativeModes, ...NEUTRAL_PERMISSION_MODES]);
+
+  if (permissions.maxTurns !== undefined) {
+    issues.push({
+      field: 'maxTurns',
+      message: 'maxTurns is unsupported by this adapter because ACP has no turn limit parameter',
+    });
+  }
+  if (permissions.tools !== undefined) {
+    issues.push({ field: 'tools', message: 'tool allow-lists are unsupported by this adapter' });
+  }
+  if (permissions.disallowedTools !== undefined) {
+    issues.push({ field: 'disallowedTools', message: 'tool deny-lists are unsupported by this adapter' });
+  }
+  if (permissions.filesystem === 'read-only' || permissions.filesystem === 'workspace-write') {
+    issues.push({
+      field: 'filesystem',
+      message: `filesystem '${permissions.filesystem}' is unsupported by this adapter because ACP does not enforce OS-level filesystem sandboxing`,
+    });
+  }
+  if (permissions.network === 'owenloop-only') {
+    issues.push({
+      field: 'network',
+      message: "network 'owenloop-only' is unsupported by this adapter",
+    });
+  }
+  const authoredMode = permissions.permissionMode;
+  if (authoredMode !== undefined) {
+    if (!acceptedModes.has(authoredMode)) {
+      issues.push({
+        field: 'permissionMode',
+        message: `permissionMode must be one of ${[...acceptedModes].join('|')}`,
+      });
+    } else if (
+      isNeutralPermissionMode(authoredMode) &&
+      config.neutralPermissionModes[authoredMode] === null
+    ) {
+      issues.push({
+        field: 'permissionMode',
+        message:
+          config.unsupportedPermissionModeReason?.(authoredMode) ??
+          `permissionMode '${authoredMode}' is unsupported by this adapter`,
+      });
+    }
+  }
+  return issues;
+}
+
+export function acpLintStep(
+  config: AcpAdapterConfig,
+  bag: Record<string, unknown>,
+  step: string,
+): LintFinding[] {
+  const knownFields = new Set<string>([
+    ...BASE_KNOWN_FIELDS,
+    ...(config.extraKnownFields ?? []),
+  ]);
+  const findings: LintFinding[] = [
+    ...validateHarnessOptions(bag, step),
+    ...acpPreflight(config, normalizeStepPermissions(bag)).map((issue) => ({
+      severity: 'error' as const,
+      step,
+      message: issue.message,
+      ...(issue.field !== undefined ? { field: issue.field } : {}),
+    })),
+  ];
+
+  for (const key of Object.keys(bag)) {
+    if (!knownFields.has(key)) {
+      findings.push({
+        severity: 'warning',
+        step,
+        field: key,
+        message: `unknown field '${key}' — known fields: ${[...knownFields].join(', ')}`,
+      });
+    }
+  }
+  if ('mcpServers' in bag && !isPlainMap(bag['mcpServers'])) {
+    findings.push({ severity: 'error', step, field: 'mcpServers', message: 'mcpServers must be a map' });
+  }
+  if (isPlainMap(bag['mcpServers']) && OWENLOOP_MCP_NAME in bag['mcpServers']) {
+    findings.push({
+      severity: 'warning',
+      step,
+      field: 'mcpServers',
+      message: 'mcpServers.owenloop is reserved and is replaced by the worker at start',
+    });
+  }
+  return findings;
+}
+
+/** Parse one ACP `tool_call` / `tool_call_update` object into `AcpToolCallInfo`. */
+export function parseAcpToolCall(raw: unknown): AcpToolCallInfo {
+  const tc = asMap(raw);
+  const rawLocations = Array.isArray(tc['locations']) ? tc['locations'] : [];
+  const locations: string[] = [];
+  for (const loc of rawLocations) {
+    const path = str(asMap(loc)['path']);
+    if (path !== undefined) locations.push(path);
+  }
+  const rawInput = isPlainMap(tc['rawInput'])
+    ? tc['rawInput']
+    : isPlainMap(tc['args'])
+      ? tc['args']
+      : {};
+  const rawName = str(tc['name']);
+  const title = str(tc['title']);
+  const kind = str(tc['kind']);
+  return {
+    toolCallId: str(tc['toolCallId']) ?? 'unknown',
+    name: rawName ?? title ?? 'tool',
+    ...(rawName !== undefined ? { rawName } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(kind !== undefined ? { kind } : {}),
+    locations,
+    rawInput,
+  };
+}
+
+/** Merge a sparse `ToolCallUpdate` over previously observed metadata for the same `toolCallId`. */
+export function mergeAcpToolCall(
+  prior: AcpToolCallInfo | undefined,
+  incoming: AcpToolCallInfo,
+): AcpToolCallInfo {
+  if (prior === undefined) return incoming;
+  const rawName = incoming.rawName ?? prior.rawName;
+  const title = incoming.title ?? prior.title;
+  const kind = incoming.kind ?? prior.kind;
+  const locations = incoming.locations.length > 0 ? incoming.locations : prior.locations;
+  const rawInput = { ...prior.rawInput, ...incoming.rawInput };
+  return {
+    toolCallId: incoming.toolCallId !== 'unknown' ? incoming.toolCallId : prior.toolCallId,
+    name: rawName ?? title ?? prior.name,
+    ...(rawName !== undefined ? { rawName } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(kind !== undefined ? { kind } : {}),
+    locations,
+    rawInput,
+  };
+}
+
+/** Parse the `session/request_permission` params into normalized structures. */
+export function parseAcpPermissionParams(params: unknown): {
+  toolCall: AcpToolCallInfo;
+  options: AcpPermissionOption[];
+} {
+  const p = asMap(params);
+  const toolCall = parseAcpToolCall(p['toolCall']);
+  const rawOptions = Array.isArray(p['options']) ? p['options'] : [];
+  const options: AcpPermissionOption[] = [];
+  for (const rawOpt of rawOptions) {
+    const o = asMap(rawOpt);
+    const optionId = str(o['optionId']);
+    if (optionId === undefined) continue;
+    options.push({
+      optionId,
+      ...(str(o['name']) !== undefined ? { name: str(o['name'])! } : {}),
+      ...(str(o['kind']) !== undefined ? { kind: str(o['kind'])! } : {}),
+    });
+  }
+  return { toolCall, options };
+}
+
+export function extractCommandString(rawInput: Record<string, unknown>): string | undefined {
+  for (const key of COMMAND_INPUT_KEYS) {
+    const v = rawInput[key];
+    if (typeof v === 'string' && v !== '') return v;
+    if (Array.isArray(v)) {
+      const parts = v.filter((part): part is string => typeof part === 'string');
+      if (parts.length > 0) return parts.join(' ');
+    }
+  }
+  return undefined;
+}
+
+function extractCandidatePaths(toolCall: AcpToolCallInfo): string[] {
+  const out = [...toolCall.locations];
+  for (const key of PATH_INPUT_KEYS) {
+    const v = toolCall.rawInput[key];
+    if (typeof v === 'string' && v !== '') {
+      out.push(v);
+    } else if (Array.isArray(v)) {
+      for (const entry of v) {
+        if (typeof entry === 'string' && entry !== '') out.push(entry);
+      }
+    }
+  }
+  return out;
+}
+
+function isTildePath(candidate: string): boolean {
+  return candidate === '~' || candidate.startsWith('~/');
+}
+
+/**
+ * Decide whether an ACP `session/request_permission` tool call can proceed
+ * automatically under the step's gate policy or must escalate.
+ */
+export function classifyAcpPermissionRequest(
+  toolCall: AcpToolCallInfo,
+  workdir: string,
+  policy: AcpGatePolicy,
+  filesystem: FilesystemPermission | undefined,
+  isOwnMcp: boolean,
+): AcpGateVerdict {
+  if (isOwnMcp) return { decision: 'allow' };
+  if (policy === 'allow-all') return { decision: 'allow' };
+
+  const isSafeReadKind = toolCall.kind === 'read' || toolCall.kind === 'search';
+  const paths = extractCandidatePaths(toolCall);
+
+  if (filesystem !== 'unrestricted' || !isSafeReadKind) {
+    for (const candidate of paths) {
+      if (isTildePath(candidate) || !isInside(workdir, candidate)) {
+        return {
+          decision: 'escalate',
+          reason: `\`${candidate}\` is outside this step's working directory (\`${workdir}\`)`,
+        };
+      }
+    }
+    // Fail closed when a read/search call omits verifiable path metadata under
+    // restricted filesystem semantics (e.g. sparse update or unrecognized key,
+    // or a network search tagged `search` under `ask`).
+    if (toolCall.kind === 'read' && paths.length === 0) {
+      return {
+        decision: 'escalate',
+        reason: `\`${toolCall.name}\` did not supply a verifiable path inside \`${workdir}\``,
+      };
+    }
+  }
+
+  if (policy === 'human-gate') {
+    if (isSafeReadKind) {
+      // Under `ask`, a `search` call with no verifiable local path (for example
+      // a web search) escalates rather than bypassing the human gate.
+      if (toolCall.kind === 'search' && paths.length === 0 && filesystem !== 'unrestricted') {
+        return {
+          decision: 'escalate',
+          reason: `permissionMode is \`ask\`, and \`${toolCall.name}\` did not supply a verifiable path inside \`${workdir}\``,
+        };
+      }
+      return { decision: 'allow' };
+    }
+    return {
+      decision: 'escalate',
+      reason: `permissionMode is \`ask\`, so \`${toolCall.name}\` needs a person's approval`,
+    };
+  }
+
+  // `classifier` (`auto-safe`) policy: check shell commands against the deny-list.
+  const command = extractCommandString(toolCall.rawInput);
+  if (command !== undefined) {
+    const what = dangerousCommand(command);
+    if (what !== undefined) {
+      return { decision: 'escalate', reason: `the command ${what}` };
+    }
+  }
+
+  // Fail closed when a sparse permission update carries no kind, no paths, and
+  // no command or rawInput at all — we cannot verify safety without call data.
+  if (
+    toolCall.kind === undefined &&
+    paths.length === 0 &&
+    Object.keys(toolCall.rawInput).length === 0
+  ) {
+    return {
+      decision: 'escalate',
+      reason: `\`${toolCall.name}\` carried no verifiable tool metadata`,
+    };
+  }
+
+  return { decision: 'allow' };
+}
+
+/**
+ * Choose an ACP `RequestPermissionResponse` outcome.
+ *
+ * NEVER selects `allow_always`: a single approval must never become a standing
+ * session-wide grant for unreviewed future calls.
+ */
+export function pickPermissionResponse(
+  options: readonly AcpPermissionOption[],
+  allow: boolean,
+): { outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } } {
+  if (allow) {
+    const once = options.find((o) => o.kind === 'allow_once');
+    if (once !== undefined) {
+      return { outcome: { outcome: 'selected', optionId: once.optionId } };
+    }
+    return { outcome: { outcome: 'cancelled' } };
+  }
+  const reject =
+    options.find((o) => o.kind === 'reject_once') ??
+    options.find((o) => o.kind === 'reject_always');
+  if (reject !== undefined) {
+    return { outcome: { outcome: 'selected', optionId: reject.optionId } };
+  }
+  return { outcome: { outcome: 'cancelled' } };
+}
+
+function extractTextFromContent(content: unknown): string | undefined {
+  if (typeof content === 'string') return content;
+  const obj = asMap(content);
+  if (typeof obj['text'] === 'string') return obj['text'];
+  const nested = asMap(obj['content']);
+  if (typeof nested['text'] === 'string') return nested['text'];
+  return undefined;
+}
+
+/**
+ * Map one ACP server→client notification (`session/update`) to an `AgentEvent`,
+ * optional assistant text chunk, and optional parsed tool-call update. Pure and total.
+ */
+export function mapAcpNotification(
+  method: string,
+  params: unknown,
+): { event?: AgentEvent; assistantChunk?: string; toolCall?: AcpToolCallInfo } {
+  if (method !== 'session/update') return {};
+  const update = asMap(asMap(params)['update']);
+  const kind = str(update['sessionUpdate']);
+  switch (kind) {
+    case 'agent_message_chunk': {
+      const text = extractTextFromContent(update['content']) ?? str(update['text']);
+      if (text === undefined || text === '') return {};
+      return {
+        assistantChunk: text,
+        event: { kind: 'progress', text: cap(text) },
+      };
+    }
+
+    case 'agent_thought_chunk': {
+      const text = extractTextFromContent(update['content']) ?? str(update['text']);
+      if (text === undefined || text === '') return {};
+      return { event: { kind: 'progress', text: cap(text) } };
+    }
+
+    case 'tool_call':
+    case 'tool_call_update': {
+      const parsed = parseAcpToolCall(update);
+      const status = str(update['status']);
+      const parts = [
+        kind,
+        parsed.name,
+        ...(status !== undefined ? [status] : []),
+        ...(parsed.toolCallId !== 'unknown' ? [parsed.toolCallId] : []),
+      ];
+      return {
+        event: { kind: 'progress', text: cap(parts.join(' ')) },
+        toolCall: parsed,
+      };
+    }
+
+    default:
+      return {};
+  }
+}
+
+function readConfigOptions(res: Record<string, unknown>): Map<string, string | undefined> {
+  const out = new Map<string, string | undefined>();
+  const raw = res['configOptions'];
+  if (!Array.isArray(raw)) return out;
+  for (const item of raw) {
+    const obj = asMap(item);
+    const id = str(obj['id']);
+    if (id !== undefined) out.set(id, str(obj['currentValue']));
+  }
+  return out;
+}
+
+function readCurrentMode(res: Record<string, unknown>, configOpts: Map<string, string | undefined>): string | undefined {
+  return str(asMap(res['modes'])['currentModeId']) ?? configOpts.get('mode');
+}
+
+function readReportedModel(res: Record<string, unknown>, configOpts: Map<string, string | undefined>): string | undefined {
+  return configOpts.get('model') ?? str(asMap(res['models'])['currentModelId']);
+}
+
+interface LiveAcpSession {
+  client: StdioRpcClient;
+  sessionId: string;
+  sessionAbort: AbortController;
+  exited: boolean;
+  activePrompt?: Promise<unknown>;
+  teardownPromise?: Promise<void>;
+}
+
+/** Build a complete `HarnessAdapter` backed by ACP v1 stdio JSON-RPC. */
+export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
+  const sessions = new Map<string, LiveAcpSession>();
+
+  const preflight = (permissions: StepPermissions): PermissionIssue[] =>
+    acpPreflight(config, permissions);
+
+  const lintStep = (bag: Record<string, unknown>, step: string): LintFinding[] =>
+    acpLintStep(config, bag, step);
+
+  function assertPreflight(permissions: StepPermissions): void {
+    const issues = preflight(permissions);
+    if (issues.length > 0) {
+      throw new Error(issues.map((i) => i.message).join('; '));
+    }
+  }
+
+  function recordToolCall(cache: Map<string, AcpToolCallInfo>, incoming: AcpToolCallInfo): void {
+    if (incoming.toolCallId === 'unknown') return;
+    const merged = mergeAcpToolCall(cache.get(incoming.toolCallId), incoming);
+    if (!cache.has(incoming.toolCallId) && cache.size >= MAX_CACHED_TOOL_CALLS) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(incoming.toolCallId, merged);
+  }
+
+  async function teardownSession(session: LiveAcpSession): Promise<void> {
+    if (session.teardownPromise !== undefined) return session.teardownPromise;
+    session.teardownPromise = (async (): Promise<void> => {
+      session.sessionAbort.abort();
+      if (session.activePrompt !== undefined && !session.exited) {
+        try {
+          session.client.notify('session/cancel', { sessionId: session.sessionId });
+          await Promise.race([
+            session.activePrompt.then(noop, noop),
+            sleepUnref(CANCEL_SETTLE_MS),
+          ]);
+        } catch {
+          // Best-effort cancellation.
+        }
+      }
+      try {
+        await session.client.dispose();
+      } catch {
+        // Idempotent teardown.
+      }
+    })();
+    return session.teardownPromise;
+  }
+
+  async function openClient(
+    args: DeliverArgs,
+    onEvent: (e: AgentEvent) => void,
+    shouldEmitPromptUpdates: () => boolean,
+    onAssistantChunk: (chunk: string) => void,
+    allowedOwnTools: ReadonlySet<string>,
+  ): Promise<{
+    client: StdioRpcClient;
+    sessionAbort: AbortController;
+    isExited: () => boolean;
+    bindSession: (session: LiveAcpSession) => void;
+    reportExit: (exitCode: number | null, error: string | undefined) => void;
+    clearAbortListener: () => void;
+  }> {
+    const signal = args.streamRecoverySignal;
+    signal?.throwIfAborted();
+
+    const gatePolicy = config.resolveGatePolicy(args.permissions);
+    const sessionAbort = new AbortController();
+    const seenToolCalls = new Map<string, AcpToolCallInfo>();
+    let exited = false;
+    let boundSession: LiveAcpSession | undefined;
+    let exitReported = false;
+
+    const reportExit = (exitCode: number | null, error: string | undefined): void => {
+      if (exitReported) return;
+      exitReported = true;
+      onEvent({ kind: 'exited', exitCode, ...(error !== undefined ? { error } : {}) });
+    };
+
+    const approvalSignal =
+      signal !== undefined
+        ? AbortSignal.any([sessionAbort.signal, signal])
+        : sessionAbort.signal;
+
+    const filteredBase = filterOwenloopEnv(process.env);
+    const childEnv = filterOwenloopEnv(
+      config.buildEnv ? config.buildEnv(filteredBase, args.permissions) : filteredBase,
+    );
+
+    const client = startStdioRpc({
+      command: config.resolveBin(),
+      args: [...config.spawnArgs],
+      cwd: args.cwd,
+      env: childEnv,
+      onNotification: (method, params) => {
+        if (signal?.aborted || sessionAbort.signal.aborted) return;
+        const mapped = mapAcpNotification(method, params);
+        if (mapped.toolCall !== undefined) {
+          recordToolCall(seenToolCalls, mapped.toolCall);
+        }
+        if (!shouldEmitPromptUpdates()) return;
+        if (mapped.assistantChunk !== undefined) onAssistantChunk(mapped.assistantChunk);
+        if (mapped.event !== undefined) onEvent(mapped.event);
+      },
+      onServerRequest: async (method, params) => {
+        if (method === 'session/request_permission') {
+          const { toolCall: rawCall, options } = parseAcpPermissionParams(params);
+          if (signal?.aborted || sessionAbort.signal.aborted) {
+            return pickPermissionResponse(options, false);
+          }
+          const toolCall =
+            rawCall.toolCallId !== 'unknown'
+              ? mergeAcpToolCall(seenToolCalls.get(rawCall.toolCallId), rawCall)
+              : rawCall;
+          const isOwnMcp = config.isOwnMcpToolCall?.(toolCall, allowedOwnTools) ?? false;
+          const verdict = classifyAcpPermissionRequest(
+            toolCall,
+            args.cwd,
+            gatePolicy,
+            args.permissions.filesystem,
+            isOwnMcp,
+          );
+          if (verdict.decision === 'allow') {
+            return pickPermissionResponse(options, true);
+          }
+          if (args.approvals !== undefined) {
+            let denial = 'the approval channel produced no answer';
+            try {
+              const outcome = await args.approvals({
+                toolUseId: toolCall.toolCallId,
+                toolName: toolCall.name,
+                toolInput: toolCall.rawInput,
+                reason: verdict.reason,
+                title: cap(toolCall.title ?? toolCall.name),
+                signal: approvalSignal,
+              });
+              if (outcome.decision === 'approved') {
+                onEvent({ kind: 'progress', text: `approved '${toolCall.name}': ${cap(toolCall.title ?? toolCall.name)}` });
+                return pickPermissionResponse(options, true);
+              }
+              denial = outcome.note !== undefined && outcome.note !== ''
+                ? `${outcome.reason ?? 'denied'} — ${outcome.note}`
+                : (outcome.reason ?? 'denied');
+            } catch (err) {
+              denial = `the approval channel failed: ${describe(err)}`;
+            }
+            onEvent({ kind: 'progress', text: `denied '${toolCall.name}': ${cap(denial)}` });
+            return pickPermissionResponse(options, false);
+          }
+          onEvent({
+            kind: 'progress',
+            text: `refusing '${toolCall.name}': ${cap(verdict.reason)}`,
+          });
+          return pickPermissionResponse(options, false);
+        }
+
+        onEvent({ kind: 'progress', text: `refusing unsupported server request '${method}'` });
+        throw new Error(`'${method}' is not supported by this host`);
+      },
+      onStderr: (line) => {
+        const text = cap(line);
+        onEvent({ kind: 'progress', text, failure: text });
+      },
+      onExit: (code, exitSignal) => {
+        exited = true;
+        if (boundSession !== undefined) boundSession.exited = true;
+        sessionAbort.abort();
+        signal?.removeEventListener('abort', onAbort);
+        reportExit(code, exitSignal === null ? undefined : `killed by ${exitSignal}`);
+      },
+    });
+
+    // Single coordinated abort handler: if a prompt turn is active, send
+    // `session/cancel` BEFORE disposing so stdin is still open for the cancel.
+    function onAbort(): void {
+      sessionAbort.abort();
+      if (boundSession !== undefined) {
+        void teardownSession(boundSession);
+      } else {
+        void client.dispose();
+      }
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const init = asMap(
+        await client.request(
+          'initialize',
+          {
+            protocolVersion: ACP_PROTOCOL_VERSION,
+            clientCapabilities: {},
+            clientInfo: CLIENT_INFO,
+          },
+          SETUP_TIMEOUT_MS,
+        ),
+      );
+      signal?.throwIfAborted();
+      const info = asMap(init['agentInfo']);
+      const agentLabel = [str(info['name']), str(info['version'])].filter((s): s is string => s !== undefined).join(' ');
+      onEvent({
+        kind: 'progress',
+        text: `acp server ready: ${agentLabel !== '' ? agentLabel : '(unknown)'}`,
+      });
+      return {
+        client,
+        sessionAbort,
+        isExited: () => exited,
+        bindSession: (session) => {
+          boundSession = session;
+          session.exited = exited;
+        },
+        reportExit,
+        clearAbortListener: () => signal?.removeEventListener('abort', onAbort),
+      };
+    } catch (err) {
+      signal?.removeEventListener('abort', onAbort);
+      sessionAbort.abort();
+      reportExit(null, describe(err));
+      await client.dispose();
+      throw err;
+    }
+  }
+
+  async function applySessionOptions(
+    client: StdioRpcClient,
+    sessionId: string,
+    sessionRes: Record<string, unknown>,
+    args: DeliverArgs,
+    onEvent: (e: AgentEvent) => void,
+  ): Promise<string | undefined> {
+    const configOpts = readConfigOptions(sessionRes);
+    let reportedModel = readReportedModel(sessionRes, configOpts);
+
+    const desiredMode = config.resolveSessionMode(args.permissions);
+    const currentMode = readCurrentMode(sessionRes, configOpts);
+    if (desiredMode !== undefined && desiredMode !== currentMode) {
+      await client.request('session/set_mode', { sessionId, modeId: desiredMode }, SETUP_TIMEOUT_MS);
+    }
+
+    const desiredModel = str(args.model) ?? str(args.permissions.model);
+    if (desiredModel !== undefined) {
+      await client.request(
+        'session/set_config_option',
+        { sessionId, configId: 'model', value: desiredModel },
+        SETUP_TIMEOUT_MS,
+      );
+      reportedModel = desiredModel;
+    }
+
+    const desiredEffort = str(args.effort) ?? str(args.permissions.effort);
+    if (desiredEffort !== undefined) {
+      if (config.effortConfigId !== undefined && (configOpts.size === 0 || configOpts.has(config.effortConfigId))) {
+        await client.request(
+          'session/set_config_option',
+          { sessionId, configId: config.effortConfigId, value: desiredEffort },
+          SETUP_TIMEOUT_MS,
+        );
+      } else {
+        onEvent({
+          kind: 'progress',
+          text: `ignoring effort '${desiredEffort}': server does not advertise an effort config option`,
+        });
+      }
+    }
+
+    return reportedModel;
+  }
+
+  async function runPromptTurn(
+    session: LiveAcpSession,
+    text: string,
+    getAssistantText: () => string,
+    onEvent: (e: AgentEvent) => void,
+    reportExit: (exitCode: number | null, error: string | undefined) => void,
+    clearAbortListener: () => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    try {
+      signal?.throwIfAborted();
+      const promptPromise = session.client.request<Record<string, unknown>>(
+        'session/prompt',
+        {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text }],
+        },
+        PROMPT_TIMEOUT_MS,
+      );
+      session.activePrompt = promptPromise;
+      const result = asMap(await promptPromise);
+      const stopReason = str(result['stopReason']);
+      if (stopReason !== undefined && stopReason !== 'end_turn') {
+        onEvent({ kind: 'progress', text: `session/prompt stopped with reason '${stopReason}'` });
+      }
+      const reply = getAssistantText().trim();
+      if (reply !== '') onEvent({ kind: 'assistant_response', text: reply });
+      onEvent({ kind: 'turn_ended' });
+    } catch (err) {
+      reportExit(null, describe(err));
+      if (sessions.get(session.sessionId) === session) sessions.delete(session.sessionId);
+      await teardownSession(session);
+      throw err;
+    } finally {
+      delete session.activePrompt;
+      clearAbortListener();
+    }
+  }
+
+  return {
+    id: config.id,
+    resumeTier: 'native-token',
+    preflight,
+    lintStep,
+    resumeCommand: (ref: HarnessSessionRef) => config.resumeCommand(ref),
+
+    async start(args: StartArgs, onEvent: (e: AgentEvent) => void): Promise<HarnessSessionRef> {
+      assertPreflight(args.permissions);
+      const allowedOwnTools = new Set(readOwnMcpTools(args.owenloopMcp.args));
+      const mcpServers = buildAcpMcpServers(args.owenloopMcp, args.permissions.extensions);
+
+      let assistantText = '';
+      let collectingPromptUpdates = false;
+      const { client, sessionAbort, isExited, bindSession, reportExit, clearAbortListener } = await openClient(
+        args,
+        onEvent,
+        () => collectingPromptUpdates,
+        (chunk) => { assistantText += chunk; },
+        allowedOwnTools,
+      );
+
+      let sessionId: string;
+      let reportedModel: string | undefined;
+      try {
+        const res = asMap(
+          await client.request(
+            'session/new',
+            { cwd: args.cwd, mcpServers },
+            SETUP_TIMEOUT_MS,
+          ),
+        );
+        args.streamRecoverySignal?.throwIfAborted();
+        const id = str(res['sessionId']);
+        if (id === undefined) throw new Error('session/new returned no sessionId');
+        sessionId = id;
+        reportedModel = await applySessionOptions(client, sessionId, res, args, onEvent);
+        args.streamRecoverySignal?.throwIfAborted();
+      } catch (err) {
+        clearAbortListener();
+        sessionAbort.abort();
+        reportExit(null, describe(err));
+        await client.dispose();
+        throw err;
+      }
+
+      const ref: HarnessSessionRef = { harness: config.id, token: sessionId };
+      const session: LiveAcpSession = { client, sessionId, sessionAbort, exited: isExited() };
+      bindSession(session);
+      sessions.set(sessionId, session);
+
+      try {
+        onEvent({
+          kind: 'started',
+          ref,
+          ...(reportedModel !== undefined ? { model: reportedModel } : {}),
+        });
+      } catch (err) {
+        clearAbortListener();
+        if (sessions.get(sessionId) === session) sessions.delete(sessionId);
+        await teardownSession(session);
+        throw err;
+      }
+
+      collectingPromptUpdates = true;
+      await runPromptTurn(
+        session,
+        args.brief,
+        () => assistantText,
+        onEvent,
+        reportExit,
+        clearAbortListener,
+        args.streamRecoverySignal,
+      );
+      return ref;
+    },
+
+    async deliver(
+      ref: HarnessSessionRef,
+      message: string,
+      args: DeliverArgs,
+      onEvent: (e: AgentEvent) => void,
+    ): Promise<void> {
+      assertPreflight(args.permissions);
+      const allowedOwnTools = new Set(readOwnMcpTools(args.owenloopMcp.args));
+      const mcpServers = buildAcpMcpServers(args.owenloopMcp, args.permissions.extensions);
+
+      if (!existsSync(args.cwd)) {
+        throw new ResumeUnavailableError(`resume cwd no longer exists: ${args.cwd}`);
+      }
+
+      const previous = sessions.get(ref.token);
+      if (previous !== undefined) {
+        sessions.delete(ref.token);
+        await teardownSession(previous);
+      }
+
+      let assistantText = '';
+      // Suppress replayed history chunks & progress telemetry during `session/load`.
+      let collectingPromptUpdates = false;
+      const { client, sessionAbort, isExited, bindSession, reportExit, clearAbortListener } = await openClient(
+        args,
+        onEvent,
+        () => collectingPromptUpdates,
+        (chunk) => { assistantText += chunk; },
+        allowedOwnTools,
+      );
+
+      let loadRes: Record<string, unknown>;
+      try {
+        loadRes = asMap(
+          await client.request(
+            'session/load',
+            { sessionId: ref.token, cwd: args.cwd, mcpServers },
+            SETUP_TIMEOUT_MS,
+          ),
+        );
+        args.streamRecoverySignal?.throwIfAborted();
+      } catch (err) {
+        clearAbortListener();
+        sessionAbort.abort();
+        if (config.isResumeMiss(err)) {
+          await client.dispose();
+          throw new ResumeUnavailableError(
+            `provider no longer knows session ${ref.token}: ${describe(err)}`,
+          );
+        }
+        reportExit(null, describe(err));
+        await client.dispose();
+        throw err;
+      }
+
+      // Separate try/catch so option failures (invalid model/mode/effort) are
+      // never misclassified as `ResumeUnavailableError`.
+      try {
+        await applySessionOptions(client, ref.token, loadRes, args, onEvent);
+        args.streamRecoverySignal?.throwIfAborted();
+      } catch (err) {
+        clearAbortListener();
+        sessionAbort.abort();
+        reportExit(null, describe(err));
+        await client.dispose();
+        throw err;
+      }
+
+      const session: LiveAcpSession = { client, sessionId: ref.token, sessionAbort, exited: isExited() };
+      bindSession(session);
+      sessions.set(ref.token, session);
+
+      collectingPromptUpdates = true;
+      await runPromptTurn(
+        session,
+        message,
+        () => assistantText,
+        onEvent,
+        reportExit,
+        clearAbortListener,
+        args.streamRecoverySignal,
+      );
+    },
+
+    async stop(ref: HarnessSessionRef): Promise<void> {
+      const session = sessions.get(ref.token);
+      if (session === undefined) return;
+      try {
+        await teardownSession(session);
+      } finally {
+        if (sessions.get(ref.token) === session) sessions.delete(ref.token);
+      }
+    },
+  };
+}
