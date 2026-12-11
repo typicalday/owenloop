@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.61](https://github.com/typicalday/owenloop/compare/v0.5.60...v0.5.61) (2026-12-11)
+
+
+### Features
+
+* **shift:** support multiple shifts and live crew management ([#441](https://github.com/typicalday/owenloop/issues/441)) ([b997f19](https://github.com/typicalday/owenloop/commit/b997f19cae8c822697089e1cdfb032c2326780cd))
+
 ## [0.5.60](https://github.com/typicalday/owenloop/compare/v0.5.59...v0.5.60) (2026-12-10)
 
 
