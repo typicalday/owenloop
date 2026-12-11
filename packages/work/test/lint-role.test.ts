@@ -291,7 +291,7 @@ function importsRoot(rel: string): boolean {
 test('adapter imports live only in src/harnesses.ts, in the load-bearing order', () => {
   assert.deepEqual(
     adapterImports('harnesses.ts'),
-    ['claude.ts', 'codex.ts'],
+    ['claude.ts', 'codex.ts', 'antigravity.ts', 'opencode.ts'],
     'ORDER IS LOAD-BEARING: the first module imported registers the DEFAULT harness ' +
       '(`defaultHarnessId()` is `registeredHarnessIds()[0]`). Do not sort this block, ' +
       'and do not add adapter imports anywhere else.',
