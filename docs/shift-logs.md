@@ -318,14 +318,14 @@ disk**, nor tell a quiet log from a lossy one.
 `order-dropped.reason` is the stable machine discriminator and is one of
 `malformed-digest`, `malformed-worker`, `unsupported-worker`,
 `verification-failed`, `metadata-unavailable`, `agent-lane-closed`,
-`dispatch-cap-full`, `agent-cap-full`, or `claim-expired`. The capacity,
-expiry, and `agent-lane-closed` reasons return the claim to the hub; malformed
+`dispatch-cap-full`, `agent-cap-full`, `claim-expired`, or `scope-changed`. The capacity,
+expiry, `scope-changed`, and `agent-lane-closed` reasons return the claim to the hub; malformed
 and unsupported reasons leave it for the pickup window. `message` is human
 text — match on `reason`, display `message`.
 
 Malformed, unsupported, verification, and metadata drops leave a modern order
 for the hub's pickup window. `dispatch-cap-full`, `agent-cap-full`,
-`agent-lane-closed`, and `claim-expired` return the claim immediately. When a
+`agent-lane-closed`, `claim-expired`, and `scope-changed` return the claim immediately. When a
 claim instead reaches its pickup lapse, the public released-lease close records
 lease churn by incrementing the task `attempts` shown in status; it does not
 turn the released row into a daily/cadence run or a judgment rework attempt.

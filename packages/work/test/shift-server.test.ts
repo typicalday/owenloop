@@ -68,14 +68,17 @@ function fakeHub(pings: Array<Record<string, unknown>>, onPresence?: (request: R
 
 function fixture(options: {
   socketPath?: string;
+  serveCrews?: string[];
   onPresence?: (request: Record<string, unknown>) => Promise<void> | void;
+  settleScopeChange?: () => Promise<void>;
+  getInFlight?: ShiftLoop['getInFlight'];
   /** Throw from the log sink, to drive the overflow report's own failure path. */
   synthesizedThrows?: boolean;
 } = {}): Fixture {
   const root = mkdtempSync(join(tmpdir(), 'owenloop-shift-server-'));
   roots.push(root);
   const state: FakeState = {
-    name: 'box', serveCrews: ['alpha'], cap: 3, stopped: false, childAlive: true,
+    name: 'box', serveCrews: [...(options.serveCrews ?? ['alpha'])], cap: 3, stopped: false, childAlive: true,
   };
   const pings: Array<Record<string, unknown>> = [];
   const errors: string[] = [];
@@ -98,6 +101,8 @@ function fixture(options: {
       if (next.serveCrews !== undefined) state.serveCrews = [...next.serveCrews];
       return { name: state.name, serveCrews: [...state.serveCrews] };
     },
+    ...(options.settleScopeChange !== undefined ? { settleScopeChange: options.settleScopeChange } : {}),
+    ...(options.getInFlight !== undefined ? { getInFlight: options.getInFlight } : {}),
     noteAttended: (at: number) => { state.attended = at; },
     getAttendedAt: () => state.attended,
     getCyclesCompleted: () => 7,
@@ -195,7 +200,7 @@ test('fragmented JSON, malformed requests, and oversized requests receive struct
   await waitForPath(f.socketPath);
   await waitForSocketMode(f.socketPath, 0o600);
   assert.deepEqual(await rawResponse(f.socketPath, ['{"op":"sta', 'tus"}\n']), {
-    name: 'box', origin: 'https://hub.example', serve_crews: ['alpha'], cap: 3, free: 3, running: 0, agent_ceiling: 4, attended_at: null, started_at: 99,
+    name: 'box', shift_id: 'shf_test', origin: 'https://hub.example', serve_crews: ['alpha'], cap: 3, free: 3, running: 0, agent_ceiling: 4, attended_at: null, started_at: 99,
     last_poll_at: 4321, cycles_completed: 7,
   });
   assert.deepEqual(await rawResponse(f.socketPath, ['not-json\n']), { error: 'malformed JSON request' });
@@ -379,7 +384,7 @@ test('a throwing log sink cannot kill the overflow path or the daemon', async ()
   assert.deepEqual(await requestShift(f.socketPath, { op: 'status' }), {
     // `attended_at` is 1234, not null: the `next` above was served, which is
     // itself the proof the daemon survived the throwing sink.
-    name: 'box', origin: 'https://hub.example', serve_crews: ['alpha'], cap: 3, free: 3, running: 0, agent_ceiling: 4, attended_at: 1234, started_at: 99,
+    name: 'box', shift_id: 'shf_test', origin: 'https://hub.example', serve_crews: ['alpha'], cap: 3, free: 3, running: 0, agent_ceiling: 4, attended_at: 1234, started_at: 99,
     last_poll_at: 4321, cycles_completed: 7,
   });
   await stop(f);
@@ -667,4 +672,93 @@ test('signal shutdown cleans the socket without sending the explicit end clear p
     assert.equal(existsSync(f.socketPath), false);
     assert.deepEqual(f.pings, []);
   }
+});
+
+test('add_crews and remove_crews are idempotent, refuse removing the last crew, and reject --all edits', async () => {
+  const f = fixture({ serveCrews: ['logistics'] });
+  await waitForPath(f.socketPath);
+
+  const invalid = await rawResponse(f.socketPath, [`${JSON.stringify({ op: 'add_crews', crews: [] })}\n`]);
+  assert.ok(typeof invalid === 'object' && invalid !== null && 'error' in invalid);
+
+  const added = await requestShift(f.socketPath, { op: 'add_crews', crews: ['qa'] });
+  assert.ok('serve_crews' in added);
+  assert.deepEqual(added.serve_crews, ['logistics', 'qa']);
+
+  const addedAgain = await requestShift(f.socketPath, { op: 'add_crews', crews: ['qa'] });
+  assert.ok('serve_crews' in addedAgain);
+  assert.deepEqual(addedAgain.serve_crews, ['logistics', 'qa']);
+
+  const removeAllAtOnce = await requestShift(f.socketPath, { op: 'remove_crews', crews: ['logistics', 'qa'] });
+  assert.ok('error' in removeAllAtOnce);
+  assert.match(removeAllAtOnce.error, /no crews|never widen to --all/);
+  assert.deepEqual(f.state.serveCrews, ['logistics', 'qa']);
+
+  const removed = await requestShift(f.socketPath, { op: 'remove_crews', crews: ['qa'] });
+  assert.ok('serve_crews' in removed);
+  assert.deepEqual(removed.serve_crews, ['logistics']);
+
+  const removedAgain = await requestShift(f.socketPath, { op: 'remove_crews', crews: ['qa'] });
+  assert.ok('serve_crews' in removedAgain);
+  assert.deepEqual(removedAgain.serve_crews, ['logistics']);
+
+  const removeLast = await requestShift(f.socketPath, { op: 'remove_crews', crews: ['logistics'] });
+  assert.ok('error' in removeLast);
+  assert.match(removeLast.error, /no crews|never widen to --all/);
+  assert.deepEqual(f.state.serveCrews, ['logistics']);
+
+  await stop(f);
+
+  const allShift = fixture({ serveCrews: [] });
+  await waitForPath(allShift.socketPath);
+  const removeFromAll = await requestShift(allShift.socketPath, { op: 'remove_crews', crews: ['qa'] });
+  assert.ok('error' in removeFromAll);
+  assert.match(removeFromAll.error, /--all/);
+  assert.deepEqual(allShift.state.serveCrews, []);
+
+  const addToAll = await requestShift(allShift.socketPath, { op: 'add_crews', crews: ['qa'] });
+  assert.ok('error' in addToAll);
+  assert.match(addToAll.error, /--all/);
+  assert.deepEqual(allShift.state.serveCrews, []);
+  await stop(allShift);
+});
+
+test('concurrent add_crews requests serialize atomically without overwriting each other', async () => {
+  let enteredFirst!: () => void;
+  let releaseFirst!: () => void;
+  const firstEntered = new Promise<void>((resolve) => { enteredFirst = resolve; });
+  const firstRelease = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  let settleCalls = 0;
+
+  const f = fixture({
+    serveCrews: ['logistics'],
+    settleScopeChange: async () => {
+      settleCalls++;
+      if (settleCalls === 1) {
+        enteredFirst();
+        await firstRelease;
+      }
+    },
+    getInFlight: () => [
+      { workflow: 'wf_1', run: 'run_1', step: 'qa-step', kind: 'exec', pid: 42, crews: ['qa'] },
+      { workflow: 'wf_2', run: 'run_2', step: 'unattributed', kind: 'exec', pid: 43 },
+    ],
+  });
+  await waitForPath(f.socketPath);
+
+  const reqA = requestShift(f.socketPath, { op: 'add_crews', crews: ['qa'] });
+  await firstEntered;
+  const reqB = requestShift(f.socketPath, { op: 'add_crews', crews: ['docs'] });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  releaseFirst();
+
+  const [resA, resB] = await Promise.all([reqA, reqB]);
+  assert.ok('serve_crews' in resA && 'serve_crews' in resB);
+  assert.deepEqual(f.state.serveCrews, ['logistics', 'qa', 'docs']);
+  assert.deepEqual(resB.serve_crews, ['logistics', 'qa', 'docs']);
+  assert.deepEqual(resB.in_flight, [
+    { workflow: 'wf_1', run: 'run_1', step: 'qa-step', kind: 'exec', pid: 42, crews: ['qa'] },
+    { workflow: 'wf_2', run: 'run_2', step: 'unattributed', kind: 'exec', pid: 43 },
+  ]);
+  await stop(f);
 });

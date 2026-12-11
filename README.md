@@ -487,16 +487,22 @@ commands from another terminal:
 
 ```sh
 # Terminal 1: foreground daemon
-owenloop shift start alpha
+owenloop shift start logistics --name logistics
 
-# Terminal 2: client calls
+# Terminal 2: inspect, change crews, start another shift, or end one
+owenloop shift list
+owenloop shift add qa
+owenloop shift remove qa
 owenloop shift next
 owenloop shift status
 owenloop shift end
 ```
 
 `shift start` requires at least one named crew unless you pass `--all`
-explicitly; `--all` serves all Crews for the Scoped Identity. `shift next` waits
+explicitly; `--all` serves all Crews for the Scoped Identity. Multiple
+independent shifts can run on the same machine (`owenloop shift list` shows all
+of them, and `--shift <name|id>` targets a specific shift when more than one is
+running). `shift next` waits
 up to 90 seconds by default. For flags, JSON output, daemon behavior, and exit
 codes, see the [`shift` reference](docs/cli.md#shift--foreground-daemon-and-client).
 

@@ -70,6 +70,8 @@ import { isCommandStep, resolveCommandRouting } from './routing.ts';
 import {
   cancelReservedChild,
   finalizeChildReservation,
+  readChildRecords,
+  readChildReservations,
   reconcileInFlight,
   reserveChild,
   startReservedChild,
@@ -94,6 +96,7 @@ import {
   type OrderDroppedEvent,
   type ShiftEvent,
   type ShiftEventBody,
+  type ShiftInFlightItem,
 } from './protocol.ts';
 
 export interface ShiftLoopOptions {
@@ -237,6 +240,12 @@ export interface ShiftLoopOptions {
    */
   hostPreflight?: () => HostFault[];
   /**
+   * Optional provider of sibling shift state directories sharing the same
+   * machine-wide `workRoot`. Read non-mutatingly by the work-directory reaper
+   * so one shift never reaps a working directory still held by another shift.
+   */
+  siblingStateDirs?: () => string[];
+  /**
    * Is there room on this disk to start another order? Injected in tests so a
    * full volume can be presented without filling one. Defaults to a real
    * `statfs` of `workRoot` (or its nearest existing ancestor) against the
@@ -315,6 +324,8 @@ interface SweepResult {
   openRuns: Set<string>;
   /** False when inbox or any per-workflow `whats_next` call failed. */
   complete: boolean;
+  /** True only when every targeted poll in this sweep ran unfiltered (`serve_crews: []`). */
+  unfiltered: boolean;
   /**
    * True when this sweep handed a claim back because the shift was FULL — the
    * `dispatch-cap-full` and `agent-cap-full` releases, and nothing else.
@@ -364,6 +375,19 @@ export interface ShiftLoop {
    *  next presence ping due immediately, so the new identity reaches the hub on the
    *  next iterate() rather than up to presenceIntervalMs later. Returns the result. */
   setShift(next: { name?: string; serveCrews?: string[] }): { name: string; serveCrews: string[] };
+  /**
+   * Wait for any in-flight hub poll started under an older, broader crew scope
+   * (and any stale-order releases from it or from locally queued claims) to
+   * finish before confirming a crew removal to a caller.
+   */
+  settleScopeChange?(): Promise<void>;
+  /** Truthful snapshot of currently live and reserved children. */
+  getInFlight?(): ShiftInFlightItem[];
+  /**
+   * Single-reconcile status snapshot so `cap`, `free`, `running`, and
+   * `in_flight` come from one observation rather than two separate reconciles.
+   */
+  getStatusSnapshot?(): { cap: number; free: number; running: number; inFlight: ShiftInFlightItem[] };
   /** Record local client attendance and make the next presence ping due. */
   noteAttended(at: number): void;
   /** Return the last accepted attendance timestamp, if any. */
@@ -466,6 +490,8 @@ interface Candidate {
   kind: 'agent' | 'command';
   /** Local time immediately before the targeted `whats_next` request began. */
   requestStartedAt: number;
+  /** `scopeNarrowedGeneration` when the targeted `whats_next` request began. */
+  narrowedGeneration: number;
   /** True when this run already had a live record (handout lapsed → re-offer). */
   reoffer: boolean;
 }
@@ -680,8 +706,49 @@ function isNonServableRace(e: unknown): boolean {
     && e.message.includes('non-running instance is not servable');
 }
 
+function didScopeNarrow(previous: readonly string[], next: readonly string[]): boolean {
+  if (previous.length === 0) return next.length > 0;
+  if (next.length === 0) return false;
+  const nextSet = new Set(next);
+  return previous.some((crew) => !nextSet.has(crew));
+}
+
+function orderMatchedCrews(order: WorkOrder): string[] | undefined {
+  if (!Array.isArray(order.crews) || order.crews.length === 0) return undefined;
+  const cleaned = order.crews
+    .filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')
+    .map((entry) => entry.trim());
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function buildInFlightItems(live: readonly ChildRecord[], reserved: readonly ChildReservation[]): ShiftInFlightItem[] {
+  const items: ShiftInFlightItem[] = [];
+  for (const rec of live) {
+    items.push({
+      workflow: rec.workflow,
+      run: rec.run,
+      ...(rec.step !== undefined ? { step: rec.step } : {}),
+      kind: rec.kind ?? 'exec',
+      pid: rec.pid,
+      ...(rec.matchedCrews !== undefined && rec.matchedCrews.length > 0 ? { crews: [...rec.matchedCrews] } : {}),
+    });
+  }
+  for (const res of reserved) {
+    items.push({
+      workflow: res.workflow,
+      run: res.run,
+      ...(res.step !== undefined ? { step: res.step } : {}),
+      kind: res.childKind,
+      ...(res.matchedCrews !== undefined && res.matchedCrews.length > 0 ? { crews: [...res.matchedCrews] } : {}),
+    });
+  }
+  return items;
+}
+
 export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
   const parkAbort = new AbortController();
+  let sleepAbort: AbortController | undefined;
+  let immediateWake = false;
   let stopped = false;
   let cap = opts.cap;
 
@@ -737,6 +804,14 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
   let initial = true;
   let servingGeneration = 0;
   let sweptServingGeneration = 0;
+  let scopeNarrowedGeneration = 0;
+  let activeSweepScopeBarrier: { narrowedGeneration: number; done: Promise<void> } | undefined;
+  let pendingScopeReleases: Promise<void> = Promise.resolve();
+
+  function wakeLoop(): void {
+    immediateWake = true;
+    if (monotonicNow() >= backoffUntil) sleepAbort?.abort();
+  }
 
   function servingFiltersChanged(): void {
     servingGeneration++;
@@ -1166,6 +1241,60 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     });
   }
 
+  /**
+   * Bounded-wait variant used on the scope-narrowing barrier so an unspawned
+   * claim from an in-flight poll or local queue is handed back before the CLI
+   * confirms crew removal, without letting an unreachable hub hang forever.
+   */
+  async function releaseClaimBounded(workflow: string, run: string, reason: string): Promise<void> {
+    const releasePromise = opts.hub
+      .release({ workflow, run, reason })
+      .then(() => undefined)
+      .catch((e) => {
+        noteServerBackoff(e);
+        const message = errMsg(e);
+        opts.err(
+          `[${workflow}/${run}] release failed: ${message} — leaving the hub pickup window to re-offer it`,
+        );
+        emit({ type: 'hub-error', op: 'release', workflow, message });
+      });
+    const waitMs = Math.min(hubCallTimeoutMs, 5_000);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        releasePromise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  function flushStalePendingCandidates(): Promise<void> {
+    const releases: Promise<void>[] = [];
+    for (const [run, candidate] of [...pendingCandidates.entries()]) {
+      if (candidate.narrowedGeneration === scopeNarrowedGeneration) continue;
+      pendingCandidates.delete(run);
+      const message = 'shift crew scope narrowed before local dispatch — handing the queued claim back to the hub';
+      opts.err(`[${candidate.workflow}/${run}] ${message}`);
+      emit({
+        type: 'order-dropped',
+        workflow: candidate.workflow,
+        run,
+        step: candidate.order.step,
+        reason: 'scope-changed',
+        message,
+      });
+      releases.push(
+        releaseClaimBounded(candidate.workflow, run, formatReleaseReason('scope-changed', message)),
+      );
+    }
+    return releases.length === 0 ? Promise.resolve() : Promise.all(releases).then(() => undefined);
+  }
+
   const formatReleaseReason = (reason: OrderDroppedEvent['reason'], message: string): string => `${reason}: ${message}`;
 
   function acquireDispatchLock(waitMs: number, label: string) {
@@ -1299,12 +1428,14 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	  fresh.reserved.filter((record) => record.childKind === 'agent-run').length;
 	if (agents >= agentLane().ceiling) return 'agent-capacity';
       }
+      const matchedCrews = orderMatchedCrews(c.order);
       return reserveChild(opts.stateDir, {
 	workflow: c.workflow,
 	run: c.order.run,
 	reservedAt: opts.now(),
 	childKind,
 	step: c.order.step,
+	...(matchedCrews !== undefined ? { matchedCrews } : {}),
       });
     } finally {
       releaseFileLock(dispatchLock);
@@ -1360,7 +1491,8 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	  kind: childKind,
 	  ...(childKind === 'agent-run' && c.defName !== undefined ? { def: c.defName } : {}),
 	  ...(childKind === 'agent-run' && c.defHash !== undefined ? { hash: c.defHash } : {}),
-	  ...(childKind === 'agent-run' ? { step: c.order.step } : {}),
+	  step: c.order.step,
+	  ...(reservation.matchedCrews !== undefined ? { matchedCrews: reservation.matchedCrews } : {}),
 	});
 	startReservedChild(opts.stateDir, rec);
       } finally {
@@ -1486,6 +1618,21 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     let dispatched = 0;
 
     for (const [run, candidate] of pendingCandidates) {
+      if (candidate.narrowedGeneration !== scopeNarrowedGeneration) {
+	pendingCandidates.delete(run);
+	const message = 'shift crew scope narrowed before local dispatch — handing the queued claim back to the hub';
+	opts.err(`[${candidate.workflow}/${run}] ${message}`);
+	emit({
+	  type: 'order-dropped',
+	  workflow: candidate.workflow,
+	  run,
+	  step: candidate.order.step,
+	  reason: 'scope-changed',
+	  message,
+	});
+	releaseClaim(candidate.workflow, run, formatReleaseReason('scope-changed', message));
+	continue;
+      }
       if (discardExpiredCandidate(candidate, true)) {
 	pendingCandidates.delete(run);
 	continue;
@@ -1581,6 +1728,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     const polled = new Set<string>();
     const openRuns = new Set<string>();
     let complete = true;
+    let unfiltered = serveCrews.length === 0;
     let releasedForCapacity = false;
     let remaining = budget;
     const liveRuns = new Set([...live.map((r) => r.run), ...reserved.map((r) => r.run)]);
@@ -1610,6 +1758,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     // Resolve which instances to poll. Fleet candidates retain their source
     // inbox row so only a proven zero may avoid a targeted observation. An
     // explicit workflow has no inbox row and must always receive one.
+    const sweepNarrowedGen = scopeNarrowedGeneration;
     let instances: PollCandidate[];
     if (opts.workflow !== undefined) {
       instances = [{ workflow: opts.workflow }];
@@ -1617,6 +1766,9 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       try {
 	const inbox = await hubCall('inbox whats_next', (signal) =>
 	  opts.hub.whatsNext({ serve_capabilities: [...serveCapabilities], ...(opts.serveCommands ? { serve_commands: true } : {}) }, signal));
+	if (scopeNarrowedGeneration !== sweepNarrowedGen) {
+	  return { dispatched, polled, openRuns, complete: false, unfiltered: false, releasedForCapacity };
+	}
 	instances = (inbox.instances ?? []).map((inbox) => ({ workflow: inbox.workflow, inbox }));
       } catch (e) {
 	noteServerBackoff(e);
@@ -1629,7 +1781,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	// that omission is what distinguishes the untargeted inbox call from a
 	// per-workflow one, since `HubErrorEvent.workflow` is optional.
 	emit({ type: 'hub-error', op: 'whats_next', message: errMsg(e) });
-	return { dispatched, polled, openRuns, complete: false, releasedForCapacity };
+	return { dispatched, polled, openRuns, complete: false, unfiltered: false, releasedForCapacity };
       }
     }
 
@@ -1681,7 +1833,38 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	releasedForCapacity = true;
       }
     };
+    const releaseStaleOrders = async (workflow: string, staleOrders: readonly WorkOrder[]): Promise<void> => {
+      const releases: Promise<void>[] = [];
+      for (const order of staleOrders) {
+	if (liveRuns.has(order.run) || workerRuns.has(order.run)) continue;
+	const message = 'shift crew scope narrowed while poll was in flight — handing the claim back to the hub';
+	dropOrder(workflow, order, 'scope-changed', message);
+	releases.push(releaseClaimBounded(workflow, order.run, formatReleaseReason('scope-changed', message)));
+      }
+      if (releases.length > 0) await Promise.all(releases);
+    };
+
+    const releaseStaleCandidates = async (): Promise<void> => {
+      const toRelease = candidates.splice(0, candidates.length);
+      const releases: Promise<void>[] = [];
+      for (const stale of toRelease) {
+	if (liveRuns.has(stale.order.run) || workerRuns.has(stale.order.run)) continue;
+	const message = 'shift crew scope narrowed before local dispatch — handing the claim back to the hub';
+	dropOrder(stale.workflow, stale.order, 'scope-changed', message);
+	releases.push(
+	  releaseClaimBounded(stale.workflow, stale.order.run, formatReleaseReason('scope-changed', message)),
+	);
+      }
+      if (releases.length > 0) await Promise.all(releases);
+    };
+
+    let abortedByScopeChange = false;
     for (const candidate of instances) {
+      if (scopeNarrowedGeneration !== sweepNarrowedGen) {
+	await releaseStaleCandidates();
+	abortedByScopeChange = true;
+	break;
+      }
       const wf = candidate.workflow;
       // Skipping means no targeted hub observation happened: leave this
       // workflow out of `polled`/`openRuns` so the work-directory reaper never
@@ -1694,150 +1877,237 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       if (candidate.inbox?.eligible === 0) continue;
       let res;
       const requestStartedAt = monotonicNow();
+      const requestNarrowedGen = scopeNarrowedGeneration;
+      const requestServeCrews = [...serveCrews];
+      const requestServeCapabilities = [...serveCapabilities];
+      if (requestServeCrews.length > 0) unfiltered = false;
+      let resolveBarrier!: () => void;
+      const barrier = {
+	narrowedGeneration: requestNarrowedGen,
+	done: new Promise<void>((resolve) => { resolveBarrier = resolve; }),
+      };
+      activeSweepScopeBarrier = barrier;
       try {
-	res = await hubCall(`whats_next ${wf}`, (signal) =>
-	  opts.hub.whatsNext({
-	    workflow: wf,
-	    serve_crews: serveCrews,
-	    serve_capabilities: [...serveCapabilities],
-            ...(opts.serveCommands ? { serve_commands: true } : {}),
-	  }, signal));
-      } catch (e) {
-	if (isNonServableRace(e)) {
-	  // Treat the targeted call as a successful empty observation for the
-	  // work-dir reaper and consume this wake. A later hub event may list
-	  // new work, but this stale terminal row must not force every poll to
-	  // repeat the same ForbiddenError.
-	  polled.add(wf);
-	  opts.out(`[${wf}] skipped stale terminal inbox candidate`);
+	try {
+	  res = await hubCall(`whats_next ${wf}`, (signal) =>
+	    opts.hub.whatsNext({
+	      workflow: wf,
+	      serve_crews: requestServeCrews,
+	      serve_capabilities: requestServeCapabilities,
+	      ...(opts.serveCommands ? { serve_commands: true } : {}),
+	    }, signal));
+	} catch (e) {
+	  if (scopeNarrowedGeneration !== requestNarrowedGen) {
+	    await releaseStaleCandidates();
+	    abortedByScopeChange = true;
+	    break;
+	  }
+	  if (isNonServableRace(e)) {
+	    // Treat the targeted call as a successful empty observation for the
+	    // work-dir reaper and consume this wake. A later hub event may list
+	    // new work, but this stale terminal row must not force every poll to
+	    // repeat the same ForbiddenError.
+	    polled.add(wf);
+	    opts.out(`[${wf}] skipped stale terminal inbox candidate`);
+	    continue;
+	  }
+	  const rateLimited = noteServerBackoff(e);
+	  complete = false;
+	  opts.err(`whats_next for ${wf} failed: ${errMsg(e)}`);
+	  emit({ type: 'hub-error', op: 'whats_next', workflow: wf, message: errMsg(e) });
+	  if (rateLimited) break;
 	  continue;
 	}
-	const rateLimited = noteServerBackoff(e);
-	complete = false;
-        opts.err(`whats_next for ${wf} failed: ${errMsg(e)}`);
-	emit({ type: 'hub-error', op: 'whats_next', workflow: wf, message: errMsg(e) });
-	if (rateLimited) break;
-        continue;
-      }
-      const orders = res.orders ?? [];
-      polled.add(wf);
-      for (const o of orders) openRuns.add(o.run);
-      const defName = res.def;
-      const legacyOrders = orders.filter((order) =>
-	!Object.prototype.hasOwnProperty.call(order, 'worker') &&
-	!Object.prototype.hasOwnProperty.call(order, 'defDigest'));
-      // The definition-name cache exists only for the explicitly identified old
-      // wire shape. Modern orders route from `worker` and exact `defDigest`.
-      const dispatch = legacyOrders.length > 0 && defName !== undefined
-	? readDispatchBundle(opts.cacheDir, defName)
-	: { bundle: null };
-      const bundle = dispatch.bundle;
-      if (legacyOrders.length > 0 && dispatch.warning !== undefined) {
-        opts.err(`[${wf}] ${dispatch.warning}`);
-      } else if (legacyOrders.length > 0 && bundle === null && defName !== undefined) {
-	opts.err(`no cached bundle for def '${defName}' — run \`owenloop work prepare ${defName}\` (legacy orders left for pickup)`);
-	emit({ type: 'bundle-miss', workflow: wf, def: defName });
-      }
-      for (const order of orders) {
-        if (claimed.has(order.run)) continue; // seen this sweep
-	if (pendingCandidates.has(order.run)) continue; // already claimed and queued locally
-        const reoffer = liveRuns.has(order.run);
-	const workerPresent = Object.prototype.hasOwnProperty.call(order, 'worker');
-	const digestPresent = Object.prototype.hasOwnProperty.call(order, 'defDigest');
-	const legacy = !workerPresent && !digestPresent;
-	let step: FetchedStep | undefined;
-	let kind: Candidate['kind'];
-	let candidateDefName: string | undefined;
-	let candidateDefHash: string | undefined;
-
-	if (legacy) {
-	  step = bundle?.def.steps.find((candidate) => candidate.name === order.step);
-	  if (step === undefined || bundle === null) continue;
-	  kind = isCommandStep(step) ? 'command' : 'agent';
-	  candidateDefName = defName;
-	  candidateDefHash = bundle.def.hash;
-	} else {
-	  if (typeof order.defDigest !== 'string' || order.defDigest.trim() === '') {
-	    dropOrder(
-	      wf,
-	      order,
-	      'malformed-digest',
-	      'malformed modern work order: non-empty defDigest is required whenever modern routing metadata is present — leaving for manual pickup',
-	    );
-	    continue;
-	  }
-
-	  // The deployed projection omits `worker` for the default executor. That
-	  // shape is a modern AGENT order because `defDigest` pins the exact step;
-	  // only an explicitly authored executor produces `worker` on the wire.
-	  if (!workerPresent || order.worker === 'agent') {
-	    kind = 'agent';
-	  } else if (order.worker === 'command') {
-	    kind = 'command';
-	    try {
-	      step = await opts.resolveOrderStep?.(order);
-	    } catch (error) {
-	      dropOrder(
-		wf,
-		order,
-		'verification-failed',
-		`exact command instructions for digest '${order.defDigest}' failed verification: ${errMsg(error)} — leaving for manual pickup`,
-	      );
-	      continue;
-	    }
-	    if (step === undefined) {
-	      dropOrder(
-		wf,
-		order,
-		'metadata-unavailable',
-		`exact command routing metadata for digest '${order.defDigest}' is unavailable — leaving for manual pickup`,
-	      );
-	      continue;
-	    }
-	  } else if (typeof order.worker !== 'string' || order.worker.trim() === '') {
-	    dropOrder(
-	      wf,
-	      order,
-	      'malformed-worker',
-	      "malformed modern work order: worker must be absent, 'agent', or 'command' — leaving for manual pickup",
-	    );
-	    continue;
-	  } else {
-	    dropOrder(
-	      wf,
-	      order,
-	      'unsupported-worker',
-	      `unsupported worker '${order.worker}' — leaving for manual pickup`,
-	    );
-	    continue;
-	  }
+	const orders = res.orders ?? [];
+	if (scopeNarrowedGeneration !== requestNarrowedGen) {
+	  await Promise.all([releaseStaleOrders(wf, orders), releaseStaleCandidates()]);
+	  abortedByScopeChange = true;
+	  break;
 	}
+	polled.add(wf);
+	for (const o of orders) openRuns.add(o.run);
+	const defName = res.def;
+	const legacyOrders = orders.filter((order) =>
+	  !Object.prototype.hasOwnProperty.call(order, 'worker') &&
+	  !Object.prototype.hasOwnProperty.call(order, 'defDigest'));
+	// The definition-name cache exists only for the explicitly identified old
+	// wire shape. Modern orders route from `worker` and exact `defDigest`.
+	const dispatch = legacyOrders.length > 0 && defName !== undefined
+	  ? readDispatchBundle(opts.cacheDir, defName)
+	  : { bundle: null };
+	const bundle = dispatch.bundle;
+	if (legacyOrders.length > 0 && dispatch.warning !== undefined) {
+	  opts.err(`[${wf}] ${dispatch.warning}`);
+	} else if (legacyOrders.length > 0 && bundle === null && defName !== undefined) {
+	  opts.err(`no cached bundle for def '${defName}' — run \`owenloop work prepare ${defName}\` (legacy orders left for pickup)`);
+	  emit({ type: 'bundle-miss', workflow: wf, def: defName });
+	}
+	for (let orderIndex = 0; orderIndex < orders.length; orderIndex++) {
+	  const order = orders[orderIndex]!;
+	  if (scopeNarrowedGeneration !== requestNarrowedGen) {
+	    await Promise.all([releaseStaleOrders(wf, orders.slice(orderIndex)), releaseStaleCandidates()]);
+	    abortedByScopeChange = true;
+	    break;
+	  }
+	  if (claimed.has(order.run)) continue; // seen this sweep
+	  if (pendingCandidates.has(order.run)) continue; // already claimed and queued locally
+	  const reoffer = liveRuns.has(order.run);
+	  const workerPresent = Object.prototype.hasOwnProperty.call(order, 'worker');
+	  const digestPresent = Object.prototype.hasOwnProperty.call(order, 'defDigest');
+	  const legacy = !workerPresent && !digestPresent;
+	  let step: FetchedStep | undefined;
+	  let kind: Candidate['kind'];
+	  let candidateDefName: string | undefined;
+	  let candidateDefHash: string | undefined;
 
-	if (kind === 'command') {
-	  // A command already in flight (or durably reserved) is never respawned.
-          if (reoffer) continue;
-	  if (step === undefined) continue;
-	  const routing = resolveCommandRouting(opts.commandRouting, step);
-	  for (const warning of routing.warnings) opts.err(`[${wf}/${order.run}] ${warning}`);
-	  if (!routing.autoDispatch) {
-	    opts.out(`[${wf}/${order.run}] command step '${order.step}' routed to manual — leaving for pickup window`);
-            continue;
-          }
+	  if (legacy) {
+	    step = bundle?.def.steps.find((candidate) => candidate.name === order.step);
+	    if (step === undefined || bundle === null) continue;
+	    kind = isCommandStep(step) ? 'command' : 'agent';
+	    candidateDefName = defName;
+	    candidateDefHash = bundle.def.hash;
+	  } else {
+	    if (typeof order.defDigest !== 'string' || order.defDigest.trim() === '') {
+	      dropOrder(
+		wf,
+		order,
+		'malformed-digest',
+		'malformed modern work order: non-empty defDigest is required whenever modern routing metadata is present — leaving for manual pickup',
+	      );
+	      continue;
+	    }
+
+	    // The deployed projection omits `worker` for the default executor. That
+	    // shape is a modern AGENT order because `defDigest` pins the exact step;
+	    // only an explicitly authored executor produces `worker` on the wire.
+	    if (!workerPresent || order.worker === 'agent') {
+	      kind = 'agent';
+	    } else if (order.worker === 'command') {
+	      kind = 'command';
+	      try {
+		step = await opts.resolveOrderStep?.(order);
+	      } catch (error) {
+		if (scopeNarrowedGeneration !== requestNarrowedGen) {
+		  await Promise.all([releaseStaleOrders(wf, orders.slice(orderIndex)), releaseStaleCandidates()]);
+		  abortedByScopeChange = true;
+		  break;
+		}
+		dropOrder(
+		  wf,
+		  order,
+		  'verification-failed',
+		  `exact command instructions for digest '${order.defDigest}' failed verification: ${errMsg(error)} — leaving for manual pickup`,
+		);
+		continue;
+	      }
+	      if (scopeNarrowedGeneration !== requestNarrowedGen) {
+		await Promise.all([releaseStaleOrders(wf, orders.slice(orderIndex)), releaseStaleCandidates()]);
+		abortedByScopeChange = true;
+		break;
+	      }
+	      if (step === undefined) {
+		dropOrder(
+		  wf,
+		  order,
+		  'metadata-unavailable',
+		  `exact command routing metadata for digest '${order.defDigest}' is unavailable — leaving for manual pickup`,
+		);
+		continue;
+	      }
+	    } else if (typeof order.worker !== 'string' || order.worker.trim() === '') {
+	      dropOrder(
+		wf,
+		order,
+		'malformed-worker',
+		"malformed modern work order: worker must be absent, 'agent', or 'command' — leaving for manual pickup",
+	      );
+	      continue;
+	    } else {
+	      dropOrder(
+		wf,
+		order,
+		'unsupported-worker',
+		`unsupported worker '${order.worker}' — leaving for manual pickup`,
+	      );
+	      continue;
+	    }
+	  }
+
+	  if (kind === 'command') {
+	    // A command already in flight (or durably reserved) is never respawned.
+	    if (reoffer) continue;
+	    if (step === undefined) continue;
+	    const routing = resolveCommandRouting(opts.commandRouting, step);
+	    for (const warning of routing.warnings) opts.err(`[${wf}/${order.run}] ${warning}`);
+	    if (!routing.autoDispatch) {
+	      opts.out(`[${wf}/${order.run}] command step '${order.step}' routed to manual — leaving for pickup window`);
+	      continue;
+	    }
+	    const candidate: Candidate = {
+	      order,
+	      workflow: wf,
+	      step,
+	      defName: candidateDefName,
+	      defHash: candidateDefHash,
+	      kind,
+	      requestStartedAt,
+	      narrowedGeneration: requestNarrowedGen,
+	      reoffer,
+	    };
+	    if (discardExpiredCandidate(candidate, false)) {
+	      claimed.add(order.run);
+	      continue;
+	    }
+	    if (remaining <= 0) {
+	      if (localQueueHoldMs() > 0) {
+		pendingCandidates.set(order.run, candidate);
+		opts.out(`[${wf}/${order.run}] at the dispatch cap (${cap}) — queued for local dispatch`);
+	      } else {
+		releaseOrder(
+		  wf,
+		  order,
+		  'dispatch-cap-full',
+		  `at the dispatch cap (${cap}) — handing the claim back to the hub`,
+		);
+	      }
+	    } else {
+	      remaining--;
+	      candidates.push(candidate);
+	    }
+	    claimed.add(order.run);
+	    continue;
+	  }
+
+	  // Agent wire routing is authoritative. The detached agent-run resolves its
+	  // own exact step and harness from the order digest, never from this cache.
+	  // A re-offer already has a live child record; never release it.
+	  if (workerRuns.has(order.run)) continue;
 	  const candidate: Candidate = {
 	    order,
 	    workflow: wf,
-	    step,
+	    step: legacy ? step : undefined,
 	    defName: candidateDefName,
 	    defHash: candidateDefHash,
 	    kind,
 	    requestStartedAt,
+	    narrowedGeneration: requestNarrowedGen,
 	    reoffer,
 	  };
 	  if (discardExpiredCandidate(candidate, false)) {
 	    claimed.add(order.run);
 	    continue;
 	  }
-	  if (remaining <= 0) {
+
+	  if (ceiling === 0) {
+	    releaseOrder(
+	      wf,
+	      order,
+	      'agent-lane-closed',
+	      'this shift runs no agent-run children (agent ceiling 0) — handing the claim back to the hub',
+	    );
+	    continue;
+	  }
+	  if (!reoffer && remaining <= 0) {
 	    if (localQueueHoldMs() > 0) {
 	      pendingCandidates.set(order.run, candidate);
 	      opts.out(`[${wf}/${order.run}] at the dispatch cap (${cap}) — queued for local dispatch`);
@@ -1849,75 +2119,36 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 		`at the dispatch cap (${cap}) — handing the claim back to the hub`,
 	      );
 	    }
+	  } else if (!reoffer && agentRoom <= 0) {
+	    if (localQueueHoldMs() > 0) {
+	      pendingCandidates.set(order.run, candidate);
+	      opts.out(`[${wf}/${order.run}] at the agent-run cap (${agentCapLabel}) — queued for local dispatch`);
+	    } else {
+	      releaseOrder(
+		wf,
+		order,
+		'agent-cap-full',
+		`at the agent-run cap (${agentCapLabel}) — handing the claim back to the hub`,
+	      );
+	    }
 	  } else {
-	    remaining--;
+	    if (!reoffer) {
+	      remaining--;
+	      agentRoom--;
+	    }
 	    candidates.push(candidate);
 	  }
-          claimed.add(order.run);
-          continue;
-        }
-
-	// Agent wire routing is authoritative. The detached agent-run resolves its
-	// own exact step and harness from the order digest, never from this cache.
-	// A re-offer already has a live child record; never release it.
-        if (workerRuns.has(order.run)) continue;
-	const candidate: Candidate = {
-	  order,
-	  workflow: wf,
-	  step: legacy ? step : undefined,
-	  defName: candidateDefName,
-	  defHash: candidateDefHash,
-	  kind,
-	  requestStartedAt,
-	  reoffer,
-	};
-	if (discardExpiredCandidate(candidate, false)) {
 	  claimed.add(order.run);
-	  continue;
 	}
-
-	if (ceiling === 0) {
-	  releaseOrder(
-	    wf,
-	    order,
-	    'agent-lane-closed',
-	    'this shift runs no agent-run children (agent ceiling 0) — handing the claim back to the hub',
-	  );
-	  continue;
-	}
-	if (!reoffer && remaining <= 0) {
-	  if (localQueueHoldMs() > 0) {
-	    pendingCandidates.set(order.run, candidate);
-	    opts.out(`[${wf}/${order.run}] at the dispatch cap (${cap}) — queued for local dispatch`);
-	  } else {
-	    releaseOrder(
-	      wf,
-	      order,
-	      'dispatch-cap-full',
-	      `at the dispatch cap (${cap}) — handing the claim back to the hub`,
-	    );
-	  }
-	} else if (!reoffer && agentRoom <= 0) {
-	  if (localQueueHoldMs() > 0) {
-	    pendingCandidates.set(order.run, candidate);
-	    opts.out(`[${wf}/${order.run}] at the agent-run cap (${agentCapLabel}) — queued for local dispatch`);
-	  } else {
-	    releaseOrder(
-	      wf,
-	      order,
-	      'agent-cap-full',
-	      `at the agent-run cap (${agentCapLabel}) — handing the claim back to the hub`,
-	    );
-	  }
-	} else {
-	  if (!reoffer) {
-	    remaining--;
-	    agentRoom--;
-          }
-	  candidates.push(candidate);
-        }
-        claimed.add(order.run);
+	if (abortedByScopeChange) break;
+      } finally {
+	if (activeSweepScopeBarrier === barrier) activeSweepScopeBarrier = undefined;
+	resolveBarrier();
       }
+    }
+
+    if (abortedByScopeChange) {
+      return { dispatched, polled: new Set(), openRuns: new Set(), complete: false, unfiltered: false, releasedForCapacity };
     }
 
     // 'braked' and 'failed' are deliberately NOT queued into pendingCandidates:
@@ -1932,6 +2163,14 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     // back explicitly in `dispatchCandidate`, so it is re-offered at once
     // instead of sitting INFLIGHT behind a heartbeat that will never tick.
     for (const candidate of candidates) {
+      if (candidate.narrowedGeneration !== scopeNarrowedGeneration) {
+	if (!liveRuns.has(candidate.order.run) && !workerRuns.has(candidate.order.run)) {
+	  const message = 'shift crew scope narrowed before local dispatch — handing the claim back to the hub';
+	  dropOrder(candidate.workflow, candidate.order, 'scope-changed', message);
+	  releaseClaim(candidate.workflow, candidate.order.run, formatReleaseReason('scope-changed', message));
+	}
+	continue;
+      }
       if (discardExpiredCandidate(candidate, false)) continue;
       const result = dispatchCandidate(candidate);
       if (result === 'dispatched') {
@@ -1958,7 +2197,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       }
     }
 
-    return { dispatched, polled, openRuns, complete, releasedForCapacity };
+    return { dispatched, polled, openRuns, complete, unfiltered, releasedForCapacity };
   }
 
   /**
@@ -1987,8 +2226,33 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     const workRoot = opts.workRoot;
     if (workRoot === undefined || workRoot === '' || swept === undefined) return;
     if (swept.polled.size === 0) return;
+    // A crew-narrowed `whats_next` omits orders belonging to other crews (such
+    // as a sibling shift's active run or a recently-removed crew's rework
+    // session). Never infer "no open orders in this workflow" from a filtered
+    // sweep.
+    if (!swept.unfiltered) return;
     const doSweep = opts.sweepWorkDirs ?? sweepWorkDirsImpl;
     const liveRunIds = new Set(liveAfter.filter((r) => r.kind === 'agent-run').map((r) => r.run));
+    if (opts.siblingStateDirs !== undefined) {
+      let siblingDirs: string[] = [];
+      try {
+        siblingDirs = opts.siblingStateDirs();
+      } catch {
+        // Best-effort discovery; keep own liveRunIds.
+      }
+      for (const dir of siblingDirs) {
+        try {
+          for (const rec of readChildRecords(dir)) {
+            if (rec.kind === 'agent-run') liveRunIds.add(rec.run);
+          }
+          for (const res of readChildReservations(dir)) {
+            if (res.childKind === 'agent-run') liveRunIds.add(res.run);
+          }
+        } catch {
+          // Never fail or mutate a sibling shift's state directory.
+        }
+      }
+    }
     let removed: string[];
     try {
       removed = doSweep({
@@ -2268,11 +2532,25 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
         if (stopped) return wedged ? 1 : 0;
         await cycle();
         if (stopped) return wedged ? 1 : 0;
+        if (immediateWake && monotonicNow() >= backoffUntil) {
+          immediateWake = false;
+          continue;
+        }
         const delay = Math.max(opts.pollIntervalMs, backoffUntil - monotonicNow());
+        const currentSleepAbort = new AbortController();
+        sleepAbort = currentSleepAbort;
+        const onStop = () => currentSleepAbort.abort();
+        parkAbort.signal.addEventListener('abort', onStop, { once: true });
 	try {
-	  await opts.sleep(delay, parkAbort.signal);
+	  if (!stopped && !(immediateWake && monotonicNow() >= backoffUntil)) {
+	    await opts.sleep(delay, currentSleepAbort.signal);
+	  }
 	} catch (error) {
-	  if (!parkAbort.signal.aborted || !(error instanceof Error) || error.name !== 'AbortError') throw error;
+	  if (!currentSleepAbort.signal.aborted || !(error instanceof Error) || error.name !== 'AbortError') throw error;
+	} finally {
+	  parkAbort.signal.removeEventListener('abort', onStop);
+	  if (sleepAbort === currentSleepAbort) sleepAbort = undefined;
+	  if (monotonicNow() >= backoffUntil) immediateWake = false;
 	}
         // Re-check after the park so a stop during sleep makes no further hub call.
         if (stopped) return wedged ? 1 : 0;
@@ -2307,16 +2585,44 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     setShift: (next: { name?: string; serveCrews?: string[] }) => {
       if (next.name !== undefined) shiftName = next.name;
       if (next.serveCrews !== undefined) {
-	const crewsChanged = next.serveCrews.length !== serveCrews.length
-	  || next.serveCrews.some((crew, index) => crew !== serveCrews[index]);
+	const previousCrews = serveCrews;
+	const crewsChanged = next.serveCrews.length !== previousCrews.length
+	  || next.serveCrews.some((crew, index) => crew !== previousCrews[index]);
+	const narrowed = didScopeNarrow(previousCrews, next.serveCrews);
 	serveCrews = [...next.serveCrews];
 	refreshServeCapabilities();
+	if (narrowed) {
+	  scopeNarrowedGeneration++;
+	  const releaseTask = flushStalePendingCandidates();
+	  pendingScopeReleases = pendingScopeReleases.then(() => releaseTask, () => releaseTask);
+	}
 	if (crewsChanged) servingFiltersChanged();
       }
       lastPresence = Number.NEGATIVE_INFINITY; // D6: next iterate() pings immediately
       presenceGeneration++; // survive an in-flight ping completing after this
       resetIdlePolling();
+      wakeLoop();
       return { name: shiftName, serveCrews: [...serveCrews] };
+    },
+    settleScopeChange: async () => {
+      await pendingScopeReleases;
+      while (
+	activeSweepScopeBarrier !== undefined &&
+	activeSweepScopeBarrier.narrowedGeneration < scopeNarrowedGeneration
+      ) {
+	await activeSweepScopeBarrier.done;
+      }
+      await pendingScopeReleases;
+    },
+    getInFlight: (): ShiftInFlightItem[] => {
+      const current = reconcile();
+      return buildInFlightItems(current.live, current.reserved);
+    },
+    getStatusSnapshot: () => {
+      const current = reconcile();
+      const inFlight = buildInFlightItems(current.live, current.reserved);
+      const running = current.live.length + current.reserved.length;
+      return { cap, free: cap - running, running, inFlight };
     },
     noteAttended: (at: number) => {
       attendedAt = at;

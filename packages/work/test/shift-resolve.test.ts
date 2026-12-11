@@ -63,6 +63,8 @@ test('resolveCap: --cap beats settings.dispatchCap beats the default 3', () => {
 test('resolveStateDirOverride: flag > OWENLOOP_STATE_DIR > settings; else undefined', () => {
   assert.equal(resolveStateDirOverride('/flag', { OWENLOOP_STATE_DIR: '/env' }, '/settings'), '/flag');
   assert.equal(resolveStateDirOverride(undefined, { OWENLOOP_STATE_DIR: '/env' }, '/settings'), '/env');
+  assert.equal(resolveStateDirOverride(undefined, { OWENLOOP_STATE_DIR: '' }, '/settings'), '/settings');
+  assert.equal(resolveStateDirOverride(undefined, { OWENLOOP_STATE_DIR: '   ' }, undefined), undefined);
   assert.equal(resolveStateDirOverride(undefined, {}, '/settings'), '/settings');
   assert.equal(resolveStateDirOverride(undefined, {}, undefined), undefined);
 });

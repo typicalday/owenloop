@@ -112,7 +112,7 @@ require stronger evidence under their own explicit policies.
 | `roster registry put <harness> [--model <model>:<effort,effort…>]… [--display-name <text>] [--hub <url>]` | replace one harness's full hub model snapshot (human admin credential); omit every `--model` to clear it |
 | `roster sync [--hub <url>] [--as agent\|agent:<account>]` | refresh the local hub-roster cache explicitly with the same agent credential a shift uses |
 | `mcp [--hub <url>]` | serve the hub control plane to a local MCP host over stdio — spawned by MCP hosts, not run by humans — see [`mcp`](#mcp--stdio-control-plane-server-for-mcp-hosts) |
-| `shift start <crew...>`, `shift next`, `shift status`, `shift end` | run the foreground shift daemon and its local clients — see [`shift`](#shift--foreground-daemon-and-client) |
+| `shift start <crew...>`, `shift list`, `shift status`, `shift add`, `shift remove`, `shift next`, `shift end` | run, inspect, update, and end local Unix-socket shift daemons — see [`shift`](#shift--foreground-daemon-and-client) |
 | `work <subcommand> [options]` | run the execution-side CLI companion — see [`work`](#work--execution-side-cli-companion) |
 | `util modifier-init --default <value>` | choose a modifier from rejection feedback, the order hint, or a default; intended for command steps |
 | `trust init\|grant\|revoke` | create and sign local enrollment trust records offline — see [`trust`](#trust--local-enrollment-trust) |
@@ -279,10 +279,20 @@ package barrel.
 ## `shift` — foreground daemon and client
 
 `owenloop shift` is the public local dispatch surface. `shift start` runs the
-self-driven dispatch loop as a foreground process and listens on
-`<stateDir>/shift.sock`. Each client connection carries one JSON-line request
-and one JSON-line response. The daemon keeps polling and dispatching while no
-`shift next` client is attached.
+self-driven dispatch loop as a foreground process and listens on a local Unix
+socket (`<stateDir>/shift.sock`). Each client connection carries one JSON-line
+request and one JSON-line response. The daemon keeps polling and dispatching
+while no `shift next` client is attached.
+
+When `shift start` runs without an explicit state-dir override (`--state-dir`,
+`OWENLOOP_STATE_DIR`, or `settings.stateDir`), it automatically isolates each
+shift in its own managed directory under `<baseStateDir>/s/<slot>/` while
+keeping `shift.log` and `<run>.log` in `<baseStateDir>/` (registered via
+`<baseStateDir>/.owners/`), so multiple independent shifts can run side by side
+on the same machine and be discovered from any terminal via `owenloop shift list`.
+Setting `--state-dir <p>`, `OWENLOOP_STATE_DIR`, or `settings.stateDir` pins a
+single exact state directory (`<p>/shift.sock`), preserving existing
+single-directory scripts and refusing a second start against the same directory.
 
 Run `owenloop shift start <crew> --serve-commands` to start a foreground daemon
 that polls only for commands granted to this worker by a Hub administrator.
@@ -294,7 +304,7 @@ assigned crews.
 
 The public daemon transport is supported on macOS and Linux. Windows support is
 explicitly limited to the direct `owenloop work shift` loop: the public
-`owenloop shift start|next|status|end` daemon is unavailable because Windows
+`owenloop shift start|list|status|add|remove|next|end` daemon is unavailable because Windows
 named-pipe transport has not been implemented. A Windows daemon start fails
 with that diagnostic instead of treating a Unix-domain socket path as usable.
 
@@ -305,7 +315,7 @@ the Scoped Identity. Do not treat `attended_at` as a liveness signal: every
 accepted `shift next` records attendance and makes the next presence ping due,
 but attendance is advisory and observability-only. Attendance never changes
 routing, dispatch, or lease behavior. The liveness signal is `last_poll_at` on
-`shift status` — see [`shift status`](#shift-status---state-dir-path).
+`shift status` — see [`shift status`](#shift-status).
 
 <a id="config-dir"></a>
 By default, the execution settings file is `$HOME/.owenloop/settings.json`.
@@ -327,8 +337,14 @@ owenloop shift start <crew...> [--all] [--serve-commands] [--origin <url>] [--as
 
 At least one named crew is required unless `--all` is present. `--all` and
 named crews are mutually exclusive. Duplicate named crews collapse to one
-entry before routing. The daemon owns one socket at a time; a second start
-against the same socket is refused. There is no detach mode. `--once` performs
+entry before routing. Without an explicit state-dir override (`--state-dir`, `OWENLOOP_STATE_DIR`, or
+`settings.stateDir`), each `shift start` allocates its own managed state
+directory under `<baseStateDir>/s/<slot>/` so independent shifts can coexist on
+one machine (an explicit `--name` that collides with an already running shift on
+the same machine is refused, serialized across concurrent starts). With an
+explicit `--state-dir`, `OWENLOOP_STATE_DIR`, or `settings.stateDir`,
+the daemon owns that single socket and a second start against the same directory
+is refused. There is no detach mode. `--once` performs
 one loop sweep and exits instead of keeping the foreground daemon running.
 
 | option | default and behavior |
@@ -584,14 +600,71 @@ that no child can start and removes the record and gate. This limitation cannot
 allow provider or command work past the gate: a spawned child independently
 removes the gate and exits after its monotonic two-minute wait.
 
+### `shift list [--state-dir <path>]`
+
+```text
+owenloop shift list [--state-dir <p>]
+```
+
+Lists every active shift daemon discoverable on this machine (both managed
+shifts under `<baseStateDir>/s/*/` and any legacy or pinned daemon at
+`<baseStateDir>/shift.sock`). Stale sockets from exited processes are ignored.
+Exits `0` and prints:
+
+```json
+{
+  "shifts": [
+    { "name": "logistics", "shift_id": "shf_...", "origin": "https://api.owenloop.com", "serve_crews": ["logistics"], "scope_all": false, "cap": 3, "free": 2, "running": 1, "agent_ceiling": 2, "attended_at": null, "started_at": 1738000000000, "last_poll_at": 1738000005000, "cycles_completed": 1, "in_flight": [] }
+  ]
+}
+```
+
+When no shifts are running, prints `{ "shifts": [] }` and exits `0`.
+
+### `shift add <crew...>` and `shift remove <crew...>`
+
+```text
+owenloop shift add <crew...> [--shift <name|id>] [--state-dir <p>]
+owenloop shift remove <crew...> [--shift <name|id>] [--state-dir <p>]
+```
+
+Updates the served crew list of a running shift without restarting it or
+interrupting already-accepted in-flight workers.
+
+- **Single-shift targeting:** when exactly one shift is running, `--shift` may
+  be omitted. When multiple shifts are running, omitting `--shift` (and
+  `--state-dir`) exits `1`, lists the running shifts on stderr, and makes no
+  change. `--shift` matches a shift's exact `name`, exact `shift_id`, or unique
+  `shift_id` / `#<hex>` prefix.
+- **Idempotent & concurrency-safe:** edits are applied as atomic delta
+  operations serialized inside the daemon. Adding or removing the same crew
+  twice is safe, and two terminals concurrently adding different crews never
+  overwrite each other.
+- **Finishing work on removal:** removing a crew updates `serve_crews` and
+  `serve_capabilities` immediately and waits for any in-flight `whats_next` poll
+  started under the previous broader scope to settle (releasing any unspawned
+  claims from that stale poll or from a local `--local-queue-hold` queue back to
+  the hub) before confirming the change. Already-dispatched workers continue
+  normally under their own leases. Once the command confirms removal, the shift
+  accepts no new work that requires only the removed crew, while remaining crews
+  (and steps that also qualify through a remaining crew) stay eligible.
+- **Last-crew and `--all` safety:** removing the last crew from a shift is
+  refused with exit `1` — an empty crew list is never allowed because an empty
+  `serve_crews` means `--all` on the wire. Use `owenloop shift end [<name|id>]`
+  to stop taking new work while in-flight steps finish. Shifts started with
+  `--all` serve every crew dynamically and refuse `add` and `remove` with exit
+  `1`; end the `--all` shift and start one with explicit crews to narrow scope.
+
 ### `shift next [--wait <seconds>]`
 
 ```text
-owenloop shift next [--wait <seconds>] [--state-dir <p>]
+owenloop shift next [--wait <seconds>] [--shift <name|id>] [--state-dir <p>]
 ```
 
 `--wait` accepts a finite, non-negative number of seconds and defaults to `90`.
-`--state-dir` selects the daemon socket. Only one `next` call may be parked at
+`--shift` selects a running shift by name or id (required when multiple shifts
+are running); `--state-dir` selects a specific daemon socket directly and cannot
+be combined with `--shift`. Only one `next` call may be parked at
 a time. A second parked call returns this error and exits `1`:
 
 ```text
@@ -622,7 +695,7 @@ either `exec` or `agent-run`:
 - `reaped`: `{ "type": "reaped", "workflow": "...", "run": "...", "kind": "exec", "pid": 123 }`
 - `failed`: `{ "type": "failed", "workflow": "...", "run": "...", "step": "...", "kind": "exec", "message": "..." }`
 - `bundle-miss`: `{ "type": "bundle-miss", "workflow": "...", "def": "..." }` — a legacy order named a def with no cached bundle, so it was left for hub pickup
-- `order-dropped`: `{ "type": "order-dropped", "workflow": "...", "run": "...", "step": "...", "reason": "unsupported-worker", "message": "..." }` — the shift refused one order. Match on `reason` (`malformed-digest`, `malformed-worker`, `unsupported-worker`, `verification-failed`, `metadata-unavailable`, `agent-lane-closed`, `dispatch-cap-full`, `agent-cap-full`, `claim-expired`); display `message`. The capacity, expiry, and `agent-lane-closed` reasons return the claim to the hub; malformed and unsupported reasons leave it for the pickup window.
+- `order-dropped`: `{ "type": "order-dropped", "workflow": "...", "run": "...", "step": "...", "reason": "unsupported-worker", "message": "..." }` — the shift refused one order. Match on `reason` (`malformed-digest`, `malformed-worker`, `unsupported-worker`, `verification-failed`, `metadata-unavailable`, `agent-lane-closed`, `dispatch-cap-full`, `agent-cap-full`, `claim-expired`, `scope-changed`); display `message`. The capacity, expiry, `scope-changed`, and `agent-lane-closed` reasons return the claim to the hub; malformed and unsupported reasons leave it for the pickup window.
 - `ended`: `{ "type": "ended" }`, delivered to a parked `next` when `shift end` explicitly shuts down the daemon
 - `wedged`: `{ "type": "wedged", "faults": [{ "kind": "missing", "role": "temp-dir", "path": "...", "message": "..." }], "streak": 3 }` — the shift stopped because the MACHINE it runs on is broken, and the process exits non-zero straight after. `faults` is never empty; display each `message`, which names the path and the operator fix. `streak` is how many consecutive hub calls failed before the check ran, and is `0` for the check a shift makes at start. A shift that cannot reach the hub does NOT produce this — a hub outage or a rate-limit ban recovers on its own, and the shift keeps polling through it. This record means a human must change something on the host.
 - `stalled`: `{ "type": "stalled", "lastPollAt": 1738000000000, "sinceMs": 45000 }` — the poll loop has made no progress (no hub call settled, no cycle completed) for longer than the stall threshold (three poll intervals plus the per-call hub deadline, 45 s at the defaults). It is written by a watchdog timer that does not depend on the loop, so it is the one record a hung loop cannot suppress. `lastPollAt` is the last completed cycle (epoch ms, `null` if none completed since start) and `sinceMs` is how long the loop has made no progress. A hub that stops answering does not produce this: every poll-loop hub call settles within its deadline and is reported as `hub-error` records and the `wedged` streak; `stalled` is the backstop for a hang that is not under a deadline (local dispatch, the filesystem, a spawn, or any other non-hub await inside the iteration). **Edge-triggered**: one record per stall episode, re-armed when a cycle completes. A hub-instructed `Retry-After` pause is not a stall and produces none. Compare `last_poll_at` on `shift status` to confirm.
@@ -663,19 +736,24 @@ Invalid arguments exit `2`. Other client or daemon runtime failures exit `1`.
 All successful client output is one JSON object on stdout; diagnostics are on
 stderr.
 
-### `shift status [--state-dir <path>]`
+<a id="shift-status"></a>
+### `shift status [<name|id>] [--shift <name|id>] [--state-dir <path>]`
 
 ```text
-owenloop shift status [--state-dir <p>]
+owenloop shift status [<name|id>] [--shift <name|id>] [--state-dir <p>]
 ```
 
-With a daemon, status exits `0` and prints:
+With one active shift (or an explicit `--shift` / positional `<name|id>` /
+`--state-dir`), status exits `0` and prints:
 
 ```json
-{ "name": "host/project#abc123", "origin": "https://api.owenloop.com", "serve_crews": ["alpha"], "cap": 3, "free": 3, "running": 0, "agent_ceiling": 2, "attended_at": null, "started_at": 1738000000000, "last_poll_at": 1738000005000, "cycles_completed": 1 }
+{ "name": "host/project#abc123", "shift_id": "shf_...", "origin": "https://api.owenloop.com", "serve_crews": ["alpha"], "cap": 3, "free": 3, "running": 0, "agent_ceiling": 2, "attended_at": null, "started_at": 1738000000000, "last_poll_at": 1738000005000, "cycles_completed": 1, "in_flight": [] }
 ```
 
-`agent_ceiling` is the effective maximum number of `agent-run` children after
+`shift_id` is the shift process incarnation id (`shf_<uuid>`). `in_flight` lists
+currently live or reserved children (`workflow`, `run`, `step`, `kind`, `pid`,
+and `crews` only when the hub explicitly reported matched crews on the offered
+order — omitted whenever unknown). `agent_ceiling` is the effective maximum number of `agent-run` children after
 applying `--max-agents`, `--cap`, and `--exec-reserve`; command and exec work
 may still use any free slot inside `cap`. `attended_at` remains `null` until the
 first accepted `next` request. `last_poll_at` (epoch ms) and `cycles_completed`
@@ -683,15 +761,27 @@ are the liveness facts: they move only when the poll loop completes a full
 cycle, so a daemon that still answers `status` but whose `last_poll_at` is
 minutes old and whose `cycles_completed` no longer climbs has a loop that is
 hung or wedged, not merely idle. `last_poll_at` is `null` until the first cycle
-completes. Without a daemon, status is still a successful question: it exits `0` and prints
-`{ "status": "no daemon", "socket": "<path>" }`. Invalid arguments exit `2`;
+completes. Without a daemon and with no selector, status is still a successful question: it exits `0` and prints
+`{ "status": "no daemon", "socket": "<path>" }`. When an explicit `--shift` or
+positional `<name|id>` selector matches no active shift, status exits `1` with
+an error on stderr. When multiple shifts are
+running and no `--shift` / `<name|id>` / `--state-dir` is given, status exits
+`1` and prints the running shifts on stderr (use `owenloop shift list` to list
+all shifts as JSON). Invalid arguments exit `2`;
 other client/runtime errors exit `1`.
 
-### `shift end [--state-dir <path>]`
+### `shift end [<name|id>] [--shift <name|id>] [--state-dir <path>]`
 
 ```text
-owenloop shift end [--state-dir <p>]
+owenloop shift end [<name|id>] [--shift <name|id>] [--state-dir <p>]
 ```
+
+Targets one shift by `--shift <name|id>`, positional `<name|id>`, `--state-dir`,
+or automatically when only one shift is running. Positional `<name|id>` matches
+shift names and shift IDs only — never crew names — so passing a crew name
+cannot accidentally end a shared shift. When multiple shifts are running and no
+selector is provided, `end` exits `1`, lists the choices on stderr, and stops
+nothing.
 
 An explicit end stops the loop, resolves an in-flight `next` with an `ended`
 event, sends the final presence update with `attended_at` omitted so the hub

@@ -28,10 +28,20 @@ import {
 } from './loop.ts';
 import { createHubBundleRecoveryHandler } from '../bundle/pull.ts';
 import { createShiftLogSink } from './logsink.ts';
-import { prepareShiftLogDir, shiftLogFile } from './logretention.ts';
+import { prepareShiftLogDir, shiftLogFile, unregisterShiftLogOwner } from './logretention.ts';
 import { stampShiftEvent, type ShiftEvent, type ShiftEventBody } from './protocol.ts';
 import { createDefaultSpawner, type Spawner, type WorkerExit, type WorkerFailure } from './spawn.ts';
-import { resolveStateDir, ensureStateDir, reconcileInFlight, type Liveness, type Reconciliation } from './state.ts';
+import {
+  cleanupEmptyManagedStateDir,
+  ensureStateDir,
+  listManagedStateDirs,
+  managedShiftsRoot,
+  managedShiftStateDir,
+  reconcileInFlight,
+  resolveStateDir,
+  type Liveness,
+  type Reconciliation,
+} from './state.ts';
 import { FileLockTimeoutError, type AcquireFileLockOpts } from '../../../../src/lock.ts';
 import { reconcileActiveSessions, sessionsPath } from '../harness/session-store.ts';
 import {
@@ -41,6 +51,7 @@ import {
 } from '../agent/workdir.ts';
 import { installSignalHandlers, type SignalHost } from '../roles/signals.ts';
 import { shiftSocketPath } from './client.ts';
+import { discoverActiveShifts } from './registry.ts';
 import { shiftSocketAddress, shiftStartupLockPath } from './socket-address.ts';
 import { createShiftDaemon, type ShiftDaemon } from './server.ts';
 import {
@@ -147,7 +158,9 @@ export function resolveStateDirOverride(
   env: Record<string, string | undefined>,
   settingsStateDir: string | undefined,
 ): string | undefined {
-  return flag ?? env['OWENLOOP_STATE_DIR'] ?? settingsStateDir;
+  const nonEmpty = (value: string | undefined): string | undefined =>
+    value !== undefined && value.trim() !== '' ? value : undefined;
+  return nonEmpty(flag) ?? nonEmpty(env['OWENLOOP_STATE_DIR']) ?? nonEmpty(settingsStateDir);
 }
 
 export function resolveMaxConcurrentAgents(
@@ -363,6 +376,8 @@ export function reconcileStartupState(
 export interface ShiftRuntimeOptions {
   /** Build the Unix-socket shift daemon around the same loop instead of self-driving directly. */
   daemon?: boolean;
+  /** Allocate an isolated per-shift subdirectory under the base state dir when `--state-dir` is not explicitly given. */
+  managedStateDir?: boolean;
   /** Output prefix for errors and lifecycle messages. */
   role?: 'shift';
   /** Socket path selected by the shift command. */
@@ -419,12 +434,42 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
   }
   const account = parsed.as ?? 'default';
 
+  const now = () => Date.now();
+  const shiftId = `shf_${randomUUID()}`;
+  const startedAt = now();
+  const name = resolveShiftName(parsed.name, { shiftId });
+
   let cacheDir: string;
+  let baseStateDir: string;
   let stateDir: string;
   let socketPath: string;
+  let isManaged = false;
+  const duplicateNameMessage = (shiftName: string): string => {
+    const quoted = /^[a-zA-Z0-9][a-zA-Z0-9_.:/#-]*$/u.test(shiftName)
+      ? shiftName
+      : `'${shiftName.replaceAll("'", "'\\''")}'`;
+    return (
+      `a shift named '${shiftName}' is already running on this machine — ` +
+      `choose another --name or update it with 'owenloop shift add <crew...> --shift ${quoted}'`
+    );
+  };
   try {
     cacheDir = parsed.cacheDir ?? resolveCacheDir(env, settings.cacheDir);
-    stateDir = resolveStateDir(env, resolveStateDirOverride(parsed.stateDir, env, settings.stateDir));
+    const stateDirOverride = resolveStateDirOverride(parsed.stateDir, env, settings.stateDir);
+    baseStateDir = resolveStateDir(env, stateDirOverride);
+    isManaged = daemonMode && options.managedStateDir === true && stateDirOverride === undefined;
+    if (isManaged) {
+      if (parsed.name !== undefined) {
+        const active = await discoverActiveShifts(baseStateDir);
+        if (active.some((entry) => entry.status.name === parsed.name)) {
+          process.stderr.write(`${roleLabel}: ${duplicateNameMessage(parsed.name)}\n`);
+          return 1;
+        }
+      }
+      stateDir = managedShiftStateDir(baseStateDir, shiftId);
+    } else {
+      stateDir = baseStateDir;
+    }
     socketPath = options.socketPath ?? shiftSocketPath(stateDir);
     if (daemonMode) shiftSocketAddress(shiftStartupLockPath(socketPath));
   } catch (err) {
@@ -439,14 +484,12 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
   }
   const token = bearer.token;
 
-  const now = () => Date.now();
-  const shiftId = `shf_${randomUUID()}`;
-  const startedAt = now();
-  const name = resolveShiftName(parsed.name, { shiftId });
   // Explicit names are the human/stable identity. Unnamed shifts deliberately
   // keep their per-boot public suffix for presence uniqueness, so their durable
-  // state directory is the stable owner key used by session reconciliation.
-  const shiftOwner = parsed.name ?? stateDir;
+  // base state directory is the stable owner key used by session reconciliation
+  // (reconcileActiveSessions still probes PID liveness so live sibling shifts
+  // sharing baseStateDir are never retired).
+  const shiftOwner = parsed.name ?? (isManaged ? baseStateDir : stateDir);
 
   try {
     ensureStateDir(stateDir);
@@ -497,12 +540,26 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     settingsLogDir: settings.shiftLogDir,
     settingsMaxAgeMs: settings.shiftLogMaxAgeMs,
     stateDir,
+    defaultLogDir: isManaged ? baseStateDir : stateDir,
     now: Date.now(),
     err: (line) => process.stderr.write(`${line}\n`),
     label: roleLabel,
   });
   const logDir = prepared.dir;
   const logDirReady = prepared.ready;
+
+  // Opportunistically prune dead, empty managed sibling directories (with an age
+  // floor so a concurrently starting shift awaiting roster sync is never touched)
+  // and their stale `.owners` claims so exited managed shifts do not accumulate.
+  if (isManaged) {
+    const siblingPruneNow = Date.now();
+    for (const dir of listManagedStateDirs(baseStateDir)) {
+      if (dir === baseStateDir || dir === stateDir) continue;
+      if (cleanupEmptyManagedStateDir(dir, { minAgeMs: 5 * 60_000, now: siblingPruneNow }) && logDirReady) {
+        unregisterShiftLogOwner(logDir, dir);
+      }
+    }
+  }
 
   const logSink = logDirReady
     ? createShiftLogSink({
@@ -721,6 +778,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     execReserve,
     localQueueHoldMs,
     workRoot,
+    siblingStateDirs: () => listManagedStateDirs(baseStateDir).filter((dir) => dir !== stateDir),
     /*
      * Resolved here, not in the loop: `runtime.ts` owns flag/settings/default
      * precedence for every other tunable, and the loop consumes a decision. A
@@ -778,9 +836,31 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
   };
 
   if (daemonMode) {
+    const sharedStartupLockPath = isManaged && parsed.name !== undefined
+      ? join(managedShiftsRoot(baseStateDir), '.name.lock')
+      : undefined;
+    const beforeBind = isManaged && parsed.name !== undefined
+      ? async (): Promise<void> => {
+          const active = await discoverActiveShifts(baseStateDir);
+          if (active.some((entry) => entry.status.name === parsed.name)) {
+            throw new Error(duplicateNameMessage(parsed.name!));
+          }
+        }
+      : undefined;
     daemon = createShiftDaemon({
       socketPath,
       stateDir,
+      ...(sharedStartupLockPath !== undefined ? { sharedStartupLockPath } : {}),
+      ...(beforeBind !== undefined ? { beforeBind } : {}),
+      onListening: () => {
+        if (parsed.once !== true) {
+          process.stdout.write(`owenloop shift: parked as '${name}' @ ${origin} (cap ${cap})\n`);
+          emitParked();
+          emitStartupRosterSyncFailure();
+        } else {
+          emitStartupRosterSyncFailure();
+        }
+      },
       loop,
       hub,
       now,
@@ -801,14 +881,16 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
       drainNote: 'draining, in-flight children keep running',
       stopReason: 'signal',
     });
-    if (parsed.once !== true) {
-      process.stdout.write(`owenloop shift: parked as '${name}' @ ${origin} (cap ${cap})\n`);
-      emitParked();
-      emitStartupRosterSyncFailure();
-    } else {
-      emitStartupRosterSyncFailure();
+    try {
+      return await daemon.run();
+    } catch (err) {
+      process.stderr.write(`${roleLabel}: ${errMsg(err)}\n`);
+      return 1;
+    } finally {
+      if (isManaged && cleanupEmptyManagedStateDir(stateDir) && logDirReady) {
+        unregisterShiftLogOwner(logDir, stateDir);
+      }
     }
-    return daemon.run();
   }
 
   installSignalHandlers(loop, process, (line) => process.stderr.write(`${line}\n`));

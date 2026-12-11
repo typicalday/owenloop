@@ -9,12 +9,15 @@ import { afterEach, test } from 'node:test';
 
 import {
   noDaemonMessage,
+  parseCrewEditArgs,
   parseNextArgs,
   parseStateDirArgs,
+  parseTargetArgs,
   requestShift,
   ShiftClientError,
   shiftSocketPath,
 } from '../src/shift/client.ts';
+import { matchShiftSelector, type DiscoveredShift } from '../src/shift/registry.ts';
 import { parseStartArgs, shiftDaemonClientPlatformError } from '../src/roles/shift.ts';
 
 const BIN = fileURLToPath(new URL('../../../bin/owenloop.mjs', import.meta.url));
@@ -66,13 +69,90 @@ test('command-only polling is opt-in and preserves public crew selection', () =>
 });
 
 test('every public Shift daemon client command refuses Windows named-pipe assumptions', () => {
-  for (const command of ['next', 'status', 'end'] as const) {
+  for (const command of ['list', 'status', 'add', 'remove', 'next', 'end'] as const) {
     assert.match(
       shiftDaemonClientPlatformError(command, 'win32') ?? '',
       new RegExp(`owenloop shift ${command}: .*not supported on Windows.*named-pipe transport`, 'u'),
     );
     assert.equal(shiftDaemonClientPlatformError(command, 'darwin'), undefined);
     assert.equal(shiftDaemonClientPlatformError(command, 'linux'), undefined);
+  }
+});
+
+test('parseTargetArgs, parseCrewEditArgs, and parseNextArgs validate --shift and conflict with --state-dir', () => {
+  assert.deepEqual(parseTargetArgs([]), {});
+  assert.deepEqual(parseTargetArgs(['--shift', 'qa']), { shift: 'qa' });
+  assert.deepEqual(parseTargetArgs(['qa'], { allowPositionalShift: true }), { shift: 'qa' });
+  assert.match(parseTargetArgs(['qa'], { allowPositionalShift: false }).error!, /unknown option/);
+  assert.match(parseTargetArgs(['qa', '--shift', 'qa'], { allowPositionalShift: true }).error!, /not both/);
+  assert.match(parseTargetArgs(['--shift', 'qa', '--state-dir', '/tmp/s']).error!, /cannot be combined/);
+
+  assert.deepEqual(parseCrewEditArgs(['qa', 'qa', ' logistics '], 'add'), { crews: ['qa', 'logistics'] });
+  assert.deepEqual(parseCrewEditArgs(['qa', '--shift', 'main'], 'remove'), { crews: ['qa'], shift: 'main' });
+  assert.match(parseCrewEditArgs([], 'add').error!, /at least one crew to add/);
+  assert.match(parseCrewEditArgs([], 'remove').error!, /at least one crew to remove/);
+  assert.match(parseCrewEditArgs(['qa', '--shift', 'main', '--state-dir', '/tmp/s'], 'add').error!, /cannot be combined/);
+
+  assert.deepEqual(parseNextArgs(['--wait', '5', '--shift', 'logistics']), { waitMs: 5_000, shift: 'logistics' });
+  assert.match(parseNextArgs(['--shift', 'logistics', '--state-dir', '/tmp/s']).error!, /cannot be combined/);
+  assert.match(parseNextArgs(['--shift', 'a', '--shift', 'b']).error!, /only be supplied once/);
+  assert.match(parseNextArgs(['--state-dir', '--bogus']).error!, /missing value for --state-dir/);
+  assert.match(parseStateDirArgs(['--state-dir', '--bogus']).error!, /missing value for --state-dir/);
+  assert.match(parseTargetArgs(['--state-dir', '--bogus']).error!, /missing value for --state-dir/);
+  assert.match(parseCrewEditArgs(['qa', '--state-dir', '--bogus'], 'add').error!, /missing value for --state-dir/);
+});
+
+test('matchShiftSelector requires at least 4 hex chars for id prefixes and supports hyphenated UUID prefixes', () => {
+  const mk = (name: string, shiftId: string): DiscoveredShift => ({
+    stateDir: `/tmp/${name}`,
+    socketPath: `/tmp/${name}/shift.sock`,
+    status: {
+      name,
+      shift_id: shiftId,
+      serve_crews: ['logistics'],
+      cap: 3,
+      free: 3,
+      running: 0,
+      agent_ceiling: 2,
+      attended_at: null,
+      started_at: 1,
+      last_poll_at: 1,
+      cycles_completed: 1,
+    },
+  });
+  const shifts = [
+    mk('logistics', 'shf_9a3f1234-5678-4abc-9def-0123456789ab'),
+    mk('box/repo#cafe01', 'shf_cafe0123-4567-489a-bcde-f01234567890'),
+  ];
+
+  // Short typos / bare prefix fragments must NEVER match an unrelated shift.
+  for (const unsafe of ['s', 'sh', 'shf', 'shf_', 'shf_9', 'shf_9a', 'shf_9a3', '9a3', '#9a3', '']) {
+    assert.deepEqual(matchShiftSelector(shifts, unsafe), [], `selector '${unsafe}' must not match`);
+  }
+
+  // Exact matches and >=4-hex prefixes (including hyphenated UUIDs and #suffix) match cleanly.
+  assert.deepEqual(matchShiftSelector(shifts, 'logistics').map((s) => s.status.name), ['logistics']);
+  assert.deepEqual(matchShiftSelector(shifts, 'shf_9a3f').map((s) => s.status.name), ['logistics']);
+  assert.deepEqual(matchShiftSelector(shifts, '9a3f1234-56').map((s) => s.status.name), ['logistics']);
+  assert.deepEqual(matchShiftSelector(shifts, '9a3f').map((s) => s.status.name), ['logistics']);
+  assert.deepEqual(matchShiftSelector(shifts, '#cafe01').map((s) => s.status.name), ['box/repo#cafe01']);
+});
+
+test('requestShift honors timeoutMs against a silent socket', async () => {
+  const silent = await listenSocket((socket) => {
+    socket.resume();
+  });
+  try {
+    await assert.rejects(
+      () => requestShift(silent.path, { op: 'status' }, { timeoutMs: 50 }),
+      (error: unknown) => {
+        assert.ok(error instanceof ShiftClientError);
+        assert.equal(error.code, 'ETIMEDOUT');
+        return true;
+      },
+    );
+  } finally {
+    await new Promise<void>((resolve) => silent.server.close(() => resolve()));
   }
 });
 
