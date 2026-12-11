@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.62](https://github.com/typicalday/owenloop/compare/v0.5.61...v0.5.62) (2026-12-11)
+
+
+### Features
+
+* **work:** add ACP v1 transport with Antigravity and OpenCode shift adapters ([#443](https://github.com/typicalday/owenloop/issues/443)) ([ed7231c](https://github.com/typicalday/owenloop/commit/ed7231c01fbe22cbe35cdcec9c567d3f77aadc38))
+
 ## [0.5.61](https://github.com/typicalday/owenloop/compare/v0.5.60...v0.5.61) (2026-12-11)
 
 
