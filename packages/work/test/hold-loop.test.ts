@@ -585,3 +585,33 @@ test('stop during pending heartbeat releases promptly and fences late failure', 
   assert.equal(only(calls, 'get_order').length, 1, 'no late failure classification request');
   assert.equal(only(calls, 'release').length, 1);
 });
+
+test('heartbeat 429 honors Retry-After and skips immediate classify probe', async () => {
+  const { hub, calls } = mockHub({});
+  let beats = 0;
+  hub.heartbeat = async () => {
+    calls.push({ verb: 'heartbeat' });
+    beats += 1;
+    if (beats === 1) throw new HubError(429, 'rate limited', 'rate_limited', 7_500);
+    return { text: '' };
+  };
+  let now = 0;
+  const sleeps: number[] = [];
+  let loop!: ReturnType<typeof createHoldLoop>;
+  loop = createHoldLoop(baseOpts(hub, {
+    now: () => now,
+    random: () => 0.5,
+    heartbeatIntervalMs: 1_000,
+    failureWindowMs: 30_000,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      now += ms;
+      if (beats >= 2) loop.stop('done');
+    },
+  }));
+
+  const outcome = await loop.run();
+  assert.equal(outcome, 'released');
+  assert.equal(only(calls, 'get_order').length, 1, 'only first-contact get_order; 429 skips extra probe');
+  assert.ok(sleeps.includes(7_500), `expected Retry-After backoff of 7500ms, saw ${JSON.stringify(sleeps)}`);
+});
