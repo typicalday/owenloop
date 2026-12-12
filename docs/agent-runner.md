@@ -62,22 +62,22 @@ A cache created by an older CLI may contain `filesystem` or `network` under `per
 
 ## Capability matrix
 
-| Restriction | Claude Code adapter | Codex adapter |
-|---|---|---|
-| absent `tools` | preserves the normal SDK built-in-tool default unless another restriction requires an audited set | supported only because no tool list was authored |
-| `tools: []` | disables all built-in tools; only the born-bound Owenloop control tools remain | refused; Codex cannot enforce per-thread tool lists |
-| non-empty `tools` | enforced through both `tools` and `allowedTools`; settings, skills, and external MCP are isolated so unlisted tools cannot widen the surface | refused |
-| `disallowedTools` | enforced through `disallowedTools` | refused |
-| `filesystem: read-only` | with `network: unrestricted`, uses `Read`, `Glob`, `Grep`, `WebFetch`, and `WebSearch`; with `network: owenloop-only`, uses only `Read`, `Glob`, and `Grep` | refused; Codex cannot prove a complete neutral read-only boundary because app-server configuration layers are outside the thread sandbox |
-| `filesystem: workspace-write` | refused; the adapter cannot enforce an exact workspace boundary | refused; Codex cannot prove a complete neutral workspace-write boundary because app-server configuration layers are outside the thread sandbox |
-| `filesystem: unrestricted` | supported | maps to sandbox `danger-full-access`; open-ended `codexConfig`, external MCP, and operator configuration remain backward compatible because no filesystem boundary is claimed |
-| `network: owenloop-only` | supported through isolated settings, skills, MCP, and built-in tools | refused |
-| `network: unrestricted` | supported | supported with `filesystem: unrestricted`, or with an omitted filesystem field and legacy sandbox `workspace-write` / `danger-full-access`; legacy sandbox `read-only` is refused because Codex has no independent read-only network control |
-| `maxTurns` | enforced by the SDK | refused; Codex app-server has no thread or turn limit parameter |
-| `permissionMode: ask` | translated to `default`, with the adapter's gatekeeper set to `human-gate` | translated to `approvalPolicy: untrusted` |
-| `permissionMode: auto-safe` | translated to `default` (NOT the SDK's `auto`, which never reaches the permission callback), with the adapter's gatekeeper set to `classifier`; no danger companion flag | translated to `approvalPolicy: on-request` |
-| `permissionMode: full-access` | translated to `bypassPermissions` plus the SDK's `allowDangerouslySkipPermissions` companion flag | translated to `approvalPolicy: never` |
-| another adapter's `permissionMode` value | refused; the Claude Code adapter accepts only its own SDK union plus the three neutral values | refused; the Codex adapter accepts only `untrusted`, `on-request`, `never`, plus the three neutral values |
+| Restriction | Claude Code adapter | Codex adapter | Antigravity adapter (`agy acp --stdio`) | OpenCode adapter (`opencode acp`) |
+|---|---|---|---|---|
+| absent `tools` | preserves the normal SDK built-in-tool default unless another restriction requires an audited set | supported only because no tool list was authored | supported only because no tool list was authored | supported only because no tool list was authored |
+| `tools: []` | disables all built-in tools; only the born-bound Owenloop control tools remain | refused; Codex cannot enforce per-thread tool lists | refused; ACP has no tool allow-list | refused; ACP has no tool allow-list |
+| non-empty `tools` | enforced through both `tools` and `allowedTools`; settings, skills, and external MCP are isolated so unlisted tools cannot widen the surface | refused | refused | refused |
+| `disallowedTools` | enforced through `disallowedTools` | refused | refused | refused |
+| `filesystem: read-only` | with `network: unrestricted`, uses `Read`, `Glob`, `Grep`, `WebFetch`, and `WebSearch`; with `network: owenloop-only`, uses only `Read`, `Glob`, and `Grep` | refused; Codex cannot prove a complete neutral read-only boundary because app-server configuration layers are outside the thread sandbox | refused; ACP does not enforce OS-level filesystem sandboxing | refused; ACP does not enforce OS-level filesystem sandboxing |
+| `filesystem: workspace-write` | refused; the adapter cannot enforce an exact workspace boundary | refused; Codex cannot prove a complete neutral workspace-write boundary because app-server configuration layers are outside the thread sandbox | refused; ACP does not enforce OS-level filesystem sandboxing | refused; ACP does not enforce OS-level filesystem sandboxing |
+| `filesystem: unrestricted` | supported | maps to sandbox `danger-full-access`; open-ended `codexConfig`, external MCP, and operator configuration remain backward compatible because no filesystem boundary is claimed | supported | supported |
+| `network: owenloop-only` | supported through isolated settings, skills, MCP, and built-in tools | refused | refused | refused |
+| `network: unrestricted` | supported | supported with `filesystem: unrestricted`, or with an omitted filesystem field and legacy sandbox `workspace-write` / `danger-full-access`; legacy sandbox `read-only` is refused because Codex has no independent read-only network control | supported | supported |
+| `maxTurns` | enforced by the SDK | refused; Codex app-server has no thread or turn limit parameter | refused; ACP has no turn limit parameter | refused; ACP has no turn limit parameter |
+| `permissionMode: ask` | translated to `default`, with the adapter's gatekeeper set to `human-gate` | translated to `approvalPolicy: untrusted` | translated to `default`, with the ACP host gatekeeper set to `human-gate` (worker-mounted `owenloop` MCP calls allowed) | refused; OpenCode executes MCP calls inside a generic execute tool and cannot isolate `owenloop` calls under `human-gate` |
+| `permissionMode: auto-safe` | translated to `default` (NOT the SDK's `auto`, which never reaches the permission callback), with the adapter's gatekeeper set to `classifier`; no danger companion flag | translated to `approvalPolicy: on-request` | translated to `default`, with the ACP host gatekeeper set to `classifier` | translated to `build`, with `OPENCODE_CONFIG_CONTENT` `{ permission: { '*': 'ask' } }` and the ACP host gatekeeper set to `classifier` |
+| `permissionMode: full-access` | translated to `bypassPermissions` plus the SDK's `allowDangerouslySkipPermissions` companion flag | translated to `approvalPolicy: never` | translated to `auto`, with host gatekeeper set to `allow-all` | translated to `build`, with `OPENCODE_CONFIG_CONTENT` `{ permission: { '*': 'allow' } }` and host gatekeeper set to `allow-all` |
+| another adapter's `permissionMode` value | refused; the Claude Code adapter accepts only its own SDK union plus the three neutral values | refused; the Codex adapter accepts only `untrusted`, `on-request`, `never`, plus the three neutral values | refused; the Antigravity adapter accepts only `default`, `accept-edits`, `auto`, `plan`, plus the three neutral values | refused; the OpenCode adapter accepts only `build`, `plan`, plus `auto-safe` and `full-access` |
 
 Codex refusal of explicit `filesystem: read-only` and `filesystem: workspace-write` is intentional and runs before both cold start and resume. Codex app-server loads configuration from thread, project, global/managed, and persisted session layers. The pinned Codex version has no reliable switch that isolates every layer, and some layers can introduce host processes, providers, endpoints, MCP servers, or additional writable roots outside the thread sandbox. Partial filtering would claim a boundary the adapter cannot prove, so the adapter starts no app-server process and the worker releases the held claim.
 
@@ -130,13 +130,13 @@ live tests are not needed for this regression proof.
 
 `permissionMode` names how much a step may do before a human is consulted. It is the one neutral field whose values were vendor-specific: Claude Code's never-prompt mode is `bypassPermissions` and Codex's is `never`, and each adapter refuses the other's. A step that must never prompt therefore had to name one vendor's word, which pinned the step to that vendor exactly as an explicit `id:` would.
 
-The neutral vocabulary is three positions on one axis, and both shipped harnesses draw all three distinctions themselves:
+The neutral vocabulary is three positions on one axis:
 
-| Neutral value | What is the gate | Claude Code | Codex |
-|---|---|---|---|
-| `ask` | a human, before anything beyond trivially safe reads | `default` | `untrusted` |
-| `auto-safe` | a classifier; it proceeds on ordinary work and escalates only when an action is potentially dangerous | `default` + the adapter's gatekeeper | `on-request` |
-| `full-access` | nothing; the harness never consults a human and a failed action is reported back to the model | `bypassPermissions` + `allowDangerouslySkipPermissions` | `never` |
+| Neutral value | What is the gate | Claude Code | Codex | Antigravity | OpenCode |
+|---|---|---|---|---|---|
+| `ask` | a human, before anything beyond trivially safe reads | `default` | `untrusted` | `default` + ACP `human-gate` | refused in preflight |
+| `auto-safe` | a classifier; it proceeds on ordinary work and escalates only when an action is potentially dangerous | `default` + the adapter's gatekeeper | `on-request` | `default` + ACP `classifier` | `build` + `permission: {'*':'ask'}` + ACP `classifier` |
+| `full-access` | nothing; the harness never consults a human and a failed action is reported back to the model | `bypassPermissions` + `allowDangerouslySkipPermissions` | `never` | `auto` + ACP `allow-all` | `build` + `permission: {'*':'allow'}` + ACP `allow-all` |
 
 `auto-safe` is not a milder `full-access`. It can still escalate, which is the whole point of it, so an adapter must never map it onto a never-ask mode. The two exist separately so a definition states the choice rather than having it inferred.
 

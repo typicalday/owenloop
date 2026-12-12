@@ -3181,9 +3181,10 @@ the server's instructions. Owenloop adds no always-on workspace rule.
 Skills that use the Owenloop CLI, such as `conduct` and `shift`, use
 Antigravity's normal terminal and MCP permissions. If the terminal sandbox
 blocks the local CLI, approve the specific command in Antigravity or start
-the shift from a terminal you control. Keep worker crews on a supported
-`owenloop work agent-run` harness. Antigravity can supervise those crews and
-operate caller-owned ephemeral runs.
+the shift from a terminal you control. Worker crews can also execute steps on
+Antigravity directly via the `antigravity` harness (`agy acp --stdio`, pinned in
+`harness-versions.json`), or on `claude-code`, `codex`, or `opencode`, while
+Antigravity supervises crews and operates caller-owned ephemeral runs.
 
 ### Choosing the Scoped Identity (Flow A vs Flow B)
 
