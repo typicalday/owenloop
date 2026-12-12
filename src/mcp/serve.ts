@@ -62,6 +62,7 @@ import type { Credential, CredentialSlotSelector } from '../hub.ts';
 import type { Order } from '../types.ts';
 import type { SshProcessAdapter } from '../crypto/ssh.ts';
 import { globalConfigPath, readGlobalConfig } from '../global-config.ts';
+import { computeRateLimitBackoffMs, parseRetryAfterHeaderMs } from '../rate-limit-backoff.ts';
 import { createMcpServer, pumpStdin, textResult } from './server.ts';
 import type { LineStream, ToolRegistration, ToolResult } from './server.ts';
 
@@ -85,6 +86,10 @@ export interface McpIo extends CredentialIO {
   principalKeys?: Pick<PrincipalKeyManager, 'inspect' | 'resolveRef' | 'withSigningKey'>;
   /** Injectable ssh-keygen seam for hermetic submit-proof tests. */
   sshProcess?: SshProcessAdapter;
+  /** Injectable sleep seam for rate-limit retry tests. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Injectable random seam in [0, 1) for rate-limit jitter tests. */
+  random?: () => number;
 }
 
 /** The resolved server context handed to every tool handler. */
@@ -308,6 +313,10 @@ async function callHub(deps: McpDeps, req: HubCall): Promise<HubCallResult> {
     });
   };
 
+  const sleep = io.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const MCP_RATE_LIMIT_MAX_RETRIES = 3;
+  const MCP_RATE_LIMIT_MAX_WAIT_MS = 15_000;
+
   let res = await fetchOnce(current);
   if (res.status === 401 && current.kind === 'oauth') {
     try {
@@ -315,6 +324,21 @@ async function callHub(deps: McpDeps, req: HubCall): Promise<HubCallResult> {
     } catch (e) {
       return { status: 401, json: undefined, authFailed: true, authMessage: `${(e as Error).message}\n${loginHint(origin)}` };
     }
+    res = await fetchOnce(current);
+  }
+  for (let attempt = 1; res.status === 429 && attempt <= MCP_RATE_LIMIT_MAX_RETRIES; attempt += 1) {
+    const retryAfterMs = parseRetryAfterHeaderMs(res.headers.get('retry-after'));
+    if (retryAfterMs !== undefined && retryAfterMs > MCP_RATE_LIMIT_MAX_WAIT_MS) break;
+    const delayMs = computeRateLimitBackoffMs({
+      attempt,
+      baseMs: 500,
+      maxMs: 4_000,
+      retryAfterMs,
+      maxJitterMs: 1_000,
+      random: io.random,
+    });
+    if (delayMs > MCP_RATE_LIMIT_MAX_WAIT_MS) break;
+    if (delayMs > 0) await sleep(delayMs);
     res = await fetchOnce(current);
   }
   if (res.status === 401) {

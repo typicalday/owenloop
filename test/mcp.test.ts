@@ -1557,3 +1557,52 @@ test('mcp: command-only polls require the Hub acknowledgement and preserve expli
     assert.deepEqual(JSON.parse(calls.find(c => c.pathname === '/api/revoke_command_lane')!.body!), { grantId: 'g1' });
   }
 });
+
+test('mcp: retries short transient 429 bursts with exponential backoff and fails fast on long Retry-After', async () => {
+  let attempts = 0;
+  const sleeps: number[] = [];
+  const { fetch } = routedFetch({
+    'POST /api/stage_enrollment': () => ({ status: 404, json: {} }),
+    'GET /api/workflows': () => {
+      attempts += 1;
+      if (attempts <= 2) {
+        return {
+          status: 429,
+          headers: { 'retry-after': '1' },
+          json: { error: 'rate_limited', message: 'rate limit exceeded (per-org): retry in 1s' },
+        };
+      }
+      return { status: 200, json: { workflows: [{ name: 'smoke-test' }] } };
+    },
+    'POST /api/whats_next': () => ({
+      status: 429,
+      headers: { 'retry-after': '300' },
+      json: { error: 'rate_limited', message: 'rate limit exceeded (per-org-10m): retry in 300s' },
+    }),
+  });
+  const t = makeIo({ fetch });
+  Object.assign(t.io, {
+    sleep: async (ms: number) => { sleeps.push(ms); },
+    random: () => 0.5,
+  });
+  seedHuman(t);
+
+  const { frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [
+    INIT,
+    call(3, 'list_workflows', {}),
+    call(4, 'whats_next', {}),
+  ]);
+  const okReply = frames.find((f) => f.id === 3)!;
+  assert.equal(okReply.result!.isError, undefined);
+  assert.deepEqual(resultJson(okReply), { workflows: [{ name: 'smoke-test' }] });
+  // Attempt 1: max(500, 1000) + 0.5*(0.2*1000) = 1100; Attempt 2: max(1000, 1000) + 100 = 1100
+  assert.deepEqual(sleeps, [1_100, 1_100]);
+
+  const longReply = frames.find((f) => f.id === 4)!;
+  assert.equal(longReply.result!.isError, true);
+  assert.deepEqual(resultJson(longReply), {
+    error: 'rate_limited',
+    message: 'rate limit exceeded (per-org-10m): retry in 300s',
+  });
+  assert.deepEqual(sleeps, [1_100, 1_100], 'long Retry-After > 15s fails fast without sleeping');
+});

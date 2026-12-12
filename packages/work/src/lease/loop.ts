@@ -180,11 +180,14 @@ export function createLeaseLoop(opts: LeaseLoopOptions): LeaseLoop {
     return stopped ? undefined : res;
   }
 
-  /** Backoff delay for the current `attempt`, jittered and window-bounded. */
-  function backoffDelay(): number {
+  /** Backoff delay for the current `attempt`, jittered, Retry-After aware, and window-bounded. */
+  function backoffDelay(retryAfterMs?: number): number {
     const raw = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, attempt - 1));
     const jittered = raw * (1 + (random() * 2 - 1) * BACKOFF_JITTER);
-    let delay = Math.max(0, Math.round(jittered));
+    const serverFloor = retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      ? retryAfterMs
+      : 0;
+    let delay = Math.max(0, Math.round(jittered), serverFloor);
     // Never sleep past the failure window — leave room for the final classify.
     if (firstFailureAt !== undefined) {
       const remaining = failureWindow - (opts.now() - firstFailureAt);
@@ -238,7 +241,8 @@ export function createLeaseLoop(opts: LeaseLoopOptions): LeaseLoop {
         recordFailure();
         opts.err(`owenloop work ${role}: first contact failed: ${errMsg(e)} (retrying)`);
         if (failureWindowExceeded()) return 'hub-unreachable';
-        await abortableSleep(backoffDelay());
+        const retryAfterMs = e instanceof HubError && e.status === 429 ? e.retryAfterMs : undefined;
+        await abortableSleep(backoffDelay(retryAfterMs));
       }
     }
   }
@@ -286,12 +290,17 @@ export function createLeaseLoop(opts: LeaseLoopOptions): LeaseLoop {
         opts.err(`owenloop work ${role}: heartbeat forbidden — the claim is no longer yours`);
         return 'ownership-error';
       }
-      // Classify the failure: did the order finish, or was the lease lost?
-      const p = await probe();
-      if (stopped) return undefined;
-      if (p === 'completed') return 'completed';
-      if (p === 'lease-lost') return 'lease-lost';
-      // Transient (still claimed, or the classify call itself failed): back off.
+      const isRateLimited = e instanceof HubError && e.status === 429;
+      if (!isRateLimited) {
+        // Classify the failure: did the order finish, or was the lease lost?
+        // Skip the extra probe on HTTP 429 so we do not immediately send a
+        // second doomed request into a rate-limited hub.
+        const p = await probe();
+        if (stopped) return undefined;
+        if (p === 'completed') return 'completed';
+        if (p === 'lease-lost') return 'lease-lost';
+      }
+      // Transient (still claimed, rate-limited, or classify failed): back off.
       recordFailure();
       opts.err(`owenloop work ${role}: heartbeat failed: ${errMsg(e)} (attempt ${attempt}, backing off)`);
       if (failureWindowExceeded()) {
@@ -302,7 +311,7 @@ export function createLeaseLoop(opts: LeaseLoopOptions): LeaseLoop {
         opts.err(`owenloop work ${role}: hub unreachable for ${failureWindow}ms — giving up`);
         return 'hub-unreachable';
       }
-      await abortableSleep(backoffDelay());
+      await abortableSleep(backoffDelay(isRateLimited ? e.retryAfterMs : undefined));
       return undefined;
     }
   }
