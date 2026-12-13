@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.65](https://github.com/typicalday/owenloop/compare/v0.5.64...v0.5.65) (2026-12-13)
+
+
+### Features
+
+* **capabilities:** add trailing-* wildcard patterns, 4-tier roster resolution, and installed harness probing ([#452](https://github.com/typicalday/owenloop/issues/452)) ([211a324](https://github.com/typicalday/owenloop/commit/211a324875ae4be04291a5ad022087996ace3a0e))
+
+
+### Bug Fixes
+
+* **work:** pre-check unconfigured rework, add shift circuit breaker, and handle reject-closed heartbeats ([#450](https://github.com/typicalday/owenloop/issues/450)) ([583ccd7](https://github.com/typicalday/owenloop/commit/583ccd7d218b0a19079feb359fc21460ab4f3e96))
+* **work:** pre-check unconfigured rework, add shift circuit breaker, and treat reject-closed runs cleanly ([583ccd7](https://github.com/typicalday/owenloop/commit/583ccd7d218b0a19079feb359fc21460ab4f3e96))
+
 ## [0.5.64](https://github.com/typicalday/owenloop/compare/v0.5.63...v0.5.64) (2026-12-13)
 
 
