@@ -13,6 +13,8 @@ import {
   HUB_PICKUP_WINDOW_MS,
   MAX_PENDING_CANDIDATE_AGE_MS,
   MAX_RELEASE_REASON_POINTS,
+  STEP_BRAKE_BREAKER_COOLDOWN_MS,
+  STEP_BRAKE_BREAKER_THRESHOLD,
   STEP_BRAKE_DECAY_MS,
   STEP_BRAKE_DELAYS_MS,
   withDispatchLock,
@@ -4209,6 +4211,38 @@ test('a step that goes long enough without failing starts its next brake from th
     ['run_d1', 'run_d2', 'run_d3'],
     'a failure long after the previous one must start the ladder over, not extend it',
   );
+});
+
+test('repeated failures trip the circuit breaker cooldown instead of looping every 90s forever', async () => {
+  let monotonic = 0;
+  const runs = Array.from({ length: STEP_BRAKE_BREAKER_THRESHOLD + 2 }, (_, i) => `run_cb${i + 1}`);
+  const { loop, spawns, errs, next, fail } = stormLoop(runs, () => monotonic);
+
+  for (let i = 0; i < STEP_BRAKE_BREAKER_THRESHOLD; i++) {
+    if (i > 0) {
+      monotonic += STEP_BRAKE_DELAYS_MS[Math.min(i, STEP_BRAKE_DELAYS_MS.length) - 1]!;
+      next();
+    }
+    await loop.iterate();
+    fail(runs[i]!);
+  }
+  assert.equal(spawns.length, STEP_BRAKE_BREAKER_THRESHOLD);
+  assert.ok(
+    errs.some((line) => line.includes('tripped circuit breaker')),
+    `expected circuit breaker warning; got ${JSON.stringify(errs)}`,
+  );
+
+  // Past the ordinary 90s delay, the step must still be paused by the breaker.
+  monotonic += STEP_BRAKE_DELAYS_MS[STEP_BRAKE_DELAYS_MS.length - 1]! + 1_000;
+  next();
+  await loop.iterate();
+  assert.equal(spawns.length, STEP_BRAKE_BREAKER_THRESHOLD, '90s is not enough once the breaker trips');
+
+  // Once the breaker cooldown expires, one probe dispatch is allowed again.
+  monotonic += STEP_BRAKE_BREAKER_COOLDOWN_MS;
+  next();
+  await loop.iterate();
+  assert.equal(spawns.length, STEP_BRAKE_BREAKER_THRESHOLD + 1);
 });
 
 // ── issue #300: a hung hub call must not hang the shift silently ─────────────

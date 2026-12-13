@@ -227,6 +227,13 @@ export interface AgentRunLoopOptions {
   consumedVerifier?: ConsumedVerifier;
   /** Independently witness the order before opening the model session. */
   observeNativeOrder?: (order: OrderPacket, signal: AbortSignal) => Promise<TrustedInputAdmission>;
+  /**
+   * Optional pre-harness probe for unconfigured rework orders: returns true
+   * when the Hub's v2 reference endpoint refuses feedback without an explicit
+   * `OWENLOOP_NATIVE_REWORK_FEEDBACK` mode, avoiding wasted harness launches
+   * that `hold --mcp` would refuse with `service-unsupported-feedback`.
+   */
+  probeUnsupportedRework?: (signal: AbortSignal) => Promise<boolean>;
   /** Append one session record. Wired to `appendSession` by the role. */
   appendSession: (rec: SessionRecord) => void;
   /**
@@ -953,6 +960,19 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     }
     const witnessedInputs = heldWitness !== undefined;
     const feedbackOmitted = heldWitness?.feedbackOmitted === true;
+    const hasReworkFeedback = packet.owes.some(
+      (owed) => owed.reasons.length > 0 || owed.judgmentRejects > 0 || owed.schemaRejects > 0,
+    );
+    if (opts.probeUnsupportedRework !== undefined && opts.observeNativeOrder === undefined && hasReworkFeedback) {
+      const unsupported = await opts.probeUnsupportedRework(nativeAdmissionAbort.signal).catch(() => false);
+      if (nativeAdmissionAbort.signal.aborted) return mapNoHold(settledLeaseOutcome ?? await leasePromise);
+      if (unsupported) {
+        opts.err(
+          `owenloop work agent-run: rework order ${order} requires OWENLOOP_NATIVE_REWORK_FEEDBACK=omit-v1 or signed-v1 (hub returned unsupported-feedback) — refusing before launching harness`,
+        );
+        return releaseWith('unverified-consumed', 'unverified-consumed');
+      }
+    }
 
     // Consume-side verification is the prompt boundary. Do this before loading
     // or rendering any step brief: `owes[].reasons` is dynamic text supplied by

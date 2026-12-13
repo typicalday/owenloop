@@ -450,6 +450,21 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     });
     return nativeAdmission.observe(order, signal);
   } : undefined;
+  const probeUnsupportedRework = !reworkEnabled
+    && env['OWENLOOP_CONSUME_VERIFY'] !== 'off'
+    && (token !== undefined || deps.trustedInputV2Reader !== undefined)
+    ? async (signal: AbortSignal) => {
+      try {
+        const reader = deps.trustedInputV2Reader ?? createTrustedReferenceV2Reader({
+          origin, getToken: async () => token!, expected: target,
+        });
+        const res = await reader.read(signal);
+        return res.state === 'unsupported-feedback';
+      } catch {
+        return false;
+      }
+    }
+    : undefined;
 
   await loadHarnessModule(env['OWENLOOP_HARNESS_MODULE'], err);
 
@@ -643,7 +658,8 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     // credential probe requires new HarnessAdapter contract surface.
     harnessAvailable: (id) => adapterFor(id) !== undefined,
     consumedVerifier,
-    ...(observeNativeOrder === undefined ? {} : { observeNativeOrder }),
+    ...(observeNativeOrder !== undefined ? { observeNativeOrder } : {}),
+    ...(probeUnsupportedRework !== undefined ? { probeUnsupportedRework } : {}),
     appendSession: writeSession,
     // Both readers key on the engine TASK — `(workflow, step, key)` — and not on
     // `(workflow, run, step)`. The hub mints a fresh run id every time it claims

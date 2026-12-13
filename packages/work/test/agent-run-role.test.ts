@@ -1367,3 +1367,37 @@ test('run() signal wiring: agent-run message line, SIGINT mid-turn stops the ses
   assert.equal(parked.stops, 1);
   assert.deepEqual(releases, [{ workflow: 'wf1', run: 'run1', reason: 'signal' }]);
 });
+
+test('run() refuses rework orders before starting the harness when OWENLOOP_NATIVE_REWORK_FEEDBACK is unset and hub returns unsupported-feedback', async () => {
+  delete process.env['OWENLOOP_NATIVE_REWORK_FEEDBACK'];
+  const adapter = createFakeAdapter({ id: 'fake' });
+  useAdapter(adapter);
+  seedBundle();
+  const res = agentOrder();
+  res.order!.owes[0]!.judgmentRejects = 1;
+  res.order!.owes[0]!.reasons = [{ action: 'reject', kind: 'judgment', by: 'reviewer', text: 'fix defect', at: 1 }];
+  const { hub, releases } = probeHub({ responses: [res, noHold('ok')], def: DEF });
+  const err: string[] = [];
+  const code = await run(WIRE, {
+    hub,
+    signalHost: fakeSignalHost().host,
+    holderId: 'h:1',
+    cwd: '/w',
+    out: () => {},
+    err: (l) => err.push(l),
+    trustedInputV2Reader: {
+      async read() {
+        return {
+          protocol: 'trusted-reference-read-v2',
+          state: 'unsupported-feedback',
+          workflow: 'wf1',
+          run: 'run1',
+        };
+      },
+    },
+  });
+  assert.equal(code, 1);
+  assert.deepEqual(adapter.calls, [], 'harness must not launch when rework feedback mode is unset');
+  assert.deepEqual(releases, [{ workflow: 'wf1', run: 'run1', reason: 'unverified-consumed' }]);
+  assert.match(err.join('\n'), /requires OWENLOOP_NATIVE_REWORK_FEEDBACK=omit-v1 or signed-v1/);
+});

@@ -571,6 +571,16 @@ type CapacityReleaseReason = 'dispatch-cap-full' | 'agent-cap-full';
 export const STEP_BRAKE_DELAYS_MS = [2_000, 8_000, 30_000, 60_000, 90_000] as const;
 
 /**
+ * Consecutive worker failures on one `(workflow, step, key)` before the step
+ * trips a longer circuit-breaker cooldown. Failures 1..5 use
+ * `STEP_BRAKE_DELAYS_MS`; failure 6+ pauses for `STEP_BRAKE_BREAKER_COOLDOWN_MS`
+ * so a misconfigured shift or deterministic refusal cannot burn hundreds of
+ * sessions overnight at 90s intervals.
+ */
+export const STEP_BRAKE_BREAKER_THRESHOLD = 6;
+export const STEP_BRAKE_BREAKER_COOLDOWN_MS = 1_800_000;
+
+/**
  * Treat a failure this long after the previous one as the start of a NEW
  * streak, resetting the count to zero first. Comfortably longer than the
  * longest delay in the table (90s), so a step failing at maximum backoff never
@@ -607,6 +617,7 @@ export const MAX_RELEASE_REASON_POINTS = 1024;
  * settles at one dispatch per 90 seconds instead of one per poll.
  */
 function stepBrakeDelayMs(count: number): number {
+  if (count >= STEP_BRAKE_BREAKER_THRESHOLD) return STEP_BRAKE_BREAKER_COOLDOWN_MS;
   const index = Math.min(count, STEP_BRAKE_DELAYS_MS.length) - 1;
   return STEP_BRAKE_DELAYS_MS[index] ?? 0;
 }
@@ -1386,11 +1397,22 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     const prior = stepBrake.get(brakeKey);
     // A failure long after the previous one starts a NEW streak rather than
     // extending a stale one — see `STEP_BRAKE_DECAY_MS`.
-    const priorCount = prior !== undefined && at - prior.failedAt < STEP_BRAKE_DECAY_MS
+    const decayWindow = prior !== undefined && prior.count >= STEP_BRAKE_BREAKER_THRESHOLD
+      ? STEP_BRAKE_BREAKER_COOLDOWN_MS + STEP_BRAKE_DECAY_MS
+      : STEP_BRAKE_DECAY_MS;
+    const priorCount = prior !== undefined && at - prior.failedAt < decayWindow
       ? prior.count
       : 0;
     const count = priorCount + 1;
-    stepBrake.set(brakeKey, { count, failedAt: at, nextAllowedAt: at + stepBrakeDelayMs(count) });
+    const delayMs = stepBrakeDelayMs(count);
+    stepBrake.set(brakeKey, { count, failedAt: at, nextAllowedAt: at + delayMs });
+    if (count >= STEP_BRAKE_BREAKER_THRESHOLD) {
+      const [wf, st] = brakeKey.split('\u0000');
+      opts.err(
+	`[${wf ?? ''}] step '${st ?? ''}' tripped circuit breaker after ${count} consecutive failure(s) — ` +
+	`pausing dispatches for ${delayMs}ms`,
+      );
+    }
   };
 
   /**
@@ -1471,9 +1493,10 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     const brake = stepBrake.get(brakeKey);
     if (brake !== undefined && monotonicNow() < brake.nextAllowedAt) {
       const waitMs = Math.round(brake.nextAllowedAt - monotonicNow());
+      const breakerTag = brake.count >= STEP_BRAKE_BREAKER_THRESHOLD ? 'circuit breaker tripped, ' : '';
       opts.err(
 	`[${c.workflow}/${c.order.run}] step '${c.order.step}' has failed ` +
-	`${brake.count} time(s) in a row — braking for ${waitMs}ms and ` +
+	`${brake.count} time(s) in a row — ${breakerTag}braking for ${waitMs}ms and ` +
 	`leaving this claim to lapse`,
       );
       brakeSweepDueAt = brakeSweepDueAt === undefined
