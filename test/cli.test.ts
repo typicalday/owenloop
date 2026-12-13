@@ -155,9 +155,9 @@ test('an unknown command is rejected BEFORE the state db is created', () => {
 
 test('trust rejects an unknown subcommand before creating trust state', async () => {
   const { run, config } = makeTrustCli();
-  const r = await run('trust', 'status');
+  const r = await run('trust', 'bogus');
   assert.equal(r.code, 1);
-  assert.match(r.err, /unknown trust subcommand 'status'/);
+  assert.match(r.err, /unknown trust subcommand 'bogus'/);
   assert.equal(existsSync(config), false);
 });
 

@@ -51,6 +51,7 @@ export async function bindTrustedReferenceV2(args: {
   declaredInputs: readonly InputDef[];
   consumedVerifier: ConsumedVerifier;
   callsProducers: Readonly<Record<string, VerifiedCallsProducer>>;
+  onRefusalDetail?: (detail: string) => void;
 }): Promise<TrustedBinding> {
   const { response, expected, step } = args;
   const order = response.order;
@@ -128,7 +129,10 @@ export async function bindTrustedReferenceV2(args: {
   let verdict: Awaited<ReturnType<ConsumedVerifier>>;
   try { verdict = await args.consumedVerifier(verifiedOrder, { hardRule: true, callsProducers: args.callsProducers }); }
   catch { return refuse('producer-verifier-unavailable'); }
-  if (!verdict.ok) return refuse('producer-proof-refused');
+  if (!verdict.ok) {
+    args.onRefusalDetail?.(verdict.reason);
+    return refuse('producer-proof-refused');
+  }
   return { ok: true, order: { ...order,
     owes: verifiedOrder.owes,
   }, witnessDigest: valueDigestHex({ inputs: response.inputs, workdirInput: response.workdirInput ?? null }) };

@@ -434,7 +434,10 @@ export function createHostedOrderAdapter(options: HostedOrderAdapterOptions): {
 	if (v2) {
 	  const bound = await bindTrustedReferenceV2({ response: v2,
 	    expected: { workflow: canonicalWorkflowId, run: expectedRunId, defDigest: ref.defDigest, step: order.step, key: order.key },
-	    step, declaredInputs: staticResult.declaredInputs, consumedVerifier, callsProducers: staticResult.callsProducers });
+	    step, declaredInputs: staticResult.declaredInputs, consumedVerifier, callsProducers: staticResult.callsProducers,
+	    onRefusalDetail: (detail) => {
+	      process.stderr.write(`owenloop work: reference-v2-producer-proof-refused detail: ${detail}\n`);
+	    } });
 	  if (signal.aborted) return refused('claim-observation-expired');
 	  if (!bound.ok) return refused(`reference-v2-${bound.reason}`);
 	  verifiedOrder = bound.order;

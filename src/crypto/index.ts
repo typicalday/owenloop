@@ -237,3 +237,26 @@ export type {
   VerifyConsumedInput,
   VerifyConsumedOptions,
 } from './verify-consumed.ts';
+
+// ---- operator trust operations & hub enrollment sync ----
+export {
+  addAllowedSigner,
+  inspectLocalTrustState,
+  loadGrantPayloadInput,
+  loadPublicKeyInput,
+  parseEffectiveFrom,
+  parseTrustPreset,
+  probeSshKeygenY,
+  syncVerifiedEnrollments,
+  withPrivateKeyFromFd,
+  writeTrustFileAtomic,
+} from './trust-ops.ts';
+export type {
+  AllowSignerResult,
+  LocalPrincipalKeySummary,
+  LocalTrustFileSummary,
+  LocalTrustInspection,
+  TrustPresetName,
+  TrustSyncConflict,
+  TrustSyncResult,
+} from './trust-ops.ts';

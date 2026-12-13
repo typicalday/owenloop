@@ -30,6 +30,8 @@ import { hostname } from 'node:os';
 import { normalizeOrigin } from '../../../../src/hub.ts';
 import { storeCredential } from '../../../../src/credentials.ts';
 import type { Keychain } from '../../../../src/hub.ts';
+import { PrincipalKeyManager } from '../../../../src/crypto/keys.ts';
+import { resolveOrgRoot } from '../../../../src/crypto/org-root.ts';
 
 import { loadSettings } from '../settings/settings.ts';
 import { recordHubOrigin } from '../settings/provision.ts';
@@ -120,6 +122,7 @@ export interface RunDeps {
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
   keychain?: Keychain;
+  principalKeys?: Pick<PrincipalKeyManager, 'ensure'>;
 }
 
 export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
@@ -216,14 +219,49 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     );
   }
 
+  // Provision the machine's Ed25519 signing key so submissions are signed
+  // instead of silently falling back to unsigned proofs (best-effort so boxes
+  // without ssh-keygen still finish token join with a clear warning).
+  let machineKeyLine: string | undefined;
+  let machineKeyId: string | undefined;
+  let machineKeyBackend: string | undefined;
+  try {
+    const keys = deps.principalKeys ?? new PrincipalKeyManager({ env });
+    const ensured = await keys.ensure({ origin, kind: 'machine', id: 'local' });
+    machineKeyLine = ensured.publicKey.openSshPublicKey;
+    machineKeyId = ensured.publicKey.keyid;
+    machineKeyBackend = ensured.backend;
+  } catch (e) {
+    err(`owenloop work join: warning: could not provision machine signing key (${errMsg(e)})`);
+  }
+
+  let orgRootPresent = false;
+  let orgRootPath = '';
+  try {
+    const root = resolveOrgRoot(env);
+    orgRootPresent = root.kind === 'present';
+    orgRootPath = root.path;
+  } catch {
+    orgRootPresent = false;
+  }
+
   out(`joined ${origin} as Scoped Identity '${agentName}'`);
   if (crews !== undefined && crews.length > 0) out(`  crews: ${crews.join(', ')}`);
   out(`  credential: agent:${account} (${backend} backend)`);
+  if (machineKeyId !== undefined) {
+    out(`  signing key: machine:local ${machineKeyId} (${machineKeyBackend ?? 'stored'})`);
+  }
   // 'unchanged' and 'conflict' both leave the file byte-identical, so both
   // read the same on stdout; the 'conflict' case additionally warned on
   // stderr above with the differing-origin detail.
   const settingsLine = recorded.outcome === 'written' ? `written -> ${recorded.path}` : `hubOrigin already set (unchanged) -> ${recorded.path}`;
   out(`  settings: ${settingsLine}`);
+  if (!orgRootPresent && orgRootPath !== '') {
+    out(`  trust root: missing (${orgRootPath}) — copy your org's org-root.pub here to verify signed steps`);
+  }
+  if (machineKeyLine !== undefined) {
+    out(`  enroll key (run as org admin): owenloop trust grant --key '${machineKeyLine}' --principal machine:local --preset machine-worker --relay --hub ${origin}`);
+  }
   const asSuffix = account === 'default' ? '' : ` --as ${account}`;
   const shiftScope = crews !== undefined && crews.length > 0 ? crews.join(' ') : '--all';
   out(`  next: owenloop shift start ${shiftScope}${asSuffix}`);

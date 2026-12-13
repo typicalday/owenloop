@@ -59,6 +59,8 @@ import {
   createStoreInstructionSource,
   globalStoreRoot,
 } from '../../../../src/store/index.ts';
+import { resolveOrgRoot } from '../../../../src/crypto/org-root.ts';
+import { syncVerifiedEnrollments } from '../../../../src/crypto/trust-ops.ts';
 
 // Re-exported so existing importers keep their import site while the
 // implementation lives in the shared signals seam.
@@ -683,6 +685,33 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     }
   };
 
+  const syncHubTrustIfConfigured = async (signal?: AbortSignal): Promise<void> => {
+    if (hub.listEnrollments === undefined) return;
+    let root;
+    try {
+      root = resolveOrgRoot(env);
+    } catch {
+      return;
+    }
+    if (root.kind === 'absent') return;
+    try {
+      const envelopes = await hub.listEnrollments(signal);
+      const synced = await syncVerifiedEnrollments({ env, envelopes });
+      if (synced.grantsWritten.length > 0 || synced.revocationsWritten.length > 0) {
+        process.stderr.write(
+          `${roleLabel}: trust sync: verified ${synced.grantsWritten.length} grant(s), ${synced.revocationsWritten.length} revocation(s) from ${origin}\n`,
+        );
+      }
+      for (const conflict of synced.conflicts) {
+        process.stderr.write(
+          `${roleLabel}: trust sync warning: ${conflict.reason} — run \`owenloop trust status\` to reconcile\n`,
+        );
+      }
+    } catch (error) {
+      process.stderr.write(`${roleLabel}: trust sync failed: ${errMsg(error)} (continuing with local grants)\n`);
+    }
+  };
+
   // The agent-run child must stay completely offline. Refresh before entering
   // the park loop, but let an unavailable hub degrade to machine layers. The
   // durable error is buffered until after `parked`: a parked shift's first log
@@ -694,6 +723,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     startupRosterSyncFailure = `roster sync failed at shift start: ${errMsg(error)} (continuing)`;
     process.stderr.write(`${roleLabel}: ${startupRosterSyncFailure}\n`);
   }
+  await withHubRosterSyncTimeout((signal) => syncHubTrustIfConfigured(signal)).catch(() => undefined);
 
   const reportWorkerFailure = (failure: WorkerFailure): void => {
     // A worker failure is detected by the SPAWNER's `exit`/`error` listener, not
@@ -767,7 +797,10 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     rosterSyncTimeoutMs: DEFAULT_HUB_ROSTER_SYNC_TIMEOUT_MS,
     hubCallTimeoutMs: DEFAULT_HUB_CALL_TIMEOUT_MS,
     heartbeatIntervalMs: DEFAULT_HEARTBEAT_INTERVAL_MS,
-    syncRosters: (signal) => syncHubRosterCache({ client: hub, env, origin, account, signal }),
+    syncRosters: async (signal) => {
+      await syncHubRosterCache({ client: hub, env, origin, account, signal });
+      await syncHubTrustIfConfigured(signal);
+    },
     computeServeCapabilities: (crews) => computeServeCapabilities({
       env,
       crews,

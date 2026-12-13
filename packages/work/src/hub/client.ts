@@ -85,6 +85,8 @@ export interface HubClient {
   getOrder(req: GetOrderRequest, signal?: AbortSignal): Promise<GetOrderResponse>;
   /** Opt-in trusted reference protocol. An older Service returns 404; no legacy retry. */
   getReferenceOrder?(req: GetOrderRequest, signal?: AbortSignal): Promise<unknown>;
+  /** Fetch relayed enrollment DSSE envelopes (`GET /api/enrollments`) for local verified trust sync. */
+  listEnrollments?(signal?: AbortSignal): Promise<unknown[]>;
   heartbeat(req: HeartbeatRequest, signal?: AbortSignal): Promise<HeartbeatResponse>;
   release(req: ReleaseRequest): Promise<ReleaseResponse>;
   submit(req: SubmitRequest): Promise<SubmitResponse>;
@@ -286,6 +288,22 @@ export function createHubClient(opts: HubClientOptions): HubClient {
     reportResolution: (req) => post<ReportResolutionResponse>('report_resolution', req),
     whoami: (signal) => get<WhoamiResponse>('whoami', undefined, signal),
     getRosters: (signal) => get<GetRostersResponse>('rosters', undefined, signal),
+    listEnrollments: async (signal) => {
+      const payload = await get<unknown>('enrollments', undefined, signal);
+      if (Array.isArray(payload)) return payload;
+      if (payload !== null && typeof payload === 'object') {
+        const obj = payload as Record<string, unknown>;
+        const rows = obj['enrollments'] ?? obj['envelopes'] ?? obj['entries'] ?? obj['items'];
+        if (Array.isArray(rows)) {
+          return rows.map((row) =>
+            row !== null && typeof row === 'object' && 'envelope' in (row as Record<string, unknown>)
+              ? (row as Record<string, unknown>)['envelope']
+              : row,
+          );
+        }
+      }
+      return [];
+    },
     listHarnessModels: () => get<ListHarnessModelsResponse>('harness_models'),
     // Cursor is an opaque non-negative integer; omit it entirely to bootstrap
     // (the hub treats missing/invalid as a `changed: true` first sweep).

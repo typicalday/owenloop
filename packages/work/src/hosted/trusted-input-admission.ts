@@ -163,7 +163,10 @@ export function createTrustedInputV2Admission(args: {
       expected: { workflow: direct.workflow, run: args.expected.run,
 	defDigest: direct.defDigest, step: privateOrder.step, key: privateOrder.key },
       step: step.step, declaredInputs: step.declaredInputs,
-      consumedVerifier: args.consumedVerifier, callsProducers: step.callsProducers });
+      consumedVerifier: args.consumedVerifier, callsProducers: step.callsProducers,
+      onRefusalDetail: (detail) => {
+        process.stderr.write(`owenloop work: producer-proof-refused detail: ${detail}\n`);
+      } });
     let bound = await bind(response);
     signal?.throwIfAborted();
     if (!bound.ok) return refused(bound.reason);

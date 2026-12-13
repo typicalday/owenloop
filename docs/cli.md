@@ -978,47 +978,68 @@ not unrecorded provider work. Compaction fsyncs the replacement before rename
 and fsyncs the directory after rename so a successful compaction preserves a
 previously durable active row.
 
-## `trust` — local enrollment trust
+## `trust` — enrollment trust, key export, allowed signers & verified hub sync
 
-The `trust` commands create the local enrollment root and signed enrollment
-records. The commands are offline: they do not contact a hub or other remote
-coordinator, and the remote side cannot create, sign, or endorse these records.
-The org root is stored separately from `PrincipalKeyManager` at the injected
-configuration root described in [Signing and key storage](crypto.md#enrollment-chains-attenuation-and-revocation).
+For a plain-English walkthrough organized by role (Org Admin, Teammate, Browser
+Console Author, Headless/CI Worker), see [`docs/signing-guide.md`](signing-guide.md).
+
+The `trust` commands manage the local enrollment root, signed enrollment grants
+and revocations, trusted bundle signers (`allowed_signers`), and verified hub
+enrollment sync. The Hub remains a pure courier — it never signs anything and
+never becomes a trust authority; `trust sync` verifies every hub-relayed
+envelope locally against the pinned `org-root.pub` before writing it to disk.
 
 ```text
 owenloop trust init [--force]
-owenloop trust grant --key <pubkey-path> --principal <human|machine|agent>:<id> \
-  [--pools a,b|*] [--labels a,b|*] [--namespaces a,b|*] \
-  [--delegate no|<n>|unbounded] [--signing-key <path>] [--output <file>]
+owenloop trust status [--hub <url>]
+owenloop trust export [human|machine|agent] [--hub <url>] [--id <principalId>]
+owenloop trust grant (
+  --key <pubkey-path|line|-> --principal <human|machine|agent>:<id>
+    [--preset human-admin|human-author|machine-worker]
+    [--pools a,b|*] [--labels a,b|*] [--namespaces a,b|*]
+    [--delegate no|<n>|unbounded]
+  | --payload <file|->
+) [--signing-key <path> | --signing-key-fd <n>] [--output <file|->] [--relay [--hub <url>]]
 owenloop trust revoke --key <SHA256:…> --principal <kind>:<id> \
-  [--reason <text>] [--effective-from <epochMs>] \
-  [--signing-key <path>] [--output <file>]
+  [--reason <text>] [--effective-from <epochMs|ISO-8601>] \
+  [--signing-key <path> | --signing-key-fd <n>] [--output <file|->] [--relay [--hub <url>]]
+owenloop trust relay <file.dsse> [--hub <url>]
+owenloop trust sync [--hub <url>] [--as <slot>]
+owenloop trust allow-signer --key <pubkey-path|line|-> --principal <name>
 ```
 
 - `trust init` generates an Ed25519 org-root key pair under the local config
-  directory. The containing directory is `0700`, the private key is `0600`,
-  and the public key is `0644`. Existing root files are refused unless
-  `--force` is supplied. The command prints paths and status, never private key
-  bytes.
-- `trust grant` reads an Ed25519 public key from `--key`, assigns it to the
-  `--principal`, and signs an `EnrollmentGrantRecord`. Each scope axis defaults
-  to an empty array (deny by default); `--delegate` defaults to `no`. The
-  signing key defaults to the local org root unless `--signing-key` is given.
-  The signed DSSE envelope is written to `--output`, or to the local roster
-  directory using a SHA-256 hash of the enrolled key ID as its filename.
+  directory (`0700` dir, `0600` private key, `0644` public key), prints the
+  root `SHA256:` fingerprint and next-step setup guidance, and refuses to
+  overwrite unless `--force` is supplied.
+- `trust status` inspects `ssh-keygen -Y`, local `org-root.pub` (and warns if
+  the unencrypted `org-root` private key is still on disk), local `grants/` and
+  `revocations/` validity + duplicate conflicts, `allowed_signers`, and stored
+  principal signing keys.
+- `trust export` prints a principal's OpenSSH public key line and `SHA256:`
+  fingerprint from `PrincipalKeyManager` without touching private key bytes.
+- `trust grant` accepts either `--key` (a `.pub` file, inline `ssh-ed25519 ...`
+  line, or `-` for stdin) + `--principal` (optionally with `--preset
+  human-admin|human-author|machine-worker`), OR `--payload <file|->` to sign a
+  canonical unsigned grant JSON built by the Hub Console's `/settings/signing`
+  flow. `--signing-key-fd <n>` reads the signing key from an open file
+  descriptor (e.g., vault FD injection) without leaving key material on disk.
+  Pass `--output -` to emit the signed envelope on stdout, and `--relay` to
+  immediately POST the envelope to `/api/enrollments`.
 - `trust revoke` signs a `RevocationRecord` for the `SHA256:…` key in `--key`.
-  The signing key defaults to the local org root. Without `--effective-from`,
-  the cut starts at issuance. With an earlier `--effective-from`, the CLI
-  derives `backdated: true`; the flag is never accepted as an independent
-  boolean. The signed envelope is written to `--output`, or to the local
-  revocations directory using a SHA-256 hash of the revoked key ID.
-
-These commands print one JSON result on success. They refuse malformed
-principals, fingerprints, scope lists, delegation values, and timestamps before
-performing the related filesystem or signing work. Trust records are only
-local inputs to the chain validator; transporting a signed envelope is a
-separate concern.
+  `--effective-from` accepts either epoch milliseconds or an ISO-8601 timestamp
+  (e.g., `2026-12-13T00:00:00Z`). Supports `--signing-key-fd`, `--output -`,
+  and `--relay`.
+- `trust relay` validates a local `.grant.dsse` or `.revocation.dsse` file and
+  POSTs it to `/api/enrollments`.
+- `trust sync` pulls `/api/enrollments`, cryptographically verifies each grant
+  and revocation against local `org-root.pub`, writes verified records into
+  local `grants/` and `revocations/`, skips unverified/forged records, and
+  surfaces any conflicting local files without overwriting them. Standing
+  shifts also run this verified sync automatically on startup and periodic
+  refresh when `org-root.pub` is configured.
+- `trust allow-signer` safely appends and deduplicates a trusted publisher key
+  in `~/.owenloop/allowed_signers` (`0600`).
 
 ## `add` — installing shared workflow defs from GitHub
 
