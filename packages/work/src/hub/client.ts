@@ -25,6 +25,7 @@
 import { createHash } from 'node:crypto';
 import { parseRetryAfterHeaderMs } from '../../../../src/rate-limit-backoff.ts';
 import { HubError } from './types.ts';
+import { parseEnrollmentRosterResponse } from '../../../../src/crypto/index.ts';
 import type {
   AnswerApprovalRequest,
   AnswerApprovalResponse,
@@ -86,6 +87,8 @@ export interface HubClient {
   getOrder(req: GetOrderRequest, signal?: AbortSignal): Promise<GetOrderResponse>;
   /** Opt-in trusted reference protocol. An older Service returns 404; no legacy retry. */
   getReferenceOrder?(req: GetOrderRequest, signal?: AbortSignal): Promise<unknown>;
+  /** Fetch relayed enrollment DSSE envelopes (`GET /api/enrollments`) for local verified trust sync. */
+  listEnrollments?(signal?: AbortSignal): Promise<unknown[]>;
   heartbeat(req: HeartbeatRequest, signal?: AbortSignal): Promise<HeartbeatResponse>;
   release(req: ReleaseRequest): Promise<ReleaseResponse>;
   submit(req: SubmitRequest): Promise<SubmitResponse>;
@@ -281,6 +284,33 @@ export function createHubClient(opts: HubClientOptions): HubClient {
     reportResolution: (req) => post<ReportResolutionResponse>('report_resolution', req),
     whoami: (signal) => get<WhoamiResponse>('whoami', undefined, signal),
     getRosters: (signal) => get<GetRostersResponse>('rosters', undefined, signal),
+    listEnrollments: async (signal) => {
+      signal?.throwIfAborted();
+      const headers = await authHeaders();
+      signal?.throwIfAborted();
+      const res = await fetchImpl(`${base}/api/enrollments`, {
+        method: 'GET',
+        redirect: 'error',
+        headers,
+        ...(signal === undefined ? {} : { signal }),
+      });
+      if (!res.ok) {
+        const raw = await res.text();
+        let code: string | undefined;
+        let message = raw;
+        try {
+          const body = JSON.parse(raw) as { error?: string; message?: string };
+          if (body && typeof body === 'object') {
+            code = body.error;
+            message = body.message ?? raw;
+          }
+        } catch {
+          // keep raw
+        }
+        throw new HubError(res.status, message, code, retryAfterMs(res));
+      }
+      return parseEnrollmentRosterResponse(res);
+    },
     listHarnessModels: () => get<ListHarnessModelsResponse>('harness_models'),
     // Cursor is an opaque non-negative integer; omit it entirely to bootstrap
     // (the hub treats missing/invalid as a `changed: true` first sweep).

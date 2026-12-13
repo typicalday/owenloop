@@ -341,14 +341,14 @@ revalidate exact manifest locks before commit, so stale definitions or callers
 cannot be pinned during or immediately after collection.
 
 Bundle installs fail closed without their two required adapters (bundle
-ingestion and pre-commit verification). The default CLI binds the real
-bundle ingestor, so a `.wnlp` produced by `packBundle` reaches the normal
-entrypoint-aware install validation; the pre-commit verifier remains unbound,
-so the CLI still fails closed rather than accepting an unverified bundle. There
-is no default accepting signature verifier; the `add` route does not consume
-publication sidecars or verify a bundle's signature. Use `owenloop publish` to
-create the `.wnlp` bundle plus a signed publication sidecar and optional signed
-origin sidecar, or an explicitly unsigned marker.
+ingestion and pre-commit verification). The default CLI binds both the real
+bundle ingestor and the pre-commit signature verifier (`OWENLOOP_DEF_POLICY`,
+default `warn`, or `enforce` to require valid `.wnlp.dsse` publication sidecars
+trusted in `~/.owenloop/allowed_signers`). Use `owenloop publish` to create a
+`.wnlp` bundle plus a signed publication sidecar and optional signed origin
+sidecar, or pass `--unsigned` for an explicitly unsigned development marker.
+For a plain-English walkthrough of execution signing, browser console signing,
+and bundle signing, see [`docs/signing-guide.md`](docs/signing-guide.md).
 `--global` applies only to `.wnlp` bundle sources; a GitHub source with `--global`
 is refused before any network request. Resolution is
 deliberately split: execution resolves by **digest only** (project first,

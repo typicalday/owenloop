@@ -1,5 +1,7 @@
 # `.wnlp` bundle format
 
+> For a plain-English walkthrough of bundle signing (`.wnlp.dsse` / `.origin.dsse`), `owenloop publish`, `~/.owenloop/allowed_signers`, browser console signing, and execution trust chains, see [Signing & Trust Guide](signing-guide.md) (and [crypto.md](crypto.md) for the wire specification).
+
 A `.wnlp` file packages one versioned package namespace, one or more named workflow definitions, and the regular files those definitions reference. The physical format is a gzip-compressed POSIX/PAX tar archive. Packing the same source bytes and canonical executable-bit choices produces an identical uncompressed canonical tar and therefore an identical bundle digest. The gzip wrapper's compressed payload depends on the zlib implementation linked by the running Node process and is not part of the bundle identity.
 
 The bundle APIs are independent of the local workflow store and the network:

@@ -43,6 +43,68 @@ function proofMap(raw: unknown, allowed: Set<string>): Record<string, string> | 
   return parsed as Record<string, string>;
 }
 
+const MAX_REFUSAL_DETAIL_CHARS = 240;
+
+function stripAnsiEscapes(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code !== 0x1b) {
+      out += raw[i]!;
+      continue;
+    }
+    const next = raw.charCodeAt(i + 1);
+    if (next === 0x5b) {
+      // CSI sequence: ESC [ ... final byte 0x40-0x7e
+      i += 2;
+      while (i < raw.length && (raw.charCodeAt(i) < 0x40 || raw.charCodeAt(i) > 0x7e)) {
+        i += 1;
+      }
+    } else if (next === 0x5d) {
+      // OSC sequence: ESC ] ... BEL (0x07) or ST (ESC \)
+      i += 2;
+      while (i < raw.length) {
+        if (raw.charCodeAt(i) === 0x07) break;
+        if (raw.charCodeAt(i) === 0x1b && raw.charCodeAt(i + 1) === 0x5c) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+    } else if (!Number.isNaN(next) && next >= 0x40 && next <= 0x5f) {
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/**
+ * Sanitize untrusted hub/producer refusal details before writing to stderr:
+ * strip ANSI/CSI escape sequences, escape CR/LF and C0/C1 control characters,
+ * and cap total length so untrusted text cannot forge terminal lines or inject
+ * escape codes.
+ */
+export function sanitizeRefusalDetail(raw: string): string {
+  const withoutAnsi = stripAnsiEscapes(raw);
+  let cleaned = '';
+  for (const ch of withoutAnsi) {
+    const code = ch.codePointAt(0)!;
+    if (ch === '\r') cleaned += '\\r';
+    else if (ch === '\n') cleaned += '\\n';
+    else if (ch === '\t') cleaned += ' ';
+    else if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+      cleaned += `\\x${code.toString(16).padStart(2, '0')}`;
+    } else {
+      cleaned += ch;
+    }
+    if (cleaned.length >= MAX_REFUSAL_DETAIL_CHARS) {
+      cleaned = `${cleaned.slice(0, MAX_REFUSAL_DETAIL_CHARS)}…`;
+      break;
+    }
+  }
+  return cleaned;
+}
+
 /** Called only after the pinned local publication and step were verified. */
 export async function bindTrustedReferenceV2(args: {
   response: TrustedReferenceV2;
@@ -51,6 +113,8 @@ export async function bindTrustedReferenceV2(args: {
   declaredInputs: readonly InputDef[];
   consumedVerifier: ConsumedVerifier;
   callsProducers: Readonly<Record<string, VerifiedCallsProducer>>;
+  onRefusalDetail?: (detail: string) => void;
+  signal?: AbortSignal;
 }): Promise<TrustedBinding> {
   const { response, expected, step } = args;
   const order = response.order;
@@ -128,7 +192,16 @@ export async function bindTrustedReferenceV2(args: {
   let verdict: Awaited<ReturnType<ConsumedVerifier>>;
   try { verdict = await args.consumedVerifier(verifiedOrder, { hardRule: true, callsProducers: args.callsProducers }); }
   catch { return refuse('producer-verifier-unavailable'); }
-  if (!verdict.ok) return refuse('producer-proof-refused');
+  if (!verdict.ok) {
+    if (!args.signal?.aborted && args.onRefusalDetail !== undefined) {
+      try {
+        args.onRefusalDetail(sanitizeRefusalDetail(verdict.reason));
+      } catch {
+        // Diagnostic logging must never mask or alter refusal semantics.
+      }
+    }
+    return refuse('producer-proof-refused');
+  }
   return { ok: true, order: { ...order,
     owes: verifiedOrder.owes,
   }, witnessDigest: valueDigestHex({ inputs: response.inputs, workdirInput: response.workdirInput ?? null }) };
