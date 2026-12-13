@@ -39,8 +39,9 @@ const NEUTRAL_TO_MODE: NeutralPermissionModeMap = Object.freeze({
   'full-access': 'build',
 });
 
-export function resolveOpenCodeBin(): string {
-  return process.env['OWENLOOP_OPENCODE_BIN'] ?? 'opencode';
+export function resolveOpenCodeBin(env: Record<string, string | undefined> = process.env): string {
+  const override = env['OWENLOOP_OPENCODE_BIN'];
+  return override !== undefined && override !== '' ? override : 'opencode';
 }
 
 export function isOpenCodeResumeMiss(err: unknown): boolean {

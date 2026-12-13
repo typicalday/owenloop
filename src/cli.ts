@@ -249,8 +249,9 @@ import type {
 } from './hub.ts';
 import { fetchCapabilityMappings, recordCapabilityMappings } from './capability-mapping-client.ts';
 import type { CapabilityMappingTransport } from './capability-mapping-client.ts';
-import { MODIFIER_SEPARATOR } from './capabilities.ts';
+import { isValidCapabilityPattern, MODIFIER_SEPARATOR, parseCapabilityPattern } from './capabilities.ts';
 import { loadSettings, settingsPath as executionSettingsPath } from '../packages/work/src/settings/settings.ts';
+import { resolveCapabilityCandidates, type Roster } from '../packages/work/src/agent/capability-model.ts';
 import { discoverCrewRosterFiles, crewRosterPath, effectiveRosterLayers, explainRosterShadows, mergeRosterLayers } from '../packages/work/src/settings/roster.ts';
 import { readHubRosterCache, syncHubRosterCache } from '../packages/work/src/settings/hub-roster-cache.ts';
 import type { HubClient } from '../packages/work/src/hub/client.ts';
@@ -2137,7 +2138,7 @@ ${' '.repeat(41)}and escalations. Unrelated to the local \`show\`, which reads r
   setup [--hub <url>] [--new-agent <name> | --replace-agent <name>] [--crews <a,b>] [--scopes <a,b>] [--reuse-ssh-key <path>]   converge this machine's install: human login, agent credential, signing keys, owenloop settings, plugins (idempotent)
   setup --antigravity-only [--hub <url>]   configure the Antigravity plugin with existing Owenloop credentials
   doctor [--hub <url>]                    check this machine's owenloop install and report each piece (read-only)
-  roster show [crew]                      print the offline four-layer roster cascade and provenance
+  roster show [crew] [--resolve <capability>]…  print the offline four-layer roster cascade, provenance, and optional resolution preview
     roster org [--hub <url>]              read the live hub org-global and per-crew rosters (human credential)
     roster org put <capability> --candidate <harness>:<model>:<effort> [--crew <name>] [--hub <url>]
 ${' '.repeat(41)}replace one hub roster row (human admin credential)
@@ -2257,7 +2258,7 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['crew', cmdOpts('hub', 'kind', 'owner')],
   ['setup', cmdOpts('hub', 'new-agent', 'replace-agent', 'crews', 'scopes', 'reuse-ssh-key', 'antigravity-only')],
   ['doctor', cmdOpts('hub')],
-  ['roster', cmdOpts('hub', 'crew', 'candidate', 'display-name', 'model', 'as')],
+  ['roster', cmdOpts('hub', 'crew', 'candidate', 'display-name', 'model', 'as', 'resolve')],
   ['enrollments', cmdOpts('hub')],
   ['mcp', cmdOpts('hub')],
   ['work', cmdOpts()],
@@ -2404,12 +2405,18 @@ function parseRosterCapability(value: string): string {
     throw new CliError(`capability must be at most ${MAX_ROSTER_CAPABILITY_LENGTH} characters`);
   }
   if (capability.startsWith('personal:')) throw new CliError("capability must not start with the reserved prefix 'personal:'");
+  try {
+    parseCapabilityPattern(capability);
+  } catch (error) {
+    throw new CliError(error instanceof Error ? error.message : String(error));
+  }
   return capability;
 }
 
 function isRosterCapability(value: unknown): value is string {
   return typeof value === 'string' && value === value.trim() && value.length > 0 &&
-    value.length <= MAX_ROSTER_CAPABILITY_LENGTH && !value.startsWith('personal:');
+    value.length <= MAX_ROSTER_CAPABILITY_LENGTH && !value.startsWith('personal:') &&
+    isValidCapabilityPattern(value);
 }
 
 function isRosterCrewName(value: unknown): value is string {
@@ -2578,7 +2585,7 @@ function validateHarnessModelsSuccess(body: unknown): { harnesses: Array<{ harne
  * fully offline so it reports exactly what an agent-run child would route. */
 async function dispatchRoster(io: CliIO, args: Args): Promise<number> {
   const USAGE_FORMS =
-    'usage: owenloop roster show [crew] | owenloop roster org [--hub <url>] | ' +
+    'usage: owenloop roster show [crew] [--resolve <capability>]… | owenloop roster org [--hub <url>] | ' +
     'owenloop roster org put <capability> [--crew <name>] --candidate <harness>:<model>:<effort>… [--hub <url>] | ' +
     'owenloop roster org rm <capability> [--crew <name>] [--hub <url>] | ' +
     'owenloop roster registry [--hub <url>] | owenloop roster registry put <harness> [--display-name <text>] [--model <model>:<effort,effort…>]… [--hub <url>] | ' +
@@ -2603,8 +2610,12 @@ async function dispatchRoster(io: CliIO, args: Args): Promise<number> {
   };
 
   if (sub === 'show') {
-    assertFormOptions([]);
+    assertFormOptions(['resolve']);
     if (args.positionals.length > 3) throw new CliError(USAGE_FORMS);
+    const resolveCaps = all(args, 'resolve');
+    for (const cap of resolveCaps) {
+      if (cap.trim() === '') throw new CliError('--resolve capability must not be empty');
+    }
     const crew = args.positionals[2];
     const settings = loadSettings(io.env);
     const account = io.env.OWENLOOP_ACCOUNT ?? 'default';
@@ -2630,6 +2641,34 @@ async function dispatchRoster(io: CliIO, args: Args): Promise<number> {
       io.out('shadowed:');
       for (const [capability, detail] of shadowed) {
 	io.out(`  ${capability}: ${detail.winner} wins; ${detail.shadowed.map((row) => `${row.source} (${row.candidateCount} candidate${row.candidateCount === 1 ? '' : 's'})`).join(', ')} shadowed`);
+      }
+    }
+    if (resolveCaps.length > 0) {
+      const rosterView = Object.create(null) as Record<string, readonly { harness: string; model: string; effort: string }[]>;
+      for (const [capability, entry] of Object.entries(merged)) {
+	rosterView[capability] = entry.candidates;
+      }
+      io.out('resolution:');
+      for (const cap of resolveCaps) {
+	const resolved = resolveCapabilityCandidates(rosterView as Roster, [cap]);
+	if (resolved === undefined) {
+	  io.out(`  ${cap}: unresolved (no matching roster row)`);
+	  continue;
+	}
+	const entry = merged[resolved.capability]!;
+	io.out(`  ${cap}: matched '${resolved.capability}' (${resolved.match}) from ${entry.source}`);
+	let selected = false;
+	for (const [index, candidate] of resolved.candidates.entries()) {
+	  const adapter = adapterFor(candidate.harness);
+	  const installed = adapter !== undefined && (adapter.installed === undefined || adapter.installed(io.env));
+	  const status = adapter === undefined ? 'unknown harness' : installed ? 'installed' : 'not installed';
+	  const marker = !selected && installed ? ' ← selected' : '';
+	  if (!selected && installed) selected = true;
+	  io.out(`    [${index}] harness=${candidate.harness} model=${candidate.model} effort=${candidate.effort} (${status})${marker}`);
+	}
+	if (!selected) {
+	  io.out(`    (no installed harness available for '${resolved.capability}')`);
+	}
       }
     }
     return 0;
@@ -10043,8 +10082,12 @@ async function runDoctor(io: CliIO, origin: string): Promise<DoctorResult> {
 	.map((layer) => `${layer.source}=${layer.roster === undefined ? 'absent' : 'found'}`)
 	.join(', ');
       const harnesses = [...new Set(Object.values(merged).flatMap((entry) => entry.candidates.map((candidate) => candidate.harness)))];
-      const present = harnesses.filter((id) => adapterFor(id) !== undefined);
-      const missing = harnesses.filter((id) => adapterFor(id) === undefined);
+      const isInstalled = (id: string): boolean => {
+	const adapter = adapterFor(id);
+	return adapter !== undefined && (adapter.installed === undefined || adapter.installed(io.env));
+      };
+      const present = harnesses.filter(isInstalled);
+      const missing = harnesses.filter((id) => !isInstalled(id));
       record(
 	`crew roster (${crew})`,
 	true,

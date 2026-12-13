@@ -654,9 +654,14 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     loadStep,
     resolveAdapter,
     resolveCrewRosters,
-    // Phase-1 availability means registry membership. A real binary or
-    // credential probe requires new HarnessAdapter contract surface.
-    harnessAvailable: (id) => adapterFor(id) !== undefined,
+    // Check both adapter registration and local CLI binary availability so a
+    // multi-harness generalist/wildcard row falls through cleanly to the first
+    // harness installed on this machine. Test adapters that omit `installed`
+    // remain available whenever registered.
+    harnessAvailable: (id) => {
+      const adapter = adapterFor(id);
+      return adapter !== undefined && (adapter.installed === undefined || adapter.installed(workerEnv));
+    },
     consumedVerifier,
     ...(observeNativeOrder !== undefined ? { observeNativeOrder } : {}),
     ...(probeUnsupportedRework !== undefined ? { probeUnsupportedRework } : {}),

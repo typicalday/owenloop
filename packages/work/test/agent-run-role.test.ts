@@ -960,6 +960,62 @@ test('blank --harness with no selected roster candidate refuses without choosing
   assert.match(err.join('\n'), /no adapter registered for harness ''/);
 });
 
+test('run() falls through an uninstalled harness to the next installed candidate in a wildcard * roster row', async () => {
+  const fallback = createFakeAdapter({ id: 'fallback-fake' });
+  useAdapter(fallback);
+  process.env['OWENLOOP_CODEX_BIN'] = join(home, 'definitely-missing-codex');
+  writeRoster({
+    '*': [
+      { harness: 'codex', model: 'gpt-5', effort: 'high' },
+      { harness: 'fallback-fake', model: 'general-model', effort: 'medium' },
+    ],
+  });
+  seedBundle();
+  const { hub, releases } = probeHub({ responses: [agentOrder({ capabilities: ['deploy:deep'] }), noHold('ok')], def: DEF });
+
+  const code = await run(WIRE, {
+    hub,
+    signalHost: fakeSignalHost().host,
+    holderId: 'host:123',
+    cwd: '/work',
+    out: () => {},
+    err: () => {},
+  });
+
+  assert.equal(code, 0);
+  assert.deepEqual(releases, []);
+  const start = fallback.calls.find((call) => call.kind === 'start');
+  assert.ok(start !== undefined && start.kind === 'start');
+  assert.equal(start.args.model, 'general-model');
+  assert.equal(start.args.effort, 'medium');
+});
+
+test('run() prefers a matching trailing-* prefix row over the catch-all * row', async () => {
+  const prefixAdapter = createFakeAdapter({ id: 'prefix-fake' });
+  const wildAdapter = createFakeAdapter({ id: 'wild-fake' });
+  useAdapter(prefixAdapter);
+  useAdapter(wildAdapter);
+  writeRoster({
+    '*': [{ harness: 'wild-fake', model: 'wild-model', effort: 'medium' }],
+    'build:*': [{ harness: 'prefix-fake', model: 'prefix-model', effort: 'high' }],
+  });
+  seedBundle();
+  const { hub } = probeHub({ responses: [agentOrder({ capabilities: ['build:deep'] }), noHold('ok')], def: DEF });
+
+  assert.equal(await run(WIRE, {
+    hub,
+    signalHost: fakeSignalHost().host,
+    holderId: 'host:123',
+    cwd: '/work',
+    out: () => {},
+    err: () => {},
+  }), 0);
+  assert.equal(wildAdapter.calls.length, 0);
+  const start = prefixAdapter.calls.find((call) => call.kind === 'start');
+  assert.ok(start !== undefined && start.kind === 'start');
+  assert.equal(start.args.model, 'prefix-model');
+});
+
 test('roster-selected harness policy preflight refuses before start', async () => {
   const overridden = createFakeAdapter({ id: 'overridden' });
   overridden.preflight = (permissions) =>
@@ -988,7 +1044,10 @@ test('roster-selected harness policy preflight refuses before start', async () =
 });
 
 test('selected Codex candidate refusal names the restriction and releases the held claim', async () => {
-  process.env['OWENLOOP_CODEX_BIN'] = join(home, 'must-not-start');
+  const stubBin = join(home, 'must-not-start');
+  writeFileSync(stubBin, '#!/bin/sh\nexit 99\n', 'utf8');
+  chmodSync(stubBin, 0o755);
+  process.env['OWENLOOP_CODEX_BIN'] = stubBin;
   writeRoster({ build: [{ harness: 'codex', model: 'test-model', effort: 'high' }] });
 
   for (const filesystem of ['read-only', 'workspace-write'] as const) {
@@ -1018,7 +1077,10 @@ test('selected Codex candidate refusal names the restriction and releases the he
 
 test('a roster-selected Codex candidate refuses inherited judge policy before startup', async () => {
   const judge = seedSynthesizedJudge({ harness: { id: 'codex', tools: [] } });
-  process.env['OWENLOOP_CODEX_BIN'] = join(home, 'must-not-start');
+  const stubBin = join(home, 'must-not-start');
+  writeFileSync(stubBin, '#!/bin/sh\nexit 99\n', 'utf8');
+  chmodSync(stubBin, 0o755);
+  process.env['OWENLOOP_CODEX_BIN'] = stubBin;
   const packet = agentOrder({ step: judge.name, model: judge.model, x: judge.x,
     inputs: ['report'], consumes: { report: 'value' }, outputs: ['report'] });
 

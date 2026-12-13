@@ -11,6 +11,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { type Roster, validateRoster } from '../agent/capability-model.ts';
+import { isValidCapabilityPattern } from '../../../../src/capabilities.ts';
 import type { HubClient } from '../hub/client.ts';
 import { withHubCallTimeout } from '../hub/deadline.ts';
 import { owenloopConfigDir } from '../../../../src/config-dir.ts';
@@ -52,7 +53,7 @@ function isHubIdentifier(value: unknown): value is string {
 }
 
 function isHubCapability(value: string): boolean {
-  return value.length > 0 && value.length <= MAX_HUB_CAPABILITY_LENGTH && value.trim() === value && !value.startsWith('personal:');
+  return value.length > 0 && value.length <= MAX_HUB_CAPABILITY_LENGTH && value.trim() === value && !value.startsWith('personal:') && isValidCapabilityPattern(value);
 }
 
 function isHubCrewName(value: unknown): value is string {

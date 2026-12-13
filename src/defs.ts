@@ -243,6 +243,12 @@ function assertAuthoredCapability(value: string, ctx: string): void {
       "(a run carrying 'deep' turns the authored capability 'wise' into 'wise:deep')",
     );
   }
+  if (value.includes('*')) {
+    throw new DefError(
+      `${ctx}: capability '${value}' must not contain '*' — ` +
+      'wildcard patterns are operator-side routing and roster patterns only; authored step capabilities must be concrete',
+    );
+  }
 }
 
 /**

@@ -214,11 +214,15 @@ A machine's global fallback lives under the `roster` key in
 
 Every value is a non-empty ordered candidate array. The stronger crew layer
 replaces a capability's full array from the machine-global layer; arrays are
-never combined. Exact composed capability lookup runs before bare-name lookup
-across all offered capabilities. The first candidate whose harness is
-registered wins, unless a step's `x.harness.id` requires a different harness.
-That mismatch is an `incompatible-harness-policy` release; no registered
-candidate is `unresolvable-capability`.
+never combined. Lookup uses four deterministic specificity tiers across all
+offered capabilities: **exact** composed capability, then **bare** name part,
+then **longest matching trailing-`*` prefix** (for example `build:*` or
+`pstack.*`), then the catch-all **`*`** wildcard. Regex syntax and non-trailing
+wildcards are rejected; authored workflow steps may never contain `*`. The first
+candidate whose harness is registered and locally installed wins, unless a
+step's `x.harness.id` requires a different harness. That mismatch is an
+`incompatible-harness-policy` release; no available candidate is
+`unresolvable-capability`.
 
 ### 4. The four things a shift is configured with
 
@@ -242,8 +246,11 @@ agent resolves those rosters in the stamped order.
 | **`--state-dir`** | local socket and child-state storage |
 
 Use `owenloop roster show [crew]` to see each selected candidate and the
-layer that supplied it. `owenloop doctor` reports the same layers and whether
-their candidate harnesses are registered.
+layer that supplied it, or pass `--resolve <capability>` (repeatable) to
+preview the winning pattern, match tier (`exact`, `bare`, `prefix`, or
+`wildcard`), and which candidate harness is installed on this machine.
+`owenloop doctor` reports the same layers and whether their candidate harnesses
+are locally installed.
 
 ## 5. What actually happens when an order is offered
 
@@ -340,7 +347,9 @@ worker `order.crews` stamp, and resolves those merged crew rosters in order:
 
 1. Try the **exact compound**: `build:deep` → an ordered candidate array. Found.
 2. If not found, try the **bare name part**: `build`.
-3. If neither is found, the worker **refuses the order** with
+3. If not found, try the **longest matching trailing-`*` prefix** (for example `build:*`).
+4. If not found, try the catch-all **`*`** row.
+5. If none match, the worker **refuses the order** with
    `unresolvable-capability` and the hub re-offers it.
 
 An absent, empty, malformed, or unreadable crew stamp is also refused and

@@ -128,3 +128,54 @@ test('selectCandidate applies step harness policy before availability', () => {
     offered: ['second'],
   });
 });
+
+test('resolveCapabilityCandidates follows 4-tier specificity: exact > bare > longest trailing-* prefix > *', () => {
+  const tiered: Roster = {
+    '*': [{ harness: 'wild', model: 'wild-m', effort: 'medium' }],
+    'pstack.*': [{ harness: 'short-prefix', model: 'sp-m', effort: 'high' }],
+    'pstack.build:*': [{ harness: 'long-prefix', model: 'lp-m', effort: 'high' }],
+    'pstack.build': [{ harness: 'bare', model: 'bare-m', effort: 'high' }],
+    'pstack.build:deep': [{ harness: 'exact', model: 'exact-m', effort: 'xhigh' }],
+    'review:*': [{ harness: 'review-prefix', model: 'rp-m', effort: 'high' }],
+  };
+
+  assert.equal(resolveCapabilityCandidates(tiered, ['pstack.build:deep'])?.match, 'exact');
+  assert.equal(resolveCapabilityCandidates(tiered, ['pstack.build:deep'])?.capability, 'pstack.build:deep');
+
+  assert.equal(resolveCapabilityCandidates(tiered, ['pstack.build:express'])?.match, 'bare');
+  assert.equal(resolveCapabilityCandidates(tiered, ['pstack.build:express'])?.capability, 'pstack.build');
+
+  assert.equal(resolveCapabilityCandidates(tiered, ['review:deep'])?.match, 'prefix');
+  assert.equal(resolveCapabilityCandidates(tiered, ['review:deep'])?.capability, 'review:*');
+
+  assert.equal(resolveCapabilityCandidates(tiered, ['pstack.plan:deep'])?.match, 'prefix');
+  assert.equal(resolveCapabilityCandidates(tiered, ['pstack.plan:deep'])?.capability, 'pstack.*');
+
+  const prefixOnly: Roster = {
+    '*': [{ harness: 'wild', model: 'wild-m', effort: 'medium' }],
+    'pstack.*': [{ harness: 'short', model: 's', effort: 'high' }],
+    'pstack.build:*': [{ harness: 'long', model: 'l', effort: 'high' }],
+  };
+  assert.equal(resolveCapabilityCandidates(prefixOnly, ['pstack.build:express'])?.capability, 'pstack.build:*');
+  assert.equal(resolveCapabilityCandidates(prefixOnly, ['pstack.build:express'])?.match, 'prefix');
+
+  assert.equal(resolveCapabilityCandidates(tiered, ['unrelated:deep'])?.match, 'wildcard');
+  assert.equal(resolveCapabilityCandidates(tiered, ['unrelated:deep'])?.capability, '*');
+  assert.equal(resolveCapabilityCandidates(tiered, []), undefined);
+});
+
+test('validateRoster accepts * and trailing-* prefixes and rejects invalid wildcards/regex', () => {
+  validateRoster({
+    '*': [{ harness: 'h', model: 'm', effort: 'high' }],
+    'build:*': [{ harness: 'h', model: 'm', effort: 'high' }],
+    'pstack.*': [{ harness: 'h', model: 'm', effort: 'high' }],
+  });
+
+  for (const badKey of ['**', '*build', 'build:*:deep', 'build?', 'build[a-z]', 'build(a|b)']) {
+    assert.throws(
+      () => validateRoster({ [badKey]: [{ harness: 'h', model: 'm', effort: 'high' }] }),
+      RosterError,
+      badKey,
+    );
+  }
+});

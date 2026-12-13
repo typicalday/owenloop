@@ -104,7 +104,7 @@ require stronger evidence under their own explicit policies.
 | `setup [--hub <url>] [--new-agent <name> \| --replace-agent <name>] [--crews <a,b>] [--scopes <a,b>] [--reuse-ssh-key <path>]` | onboard this machine: may store human and Scoped Identity credentials, ensure the three principal signing keys, relay the machine enrollment grant, write only execution-settings `hubOrigin`, and converge the bundled plugins for Claude Code and Codex — see [`setup`](#setup--onboard-a-machine) |
 | `enrollments [--hub <url>]` | read and locally classify the hub's relayed machine enrollment grants; never creates keys or writes the roster — see [`enrollments`](#enrollments--inspect-machine-enrollment) |
 | `doctor [--hub <url>]` | read-only check of this machine's owenloop install, one ✓/✗ line per piece — see [`doctor`](#doctor--check-a-machines-install) |
-| `roster show [crew]` | print the offline merged **crew roster**, all inspected machine and cached-hub layers, winner provenance, cache age, and shadowed rows |
+| `roster show [crew] [--resolve <capability>]…` | print the offline merged **crew roster**, all inspected machine and cached-hub layers, winner provenance, cache age, shadowed rows, and optional resolution preview |
 | `roster org [--hub <url>]` | read the live hub org-global and per-crew rosters (human credential) |
 | `roster org put <capability> --candidate <harness>:<model>:<effort>… [--crew <name>] [--hub <url>]` | replace one org-global or named crew roster row (human admin credential) |
 | `roster org rm <capability> [--crew <name>] [--hub <url>]` | remove one org-global or named crew roster row (human admin credential) |
@@ -497,9 +497,15 @@ see, including fetch age and any lower-priority rows shadowed by a winner.
 ```
 
 The array form is required even with one candidate. There is no migration path:
-the retired key is rejected at settings load. Exact composed capability lookup
-runs across the order's whole capability list before bare-name lookup, so an
-exact row is never shadowed by an earlier bare row.
+the retired key is rejected at settings load. Roster keys may be exact
+capabilities (`builder:deep`), bare names (`builder`), deterministic single
+trailing-`*` prefixes (`builder:*`, `pstack.*`), or the catch-all wildcard `*`
+(regex and mid-string `*` are rejected; authored workflow steps may never use
+`*`). Lookup runs across the order's whole capability list in four specificity
+tiers — exact, then bare name, then longest trailing-`*` prefix, then `*` — so
+a more specific row is never shadowed by a broader row. Within the matched row,
+candidates fall through in order to the first harness whose CLI binary is
+installed locally.
 
 `~/.owenloop/config.json` and `~/.owenloop/settings.json` intentionally
 remain separate. The control-plane `config.json` carries `hub`, is written by
@@ -508,11 +514,13 @@ remain separate. The control-plane `config.json` carries `hub`, is written by
 written by `owenloop setup`, and is read by `owenloop work`. They answer
 different callers and neither reads the other.
 
-`owenloop roster show [crew]` prints the merged roster, every candidate's
-winning-layer provenance, and every layer inspected (including an absent crew
-file). `owenloop doctor` adds one line for each present crew roster file,
-showing its found/absent layers and registered versus missing candidate
-harnesses.
+`owenloop roster show [crew] [--resolve <capability>]…` prints the merged
+roster, every candidate's winning-layer provenance, every layer inspected
+(including an absent crew file), and — when `--resolve` is given — the matched
+pattern, tier (`exact`, `bare`, `prefix`, or `wildcard`), source layer, and
+installed status of each candidate. `owenloop doctor` adds one line for each
+present crew roster file, showing its found/absent layers and locally installed
+versus missing candidate harnesses.
 
 Crew names are data, not filesystem paths. A fresh safe crew keeps the literal
 `~/.owenloop/crews/<crew>.json` filename for rollback compatibility. Unsafe or

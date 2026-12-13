@@ -37,6 +37,7 @@ import type {
 } from './contract.ts';
 import type { LintFinding } from './types.ts';
 import { ADMITTED_OWENLOOP_KEYS, filterOwenloopEnv } from './child-env.ts';
+import { findExecutableOnPath } from './executable.ts';
 import { dangerousCommand, isInside } from './gatekeeper.ts';
 import { startStdioRpc, type StdioRpcClient } from './jsonrpc-stdio.ts';
 import { normalizeStepPermissions, validateHarnessOptions } from './permissions.ts';
@@ -148,7 +149,7 @@ export interface AcpAdapterConfig {
   /** Registry harness id. */
   id: string;
   /** Resolve the executable path or bare command name. */
-  resolveBin(): string;
+  resolveBin(env?: Record<string, string | undefined>): string;
   /** Arguments passed to the executable to launch its ACP stdio server. */
   spawnArgs: readonly string[];
   /**
@@ -1010,6 +1011,7 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
   return {
     id: config.id,
     resumeTier: 'native-token',
+    installed: (env = process.env) => findExecutableOnPath(config.resolveBin(env), env) !== undefined,
     preflight,
     lintStep,
     resumeCommand: (ref: HarnessSessionRef) => config.resumeCommand(ref),
