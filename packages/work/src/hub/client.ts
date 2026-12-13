@@ -23,6 +23,7 @@
  * policy later, and oauth-kind token refresh stays inside owenloop.
  */
 import { createHash } from 'node:crypto';
+import { parseRetryAfterHeaderMs } from '../../../../src/rate-limit-backoff.ts';
 import { HubError } from './types.ts';
 import { parseEnrollmentRosterResponse } from '../../../../src/crypto/index.ts';
 import type {
@@ -163,13 +164,7 @@ export function createHubClient(opts: HubClientOptions): HubClient {
   }
 
   function retryAfterMs(res: Response): number | undefined {
-    const raw = res.headers.get('retry-after')?.trim();
-    if (!raw) return undefined;
-    const seconds = Number(raw);
-    if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds * 1_000);
-    const at = Date.parse(raw);
-    if (!Number.isFinite(at)) return undefined;
-    return Math.max(0, at - Date.now());
+    return parseRetryAfterHeaderMs(res.headers.get('retry-after'));
   }
 
   async function parse<T>(res: Response): Promise<T> {

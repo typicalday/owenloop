@@ -87,6 +87,7 @@ import {
 import { DEFAULT_WORK_DIR_TTL_MS, sweepWorkDirs as sweepWorkDirsImpl } from '../agent/workdir.ts';
 import { withHubRosterSyncTimeout } from '../settings/hub-roster-cache.ts';
 import { withHubCallTimeout } from '../hub/deadline.ts';
+import { computeRateLimitBackoffMs } from '../../../../src/rate-limit-backoff.ts';
 import { sessionsPath } from '../harness/session-store.ts';
 import { checkHost, type HostFault } from './host-preflight.ts';
 import { formatBytes, type DiskSpace } from './disk-floor.ts';
@@ -108,6 +109,8 @@ export interface ShiftLoopOptions {
   now: () => number;
   /** Injected monotonic clock for elapsed-time decisions. Default `performance.now`. */
   monotonicNow?: () => number;
+  /** Random source in [0, 1) for rate-limit backoff jitter. Default `Math.random`. */
+  random?: () => number;
   /** stdout sink (one line per call; newline appended). */
   out: (line: string) => void;
   /** stderr sink (one line per call; newline appended). */
@@ -904,6 +907,9 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
   let lowDiskReported = false;
   /** Earliest server-approved time for the next polling iteration. */
   let backoffUntil = Number.NEGATIVE_INFINITY;
+  /** Consecutive HTTP 429 streak for exponential backoff; reset on any successful hub call. */
+  let rateLimitStreak = 0;
+  const SHIFT_RATE_LIMIT_BACKOFF_CAP_MS = 300_000;
   /**
    * Consecutive hub polls that failed for a reason the hub did not sanction.
    *
@@ -1001,7 +1007,14 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 
   function noteServerBackoff(error: unknown): boolean {
     if (!(error instanceof HubError) || error.status !== 429) return false;
-    const delay = error.retryAfterMs ?? opts.pollIntervalMs;
+    rateLimitStreak += 1;
+    const delay = computeRateLimitBackoffMs({
+      attempt: rateLimitStreak,
+      baseMs: opts.pollIntervalMs,
+      maxMs: SHIFT_RATE_LIMIT_BACKOFF_CAP_MS,
+      retryAfterMs: error.retryAfterMs,
+      random: opts.random,
+    });
     backoffUntil = Math.max(backoffUntil, monotonicNow() + delay);
     return true;
   }
@@ -1079,7 +1092,9 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
    */
   async function hubCall<T>(label: string, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
     try {
-      return await withHubCallTimeout(label, run, hubCallTimeoutMs);
+      const result = await withHubCallTimeout(label, run, hubCallTimeoutMs);
+      rateLimitStreak = 0;
+      return result;
     } finally {
       lastProgressMono = monotonicNow();
     }
@@ -2287,6 +2302,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     ) {
       try {
 	await withHubRosterSyncTimeout((signal) => opts.syncRosters!(signal), opts.rosterSyncTimeoutMs);
+	rateLimitStreak = 0;
       } catch (e) {
 	rateLimitedThisIteration = noteServerBackoff(e);
 	opts.err(`roster sync failed: ${errMsg(e)} (continuing)`);

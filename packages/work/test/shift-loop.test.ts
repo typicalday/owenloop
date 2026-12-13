@@ -206,6 +206,7 @@ function baseOpts(hub: HubClient, spawner: Spawner, extra: Partial<ShiftLoopOpti
     spawner,
     sleep: async () => {},
     now: () => 0,
+    random: () => 0,
     out: () => {},
     err: () => {},
     cacheDir,
@@ -4425,6 +4426,7 @@ test('#300: a hub-instructed Retry-After pause is not a stall', async () => {
   const events: ShiftEventRecord[] = [];
   const loop = createShiftLoop(baseOpts(hub, spawner, {
     monotonicNow: () => monotonic,
+    random: () => 0,
     pollIntervalMs: 5_000,
     hubCallTimeoutMs: 30_000,
     heartbeatIntervalMs: 0,
@@ -4609,4 +4611,38 @@ test('command-only Shift carries opt-in through wake, inbox and targeted polls',
   assert.equal(polls.length, 2);
   for (const req of polls) assert.equal((req as { serve_commands?: boolean }).serve_commands, true);
   assert.equal(spawns.length, 0);
+});
+
+test('consecutive 429 responses back off exponentially with positive jitter and reset after recovery', async () => {
+  let wakeCalls = 0;
+  const { hub } = mockHub({});
+  hub.presencePing = async () => ({ text: 'ok', ok: true, name: 'test', lastSeen: 0 });
+  hub.wake = async () => {
+    wakeCalls += 1;
+    if (wakeCalls <= 3) throw new HubError(429, 'rate limited', 'rate_limited', 2_000);
+    if (wakeCalls === 4) return { text: '', cursor: 1, changed: false };
+    throw new HubError(429, 'rate limited again', 'rate_limited', 2_000);
+  };
+  const { spawner } = fakeSpawner();
+  let monotonic = 0;
+  const sleeps: number[] = [];
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    monotonicNow: () => monotonic,
+    pollIntervalMs: 5_000,
+    presenceIntervalMs: 999_999,
+    random: () => 0.5,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      monotonic += ms;
+      if (sleeps.length >= 5) loop.stop();
+    },
+  }));
+
+  await loop.run();
+  // Attempt 1: base 5_000 + 0.5 * (0.2 * 5_000) = 5_500
+  // Attempt 2: exp 10_000 + 0.5 * (0.2 * 10_000) = 11_000
+  // Attempt 3: exp 20_000 + 0.5 * (0.2 * 20_000) = 22_000
+  // Attempt 4: success -> normal pollIntervalMs (5_000) and streak reset
+  // Attempt 5: 429 again -> back to attempt 1 (5_500)
+  assert.deepEqual(sleeps, [5_500, 11_000, 22_000, 5_000, 5_500]);
 });

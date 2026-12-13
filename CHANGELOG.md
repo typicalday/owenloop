@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.63](https://github.com/typicalday/owenloop/compare/v0.5.62...v0.5.63) (2026-12-12)
+
+
+### Features
+
+* **work,mcp:** add exponential backoff with jitter on HTTP 429 ([#446](https://github.com/typicalday/owenloop/issues/446)) ([edbeab9](https://github.com/typicalday/owenloop/commit/edbeab941d0d687426354cbd5faa2089e2e4a25d))
+
 ## [0.5.62](https://github.com/typicalday/owenloop/compare/v0.5.61...v0.5.62) (2026-12-11)
 
 
