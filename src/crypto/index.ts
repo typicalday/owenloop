@@ -241,10 +241,13 @@ export type {
 // ---- operator trust operations & hub enrollment sync ----
 export {
   addAllowedSigner,
+  decodeEnrollmentRosterBody,
   inspectLocalTrustState,
   loadGrantPayloadInput,
   loadPublicKeyInput,
+  normalizeDsseEnvelope,
   parseEffectiveFrom,
+  parseEnrollmentRosterResponse,
   parseTrustPreset,
   probeSshKeygenY,
   syncVerifiedEnrollments,

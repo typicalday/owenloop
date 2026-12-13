@@ -34,7 +34,7 @@ This creates:
 - `~/.owenloop/org-root.pub` — safe to share; pin this file on every teammate laptop and worker host.
 - `~/.owenloop/org-root` — **keep secret**. After minting your initial admin grant below, store this private key in your vault/password manager (e.g. Automic Vault via `av save --stdin OWENLOOP_ORG_ROOT_KEY_PRODUCTION`) and remove the plaintext `~/.owenloop/org-root` file from disk.
 
-*(When you later need to sign a grant or revocation with a vaulted key, pass it over an anonymous file descriptor using `--signing-key-fd 3`, e.g. `av inject --mode=fd +OWENLOOP_ORG_ROOT_KEY_PRODUCTION:3 -- owenloop trust grant --signing-key-fd 3 ...`.)*
+*(When you later need to sign a grant or revocation with a vaulted key, pass it over an anonymous file descriptor using `--signing-key-fd 3`, e.g. `av inject --mode=fd +OWENLOOP_ORG_ROOT_KEY_PRODUCTION:3 -- owenloop trust grant --signing-key-fd 3 ...`. Note: `ssh-keygen -Y` requires a file path, so the CLI stages the key inside a `0700` temp directory with `0600` permissions strictly for the signing step, zeroes and removes it immediately afterward before any disk output or `--relay` network I/O, and cleans it up on `SIGINT`/`SIGTERM`.)*
 
 ### 2. Set up your own machine & export your human public key
 ```sh
@@ -105,9 +105,9 @@ Browser signing lets authors click **"Publish signed"** inside the Hub web workf
 1. Open **Settings → Signing & Trust** (`/settings/signing`) in the Hub Console and click **Enroll this browser**.
    - Your browser generates a non-extractable Ed25519 key in IndexedDB and binds it locally to Touch ID / Windows Hello / passkey verification.
 2. Select an enrolled voucher (such as yourself or an org admin) and copy the generated `owenloop trust grant --payload -` command.
-3. The voucher signs and relays the grant from their CLI:
+3. The voucher reviews the printed grant summary (principal, keyid, scope, delegation, validFrom) and confirms signing with `--yes` from their CLI:
    ```sh
-   echo '<payload-json>' | owenloop trust grant --payload - --signing-key <key-path> --relay --hub https://api.owenloop.com
+   echo '<payload-json>' | owenloop trust grant --payload - --yes --signing-key <key-path> --relay --hub https://api.owenloop.com
    ```
    *(Or omit `--relay` with `--output -` and paste the signed DSSE JSON into the **Relay a signed grant or revocation** box on `/settings/signing`.)*
 4. Refresh `/settings/signing` — the browser key badge updates to **Enrolled**.
@@ -141,7 +141,7 @@ owenloop trust revoke \
   --effective-from 2026-12-13T00:00:00Z \
   --relay --hub https://api.owenloop.com
 ```
-- `--effective-from` accepts either ISO-8601 timestamps or epoch milliseconds. Backdating it invalidates artifacts produced after that cut-off.
+- `--effective-from` accepts epoch milliseconds, `YYYY-MM-DD` (interpreted as UTC midnight), or an ISO-8601 timestamp with an explicit timezone (such as `2026-12-13T00:00:00Z`). Backdating it invalidates artifacts produced after that cut-off.
 - Standing shifts pick up relayed revocations automatically on their next sync, or operators can pull immediately with `owenloop trust sync`.
 
 ---

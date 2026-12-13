@@ -95,6 +95,8 @@ export interface HostedOrderAdapterOptions {
   observationMs?: number;
   /** Locally selected v2 transport. Production uses the independent HTTPS reader. */
   referenceV2?: TrustedReferenceV2Reader;
+  /** Optional sink for sanitized `producer-proof-refused` diagnostics. */
+  onRefusalDetail?: (detail: string) => void;
 }
 
 export interface DefaultHostedOrderAdapterOptions {
@@ -435,8 +437,13 @@ export function createHostedOrderAdapter(options: HostedOrderAdapterOptions): {
 	  const bound = await bindTrustedReferenceV2({ response: v2,
 	    expected: { workflow: canonicalWorkflowId, run: expectedRunId, defDigest: ref.defDigest, step: order.step, key: order.key },
 	    step, declaredInputs: staticResult.declaredInputs, consumedVerifier, callsProducers: staticResult.callsProducers,
+	    signal,
 	    onRefusalDetail: (detail) => {
-	      process.stderr.write(`owenloop work: reference-v2-producer-proof-refused detail: ${detail}\n`);
+	      if (options.onRefusalDetail !== undefined) {
+	        options.onRefusalDetail(detail);
+	      } else {
+	        process.stderr.write(`owenloop work: reference-v2-producer-proof-refused detail: ${detail}\n`);
+	      }
 	    } });
 	  if (signal.aborted) return refused('claim-observation-expired');
 	  if (!bound.ok) return refused(`reference-v2-${bound.reason}`);

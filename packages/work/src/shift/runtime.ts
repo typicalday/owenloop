@@ -13,6 +13,7 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { createHubClient } from '../hub/client.ts';
+import { HubError } from '../hub/types.ts';
 import { resolveBearer } from '../credentials/resolve.ts';
 import { loadSettings } from '../settings/settings.ts';
 import { DEFAULT_HUB_ROSTER_SYNC_TIMEOUT_MS, syncHubRosterCache, withHubRosterSyncTimeout } from '../settings/hub-roster-cache.ts';
@@ -690,25 +691,38 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     let root;
     try {
       root = resolveOrgRoot(env);
-    } catch {
+    } catch (error) {
+      const message = `trust sync skipped: unreadable org-root.pub (${errMsg(error)})`;
+      process.stderr.write(`${roleLabel}: ${message}\n`);
+      consumeEvent(stamp({ type: 'hub-error', op: 'roster_sync', message }));
       return;
     }
     if (root.kind === 'absent') return;
     try {
       const envelopes = await hub.listEnrollments(signal);
-      const synced = await syncVerifiedEnrollments({ env, envelopes });
+      const synced = await syncVerifiedEnrollments({ env, envelopes, signal });
       if (synced.grantsWritten.length > 0 || synced.revocationsWritten.length > 0) {
         process.stderr.write(
           `${roleLabel}: trust sync: verified ${synced.grantsWritten.length} grant(s), ${synced.revocationsWritten.length} revocation(s) from ${origin}\n`,
         );
       }
+      for (const warning of synced.warnings) {
+        process.stderr.write(`${roleLabel}: trust sync warning: ${warning}\n`);
+        consumeEvent(stamp({ type: 'hub-error', op: 'roster_sync', message: `trust sync warning: ${warning}` }));
+      }
       for (const conflict of synced.conflicts) {
-        process.stderr.write(
-          `${roleLabel}: trust sync warning: ${conflict.reason} — run \`owenloop trust status\` to reconcile\n`,
-        );
+        const message = `trust sync conflict: ${conflict.reason} — run \`owenloop trust status\` to reconcile`;
+        process.stderr.write(`${roleLabel}: ${message}\n`);
+        consumeEvent(stamp({ type: 'hub-error', op: 'roster_sync', message }));
       }
     } catch (error) {
-      process.stderr.write(`${roleLabel}: trust sync failed: ${errMsg(error)} (continuing with local grants)\n`);
+      if (error instanceof HubError && error.status === 429) {
+        // Propagate 429 so the shift loop applies hub Retry-After backoff.
+        throw error;
+      }
+      const message = `trust sync failed: ${errMsg(error)} (continuing with local grants)`;
+      process.stderr.write(`${roleLabel}: ${message}\n`);
+      consumeEvent(stamp({ type: 'hub-error', op: 'roster_sync', message }));
     }
   };
 
@@ -798,8 +812,16 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     hubCallTimeoutMs: DEFAULT_HUB_CALL_TIMEOUT_MS,
     heartbeatIntervalMs: DEFAULT_HEARTBEAT_INTERVAL_MS,
     syncRosters: async (signal) => {
-      await syncHubRosterCache({ client: hub, env, origin, account, signal });
+      // Run trust sync independently of roster cache sync so a roster sync
+      // error never starves revocation updates.
+      let rosterErr: unknown;
+      try {
+        await syncHubRosterCache({ client: hub, env, origin, account, signal });
+      } catch (err) {
+        rosterErr = err;
+      }
       await syncHubTrustIfConfigured(signal);
+      if (rosterErr !== undefined) throw rosterErr;
     },
     computeServeCapabilities: (crews) => computeServeCapabilities({
       env,

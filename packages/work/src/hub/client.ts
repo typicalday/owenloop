@@ -24,6 +24,7 @@
  */
 import { createHash } from 'node:crypto';
 import { HubError } from './types.ts';
+import { parseEnrollmentRosterResponse } from '../../../../src/crypto/index.ts';
 import type {
   AnswerApprovalRequest,
   AnswerApprovalResponse,
@@ -289,20 +290,31 @@ export function createHubClient(opts: HubClientOptions): HubClient {
     whoami: (signal) => get<WhoamiResponse>('whoami', undefined, signal),
     getRosters: (signal) => get<GetRostersResponse>('rosters', undefined, signal),
     listEnrollments: async (signal) => {
-      const payload = await get<unknown>('enrollments', undefined, signal);
-      if (Array.isArray(payload)) return payload;
-      if (payload !== null && typeof payload === 'object') {
-        const obj = payload as Record<string, unknown>;
-        const rows = obj['enrollments'] ?? obj['envelopes'] ?? obj['entries'] ?? obj['items'];
-        if (Array.isArray(rows)) {
-          return rows.map((row) =>
-            row !== null && typeof row === 'object' && 'envelope' in (row as Record<string, unknown>)
-              ? (row as Record<string, unknown>)['envelope']
-              : row,
-          );
+      signal?.throwIfAborted();
+      const headers = await authHeaders();
+      signal?.throwIfAborted();
+      const res = await fetchImpl(`${base}/api/enrollments`, {
+        method: 'GET',
+        redirect: 'error',
+        headers,
+        ...(signal === undefined ? {} : { signal }),
+      });
+      if (!res.ok) {
+        const raw = await res.text();
+        let code: string | undefined;
+        let message = raw;
+        try {
+          const body = JSON.parse(raw) as { error?: string; message?: string };
+          if (body && typeof body === 'object') {
+            code = body.error;
+            message = body.message ?? raw;
+          }
+        } catch {
+          // keep raw
         }
+        throw new HubError(res.status, message, code, retryAfterMs(res));
       }
-      return [];
+      return parseEnrollmentRosterResponse(res);
     },
     listHarnessModels: () => get<ListHarnessModelsResponse>('harness_models'),
     // Cursor is an opaque non-negative integer; omit it entirely to bootstrap

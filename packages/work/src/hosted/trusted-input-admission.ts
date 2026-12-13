@@ -76,6 +76,8 @@ export function createTrustedInputV2Admission(args: {
   now?: () => number;
   /** An elapsed clock across remote awaits. */
   elapsedNow?: () => number;
+  /** Optional sink for sanitized `producer-proof-refused` diagnostics. */
+  onRefusalDetail?: (detail: string) => void;
 }): { observe(privateOrder: OrderPacket, signal?: AbortSignal): Promise<TrustedInputAdmission> } {
   const now = args.now ?? Date.now;
   const elapsedNow = args.elapsedNow ?? (() => performance.now());
@@ -159,14 +161,23 @@ export function createTrustedInputV2Admission(args: {
       : privateOrder.worker !== undefined && privateOrder.worker !== 'agent')) {
       return refused('private-order-worker-mismatch');
     }
+    let loggedRefusal = false;
+    const reportRefusal = (detail: string): void => {
+      if (loggedRefusal || signal?.aborted) return;
+      loggedRefusal = true;
+      if (args.onRefusalDetail !== undefined) {
+        args.onRefusalDetail(detail);
+      } else {
+        process.stderr.write(`owenloop work: producer-proof-refused detail: ${detail}\n`);
+      }
+    };
     const bind = (observed: TrustedReferenceV2) => bindTrustedReferenceV2({ response: observed,
       expected: { workflow: direct.workflow, run: args.expected.run,
 	defDigest: direct.defDigest, step: privateOrder.step, key: privateOrder.key },
       step: step.step, declaredInputs: step.declaredInputs,
       consumedVerifier: args.consumedVerifier, callsProducers: step.callsProducers,
-      onRefusalDetail: (detail) => {
-        process.stderr.write(`owenloop work: producer-proof-refused detail: ${detail}\n`);
-      } });
+      signal,
+      onRefusalDetail: reportRefusal });
     let bound = await bind(response);
     signal?.throwIfAborted();
     if (!bound.ok) return refused(bound.reason);

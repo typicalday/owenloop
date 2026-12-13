@@ -998,7 +998,7 @@ owenloop trust grant (
     [--preset human-admin|human-author|machine-worker]
     [--pools a,b|*] [--labels a,b|*] [--namespaces a,b|*]
     [--delegate no|<n>|unbounded]
-  | --payload <file|->
+  | --payload <file|-> --yes
 ) [--signing-key <path> | --signing-key-fd <n>] [--output <file|->] [--relay [--hub <url>]]
 owenloop trust revoke --key <SHA256:…> --principal <kind>:<id> \
   [--reason <text>] [--effective-from <epochMs|ISO-8601>] \
@@ -1020,16 +1020,18 @@ owenloop trust allow-signer --key <pubkey-path|line|-> --principal <name>
   fingerprint from `PrincipalKeyManager` without touching private key bytes.
 - `trust grant` accepts either `--key` (a `.pub` file, inline `ssh-ed25519 ...`
   line, or `-` for stdin) + `--principal` (optionally with `--preset
-  human-admin|human-author|machine-worker`), OR `--payload <file|->` to sign a
-  canonical unsigned grant JSON built by the Hub Console's `/settings/signing`
-  flow. `--signing-key-fd <n>` reads the signing key from an open file
-  descriptor (e.g., vault FD injection) without leaving key material on disk.
-  Pass `--output -` to emit the signed envelope on stdout, and `--relay` to
+  human-admin|human-author|machine-worker`), OR `--payload <file|-> --yes` to
+  inspect and confirm signing a canonical unsigned grant JSON built by the Hub
+  Console's `/settings/signing` flow (omit `--yes` first to preview the parsed
+  grant summary without signing). `--signing-key-fd <n>` reads the signing key
+  from an open file descriptor into a temporary `0600` file strictly for
+  signing and zeroes/removes it before disk output or `--relay` I/O. Pass
+  `--output -` to emit the signed envelope on stdout, and `--relay` to
   immediately POST the envelope to `/api/enrollments`.
 - `trust revoke` signs a `RevocationRecord` for the `SHA256:…` key in `--key`.
-  `--effective-from` accepts either epoch milliseconds or an ISO-8601 timestamp
-  (e.g., `2026-12-13T00:00:00Z`). Supports `--signing-key-fd`, `--output -`,
-  and `--relay`.
+  `--effective-from` accepts epoch milliseconds, `YYYY-MM-DD` (UTC midnight),
+  or an ISO-8601 timestamp with explicit timezone (e.g., `2026-12-13T00:00:00Z`).
+  Supports `--signing-key-fd`, `--output -`, and `--relay`.
 - `trust relay` validates a local `.grant.dsse` or `.revocation.dsse` file and
   POSTs it to `/api/enrollments`.
 - `trust sync` pulls `/api/enrollments`, cryptographically verifies each grant

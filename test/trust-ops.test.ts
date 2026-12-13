@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -16,17 +16,23 @@ import {
   dsseSignEnrollmentGrant,
   dsseSignRevocation,
   grantsDir,
+  inspectLocalTrustState,
   loadGrants,
   loadRevocations,
   orgRootPrivateKeyPath,
   orgRootPublicKeyPath,
   parseEffectiveFrom,
+  parseEnrollmentRosterResponse,
   parseTrustPreset,
   PrincipalKeyManager,
   probeSshKeygenY,
   publicKeyDescriptor,
+  revocationsDir,
   syncVerifiedEnrollments,
+  withPrivateKeyFromFd,
 } from '../src/crypto/index.ts';
+import { createHubClient } from '../packages/work/src/hub/client.ts';
+import { sanitizeRefusalDetail } from '../packages/work/src/hosted/trusted-input-binding.ts';
 import { run as runWorkJoin } from '../packages/work/src/roles/join.ts';
 
 const SKIP_SSH = !probeSshKeygenY() && 'host ssh-keygen lacks -Y support';
@@ -89,21 +95,32 @@ test('parseTrustPreset returns expected scopes and rejects unknown presets', () 
     delegation: { allowed: false },
   });
   assert.throws(() => parseTrustPreset('superuser'), /invalid --preset/);
+  assert.throws(() => parseTrustPreset('toString'), /invalid --preset/);
+  assert.throws(() => parseTrustPreset('__proto__'), /invalid --preset/);
 });
 
-test('parseEffectiveFrom accepts epoch ms and ISO-8601 timestamps and rejects garbage', () => {
+test('parseEffectiveFrom accepts epoch ms, YYYY-MM-DD (UTC), and explicit-timezone ISO-8601; rejects rollover and timezone-less datetimes', () => {
   assert.equal(parseEffectiveFrom('1797000000000'), 1797000000000);
+  assert.equal(parseEffectiveFrom('2026-12-13'), Date.UTC(2026, 11, 13, 0, 0, 0));
   assert.equal(parseEffectiveFrom('2026-12-13T00:00:00Z'), Date.parse('2026-12-13T00:00:00Z'));
+  assert.equal(parseEffectiveFrom('2026-12-13T05:00:00+05:00'), Date.UTC(2026, 11, 13, 0, 0, 0));
+  assert.throws(() => parseEffectiveFrom('2026-02-30'), /calendar date does not exist/);
+  assert.throws(() => parseEffectiveFrom('2026-02-29T00:00:00Z'), /calendar date does not exist/);
+  assert.throws(() => parseEffectiveFrom('2026-12-13T00:00:00'), /explicit timezone/);
   assert.throws(() => parseEffectiveFrom('not-a-date'), /invalid --effective-from/);
   assert.throws(() => parseEffectiveFrom('-5'), /invalid --effective-from/);
 });
 
-test('trust allow-signer adds and deduplicates entries in allowed_signers', { skip: SKIP_SSH }, () => {
+test('trust allow-signer adds and deduplicates entries and rejects OpenSSH wildcard/comment injection', { skip: SKIP_SSH }, () => {
   const { root, config, cleanup } = makeTempConfig();
   try {
     const key = genEd25519Key(root, 'pub1');
     const env = { HOME: config, OWENLOOP_CONFIG_DIR: config };
     const desc = publicKeyDescriptor(key.pubText);
+    assert.throws(() => addAllowedSigner(env, '*@typical.day', desc), /invalid --principal/);
+    assert.throws(() => addAllowedSigner(env, 'a,b', desc), /invalid --principal/);
+    assert.throws(() => addAllowedSigner(env, '#comment', desc), /invalid --principal/);
+    assert.throws(() => addAllowedSigner(env, 'user?name', desc), /invalid --principal/);
     const first = addAllowedSigner(env, 'alex@typical.day', desc);
     assert.equal(first.status, 'added');
     assert.equal(first.keyid, key.keyid);
@@ -140,7 +157,7 @@ test('trust init, status, grant (--preset, inline --key, --payload), revoke (ISO
     assert.equal(grantJson.keyid, teammate.keyid);
     assert.equal(existsSync(grantJson.path), true);
 
-    // Grant from Console-style unsigned --payload file with --output -
+    // Grant from Console-style unsigned --payload requires --yes and rejects conflicting flags
     const browserKey = genEd25519Key(root, 'browser');
     const unsignedPayload = buildEnrollmentGrant({
       newKey: publicKeyDescriptor(browserKey.pubText),
@@ -151,9 +168,30 @@ test('trust init, status, grant (--preset, inline --key, --payload), revoke (ISO
     });
     const payloadPath = join(root, 'browser-grant-payload.json');
     writeFileSync(payloadPath, JSON.stringify(unsignedPayload));
+
+    const conflictPayloadRes = await run(
+      'trust', 'grant',
+      '--payload', payloadPath,
+      '--preset', 'human-admin',
+      '--yes',
+    );
+    assert.notEqual(conflictPayloadRes.code, 0);
+    assert.match(conflictPayloadRes.err, /cannot be combined/);
+
+    const noConfirmRes = await run(
+      'trust', 'grant',
+      '--payload', payloadPath,
+      '--signing-key', teammate.privPath,
+      '--output', '-',
+    );
+    assert.notEqual(noConfirmRes.code, 0);
+    assert.match(noConfirmRes.err, /Grant payload to sign:/);
+    assert.match(noConfirmRes.err, /re-run with --yes/);
+
     const browserGrantRes = await run(
       'trust', 'grant',
       '--payload', payloadPath,
+      '--yes',
       '--signing-key', teammate.privPath,
       '--output', '-',
     );
@@ -331,4 +369,188 @@ test('work join provisions machine:local signing key and prints admin enrollment
   } finally {
     cleanup();
   }
+});
+
+test('syncVerifiedEnrollments resists batch poisoning (intra-relay duplicates, root-subject, forged revocation) and supports multiple verified revocations', { skip: SKIP_SSH }, async () => {
+  const { root, config, cleanup } = makeTempConfig();
+  try {
+    const env = { HOME: config, OWENLOOP_CONFIG_DIR: config };
+    const { run } = makeCliRunner(config);
+    assert.equal((await run('trust', 'init')).code, 0);
+    const rootPriv = orgRootPrivateKeyPath(env);
+    const rootPubText = readFileSync(orgRootPublicKeyPath(env), 'utf8').trim();
+    const rootPubId = publicKeyDescriptor(rootPubText).keyid;
+
+    const validHuman = genEd25519Key(root, 'human-a');
+    const validMachine = genEd25519Key(root, 'machine-a');
+    const rogue = genEd25519Key(root, 'rogue-a');
+
+    const rootSigner = createSshSigner({ namespace: DSSE_SSH_NAMESPACE, signKeyPath: rootPriv });
+    const humanSigner = createSshSigner({ namespace: DSSE_SSH_NAMESPACE, signKeyPath: validHuman.privPath });
+    const rogueSigner = createSshSigner({ namespace: DSSE_SSH_NAMESPACE, signKeyPath: rogue.privPath });
+    try {
+      const humanGrant = (await dsseSignEnrollmentGrant(
+        Buffer.from(canonicalValueBytes(buildEnrollmentGrant({
+          newKey: publicKeyDescriptor(validHuman.pubText),
+          principal: { kind: 'human', id: 'user_a' },
+          scope: parseTrustPreset('human-admin'),
+          grantedBy: rootPubId,
+          validFrom: Date.now() - 10_000,
+        }))),
+        rootSigner,
+      )).envelope;
+
+      const machineGrant = (await dsseSignEnrollmentGrant(
+        Buffer.from(canonicalValueBytes(buildEnrollmentGrant({
+          newKey: publicKeyDescriptor(validMachine.pubText),
+          principal: { kind: 'machine', id: 'local' },
+          scope: parseTrustPreset('machine-worker'),
+          grantedBy: validHuman.keyid,
+          validFrom: Date.now() - 5_000,
+        }))),
+        humanSigner,
+      )).envelope;
+
+      // Poison 1: unsigned/rogue envelope naming org-root as subject
+      const rootSubjectPoison = (await dsseSignEnrollmentGrant(
+        Buffer.from(canonicalValueBytes(buildEnrollmentGrant({
+          newKey: publicKeyDescriptor(rootPubText),
+          principal: { kind: 'human', id: 'evil' },
+          scope: parseTrustPreset('human-admin'),
+          grantedBy: rogue.keyid,
+          validFrom: Date.now() - 1_000,
+        }))),
+        rogueSigner,
+      )).envelope;
+
+      // Poison 2: forged revocation targeting validHuman
+      const forgedRev = (await dsseSignRevocation(
+        Buffer.from(canonicalValueBytes({
+          revokedKey: validHuman.keyid,
+          principal: { kind: 'human' as const, id: 'user_a' },
+          revokedBy: rogue.keyid,
+          issuedAt: Date.now(),
+          effectiveFrom: Date.now() - 1_000,
+          backdated: true,
+        })),
+        rogueSigner,
+      )).envelope;
+
+      // Valid delegate revocation + later backdated org-root revocation for same key
+      const validRev1 = (await dsseSignRevocation(
+        Buffer.from(canonicalValueBytes({
+          revokedKey: validMachine.keyid,
+          principal: { kind: 'machine' as const, id: 'local' },
+          revokedBy: validHuman.keyid,
+          issuedAt: Date.now(),
+          effectiveFrom: Date.now() + 60_000,
+          backdated: false,
+        })),
+        humanSigner,
+      )).envelope;
+
+      const validRev2Backdated = (await dsseSignRevocation(
+        Buffer.from(canonicalValueBytes({
+          revokedKey: validMachine.keyid,
+          principal: { kind: 'machine' as const, id: 'local' },
+          revokedBy: rootPubId,
+          issuedAt: Date.now(),
+          effectiveFrom: Date.now() - 1_000,
+          backdated: true,
+        })),
+        rootSigner,
+      )).envelope;
+
+      // Sync batch containing intra-relay duplicates, root-subject poison,
+      // forged revocation, and multi-hop grants (child listed before parent!)
+      const res = await syncVerifiedEnrollments({
+        env,
+        envelopes: [
+          machineGrant,
+          humanGrant,
+          humanGrant, // duplicate
+          rootSubjectPoison,
+          forgedRev,
+          validRev1,
+          validRev2Backdated,
+        ],
+      });
+      assert.equal(res.synced, true);
+      assert.equal(res.grantsWritten.length, 2);
+      assert.equal(res.revocationsWritten.length, 2);
+      assert.equal(res.conflicts.length, 0);
+      assert.ok(res.skipped >= 2);
+      assert.ok(res.warnings.length >= 1);
+      assert.equal(loadGrants(env).length, 2);
+      assert.equal(loadRevocations(env).length, 2);
+
+      // Forged local revocation must be classified invalid by inspectLocalTrustState (not valid)
+      writeFileSync(join(revocationsDir(env), 'forged.revocation.dsse'), JSON.stringify(forgedRev));
+      const inspected = await inspectLocalTrustState({ env });
+      const forgedSummary = inspected.revocations.find((r) => r.file.endsWith('forged.revocation.dsse'));
+      assert.ok(forgedSummary);
+      assert.equal(forgedSummary.status, 'invalid');
+    } finally {
+      rootSigner.dispose();
+      humanSigner.dispose();
+      rogueSigner.dispose();
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test('HubClient.listEnrollments unwraps { envelope } top-level arrays and rejects paginated/206/ambiguous responses', async () => {
+  const clientOk = createHubClient({
+    origin: 'https://hub.example.test',
+    getToken: async () => 'tok',
+    fetchImpl: async () =>
+      new Response(JSON.stringify([{ envelope: { payloadType: 'a', payload: 'b', signatures: [] } }]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  const rows = await clientOk.listEnrollments!();
+  assert.deepEqual(rows, [{ payloadType: 'a', payload: 'b', signatures: [] }]);
+
+  const clientPaginated = createHubClient({
+    origin: 'https://hub.example.test',
+    getToken: async () => 'tok',
+    fetchImpl: async () =>
+      new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'content-type': 'application/json', link: '<https://hub.example.test/next>; rel="next"' },
+      }),
+  });
+  await assert.rejects(() => clientPaginated.listEnrollments!(), /unpaginated roster response/);
+
+  const partial = new Response(JSON.stringify([]), { status: 206 });
+  await assert.rejects(() => parseEnrollmentRosterResponse(partial), /unpaginated roster response/);
+});
+
+test('withPrivateKeyFromFd stages key 0600, cleans up temp dir after callback, and closes fd', async () => {
+  const { root, cleanup } = makeTempConfig();
+  try {
+    const key = genEd25519Key(root, 'fd-key');
+    const fd = openSync(key.privPath, 'r');
+    let observedPath = '';
+    const res = await withPrivateKeyFromFd(fd, async (tempKeyPath) => {
+      observedPath = tempKeyPath;
+      assert.equal(existsSync(tempKeyPath), true);
+      return readFileSync(tempKeyPath, 'utf8').length;
+    });
+    assert.ok(res > 0);
+    assert.equal(existsSync(observedPath), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test('sanitizeRefusalDetail strips ANSI escapes, escapes CR/LF and control chars, and caps length', () => {
+  const malicious = '\u001b[31mFAKE\u001b[0m\r\ninjected line\x07' + 'a'.repeat(400);
+  const clean = sanitizeRefusalDetail(malicious);
+  assert.doesNotMatch(clean, /\u001b/);
+  assert.doesNotMatch(clean, /[\r\n\x07]/);
+  assert.match(clean, /FAKE\\r\\ninjected line\\x07/);
+  assert.ok(clean.length <= 241);
 });

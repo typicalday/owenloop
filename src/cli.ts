@@ -36,7 +36,7 @@
 import { antigravityDetected, inspectAntigravityPlugin, installAntigravityPlugin } from './antigravity-plugin.ts';
 import { verifyInvocationDefinition } from './store/def-source.ts';
 import { withWorkflowSnapshotStoreGuard } from './store/snapshot-guard.ts';
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -108,12 +108,16 @@ import {
   inspectLocalTrustState,
   loadGrantPayloadInput,
   loadPublicKeyInput,
+  normalizeDsseEnvelope,
   parseEffectiveFrom,
+  parseEnrollmentRosterResponse,
   parseTrustPreset,
   syncVerifiedEnrollments,
   withPrivateKeyFromFd,
   writeTrustFileAtomic,
 } from './crypto/trust-ops.ts';
+import { inspectEnrollmentChain } from './crypto/chain.ts';
+import { enrollmentGrantSchema, revocationSchema } from './schemas/index.ts';
 import { assertEd25519PubText, createSshSigner, SshSignerError } from './crypto/ssh.ts';
 import { publicKeyDescriptor } from './crypto/keys.ts';
 import { DEFAULT_MACHINE_SCOPE, buildEnrollmentGrant } from './crypto/enrollment.ts';
@@ -135,6 +139,7 @@ import {
   revocationsDir,
   assertNoStrandedLegacyGrants,
   grantsDir,
+  StrandedLegacyGrantsError,
 } from './crypto/org-root.ts';
 import { runMcpCommand } from './mcp/serve.ts';
 import type { LineStream } from './mcp/server.ts';
@@ -445,6 +450,7 @@ const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   'unsigned',
   'verbose',
   'yes',
+  'relay',
 ]);
 
 function parseArgs(argv: string[]): Args {
@@ -1214,7 +1220,7 @@ const TRUST_USAGE =
   'usage: owenloop trust init [--force] | ' +
   'owenloop trust status [--hub <url>] | ' +
   'owenloop trust export [human|machine|agent] [--hub <url>] [--id <principalId>] | ' +
-  'owenloop trust grant (--key <pubkey-path|line|-> --principal <human|machine|agent>:<id> [--preset human-admin|human-author|machine-worker] [--pools a,b|*] [--labels a,b|*] [--namespaces a,b|*] [--delegate no|<n>|unbounded] | --payload <file|->) [--signing-key <path> | --signing-key-fd <n>] [--output <file|->] [--relay [--hub <url>]] | ' +
+  'owenloop trust grant (--key <pubkey-path|line|-> --principal <human|machine|agent>:<id> [--preset human-admin|human-author|machine-worker] [--pools a,b|*] [--labels a,b|*] [--namespaces a,b|*] [--delegate no|<n>|unbounded] | --payload <file|-> --yes) [--signing-key <path> | --signing-key-fd <n>] [--output <file|->] [--relay [--hub <url>]] | ' +
   'owenloop trust revoke --key <SHA256:…> --principal <kind>:<id> [--reason <text>] [--effective-from <epochMs|ISO-8601>] [--signing-key <path> | --signing-key-fd <n>] [--output <file|->] [--relay [--hub <url>]] | ' +
   'owenloop trust relay <file.dsse> [--hub <url>] | ' +
   'owenloop trust sync [--hub <url>] [--as <slot>] | ' +
@@ -1234,12 +1240,20 @@ function trustOptionalOption(args: Args, key: string): string | undefined {
   return value;
 }
 
+function hasControlOrWhitespace(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return /\s/.test(value);
+}
+
 function parseTrustPrincipal(raw: string): PrincipalReference {
   const match = /^(human|machine|agent):(.+)$/.exec(raw);
   const kind = match?.[1];
   const id = match?.[2];
-  if (kind === undefined || id === undefined || id === '') {
-    throw new CliError(`invalid --principal '${raw}': expected human|machine|agent:<id> (${TRUST_USAGE})`);
+  if (kind === undefined || id === undefined || id === '' || hasControlOrWhitespace(id)) {
+    throw new CliError(`invalid --principal '${raw}': expected human|machine|agent:<id> without whitespace or control characters (${TRUST_USAGE})`);
   }
   return { kind: kind as PrincipalReference['kind'], id };
 }
@@ -1288,21 +1302,12 @@ function assertTrustPath(path: string, label: string): void {
   }
 }
 
-function writeTrustEnvelope(path: string, envelope: unknown): void {
-  const parent = dirname(path);
-  mkdirRefusingSymlink(parent);
+function writeTrustEnvelope(path: string, envelope: unknown, env?: Record<string, string | undefined>): void {
   assertTrustPath(path, 'output');
-  let tempDir: string | undefined;
   try {
-    tempDir = mkdtempSync(join(parent, '.owenloop-trust-'));
-    chmodSync(tempDir, 0o700);
-    const temp = join(tempDir, basename(path));
-    writeFileSync(temp, canonicalJsonBytes(envelope), { mode: 0o644, flag: 'wx' });
-    renameSync(temp, path);
+    writeTrustFileAtomic(path, canonicalJsonBytes(envelope), 0o644, env);
   } catch (error) {
     throw new CliError(`owenloop trust: cannot write '${path}': ${(error as Error).message}`);
-  } finally {
-    if (tempDir !== undefined) rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
@@ -1312,12 +1317,26 @@ function publicKeyForSigningPath(path: string): string {
   if (stat.isSymbolicLink()) throw new CliError(`owenloop trust: signing key '${path}' is a symlink`);
   if (!stat.isFile()) throw new CliError(`owenloop trust: signing key '${path}' is not a regular file`);
 
+  // Peek only the first 64 bytes so private key material is never loaded into a
+  // JS string; only read the file as UTF-8 when it is clearly a public key.
+  let looksPublic = false;
+  const peekBuf = Buffer.alloc(64);
   try {
-    const text = readFileSync(path, 'utf8');
-    const first = text.split(/\r?\n/).find((line) => line.trim() !== '')?.trim() ?? '';
-    if (/^(ssh-|ecdsa-|sk-)/.test(first)) return text;
+    const fd = openSync(path, 'r');
+    try {
+      const n = readSync(fd, peekBuf, 0, peekBuf.length, 0);
+      const head = peekBuf.subarray(0, n).toString('utf8').trimStart();
+      looksPublic = /^(ssh-|ecdsa-|sk-)/.test(head);
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     // ssh-keygen below supplies the stable failure classification.
+  } finally {
+    peekBuf.fill(0);
+  }
+  if (looksPublic) {
+    return readFileSync(path, 'utf8');
   }
   const result = spawnSync('ssh-keygen', ['-y', '-f', path], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   if (result.error !== undefined || result.status !== 0 || typeof result.stdout !== 'string') {
@@ -1444,39 +1463,71 @@ async function relayEnvelopeToHub(
   }
   const { res, cred: used } = await authedPost(io, origin, slot, cred, '/api/enrollments', { envelope });
   if (res.status === 409) {
-    return { hub: origin, status: 'already-present' };
+    let conflictCode: string | undefined;
+    let conflictMessage: string | undefined;
+    try {
+      const parsed = (await res.json()) as { error?: string; message?: string };
+      if (parsed && typeof parsed === 'object') {
+        conflictCode = typeof parsed.error === 'string' ? parsed.error : undefined;
+        conflictMessage = typeof parsed.message === 'string' ? parsed.message : undefined;
+      }
+    } catch {
+      // non-JSON 409 body
+    }
+    if (conflictCode === 'roster_duplicate') {
+      // Verify whether the hub already holds the exact byte-identical canonical
+      // envelope before treating 409 as idempotent success.
+      try {
+        const targetBytes = normalizeDsseEnvelope(envelope).canonicalBytes;
+        const listed = await authedGet(io, origin, slot, used, '/api/enrollments');
+        if (listed.res.ok) {
+          const existing = await readEnrollmentEnvelopes(listed.res);
+          const hasIdentical = existing.some((entry) => {
+            try {
+              return normalizeDsseEnvelope(entry).canonicalBytes.equals(targetBytes);
+            } catch {
+              return false;
+            }
+          });
+          if (hasIdentical) {
+            return { hub: origin, status: 'already-present' };
+          }
+        }
+      } catch {
+        // Fall through to conflict error when we cannot confirm byte identity.
+      }
+    }
+    throw new CliError(
+      `owenloop trust relay: hub rejected envelope with HTTP 409 (${conflictCode ?? 'conflict'}${conflictMessage ? `: ${conflictMessage}` : ''}) — a different record for this key may already exist on ${origin}`,
+    );
   }
   assertAuthOk(res, used, origin);
   return { hub: origin, status: 'relayed' };
 }
 
-async function resolvePrincipalRefsForTrust(
-  io: CliIO,
+function resolvePrincipalRefsForTrustReadOnly(
+  keys: (Pick<PrincipalKeyManager, 'inspect'> & Partial<Pick<PrincipalKeyManager, 'listRefs'>>) | undefined,
   origin: string | undefined,
-): Promise<Array<{ origin: string; kind: 'human' | 'machine' | 'agent'; id: string }>> {
-  if (origin === undefined) return [];
+): Array<{ origin: string; kind: 'human' | 'machine' | 'agent'; id: string }> {
   const refs: Array<{ origin: string; kind: 'human' | 'machine' | 'agent'; id: string }> = [];
-  const humanCred = readCredential(io, origin, { principal: 'human' });
-  if (humanCred !== null) {
+  const seen = new Set<string>();
+  const add = (ref: { origin: string; kind: 'human' | 'machine' | 'agent'; id: string }): void => {
+    const k = `${ref.origin}\0${ref.kind}\0${ref.id}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    refs.push(ref);
+  };
+  if (keys !== undefined && typeof keys.listRefs === 'function') {
     try {
-      const verified = await verifyCredential(io, origin, { principal: 'human' }, humanCred);
-      refs.push({ origin, kind: 'human', id: verified.identity.actor.id });
+      for (const ref of keys.listRefs()) {
+        if (origin === undefined || ref.origin === origin) add(ref);
+      }
     } catch {
-      // offline or expired — still check machine key below
+      // ignore unreadable ref pointers
     }
   }
-  refs.push({ origin, kind: 'machine', id: 'local' });
-  const fileAccts = enumerateAgentAccounts(io, origin) ?? ['default'];
-  for (const acct of new Set(fileAccts)) {
-    const agentCred = readCredential(io, origin, { principal: 'agent', account: acct });
-    if (agentCred === null) continue;
-    try {
-      const verified = await verifyCredential(io, origin, { principal: 'agent', account: acct }, agentCred);
-      refs.push({ origin, kind: 'agent', id: verified.identity.actor.id });
-      break;
-    } catch {
-      // continue
-    }
+  if (origin !== undefined) {
+    add({ origin, kind: 'machine', id: 'local' });
   }
   return refs;
 }
@@ -1502,15 +1553,17 @@ async function dispatchTrust(io: CliIO, args: Args): Promise<number> {
       origin = undefined;
     }
     const keys = io.principalKeys ?? new PrincipalKeyManager({ env: io.env });
-    const principalRefs = await resolvePrincipalRefsForTrust(io, origin);
+    const principalRefs = resolvePrincipalRefsForTrustReadOnly(keys, origin);
     const local = await inspectLocalTrustState({ env: io.env, keys, principalRefs });
 
     io.err(`${local.sshKeygenSupported ? '✓' : '✗'} ssh-keygen -Y: ${local.sshKeygenSupported ? 'available' : 'unavailable (OpenSSH 8.2+ required)'}`);
     io.err(
-      `${local.orgRoot.present ? '✓' : '✗'} org root: ${
-        local.orgRoot.present
-          ? `${local.orgRoot.keyid ?? 'malformed'} (${local.orgRoot.path})`
-          : `absent at ${local.orgRoot.path} — run \`owenloop trust init\` (org admin) or copy your org's org-root.pub there`
+      `${local.orgRoot.state === 'present' ? '✓' : '✗'} org root: ${
+        local.orgRoot.state === 'present'
+          ? `${local.orgRoot.keyid ?? 'present'} (${local.orgRoot.path})`
+          : local.orgRoot.state === 'malformed'
+            ? `malformed at ${local.orgRoot.path} (${local.orgRoot.error ?? 'unreadable'})`
+            : `absent at ${local.orgRoot.path} — run \`owenloop trust init\` (org admin) or copy your org's org-root.pub there`
       }`,
     );
     if (local.orgRoot.privateKeyOnDisk) {
@@ -1520,7 +1573,10 @@ async function dispatchTrust(io: CliIO, args: Args): Promise<number> {
       io.err(`✗ legacy grants: ${local.strandedLegacyError}`);
     }
     const validGrants = local.grants.filter((g) => g.status === 'valid').length;
-    io.err(`  local grants (${local.grantsDir}): ${validGrants}/${local.grants.length} valid, ${local.revocations.length} revocation(s)`);
+    const validRevs = local.revocations.filter((r) => r.status === 'valid').length;
+    io.err(
+      `  local grants (${local.grantsDir}): ${validGrants}/${local.grants.length} valid, ${validRevs}/${local.revocations.length} valid revocation(s)`,
+    );
     if (local.duplicateKeyIds.length > 0) {
       io.err(`✗ duplicate conflicting local grants for: ${local.duplicateKeyIds.join(', ')}`);
     }
@@ -1617,12 +1673,21 @@ async function dispatchTrust(io: CliIO, args: Args): Promise<number> {
     let payloadType: string;
     try {
       envelope = JSON.parse(readFileSync(filePath, 'utf8'));
-      payloadType = decodeDsseEnvelope(envelope).payloadType;
+      const decoded = decodeDsseEnvelope(envelope);
+      payloadType = decoded.payloadType;
+      if (payloadType !== PAYLOAD_TYPE_ENROLLMENT_GRANT && payloadType !== PAYLOAD_TYPE_REVOCATION) {
+        throw new Error(`expected an enrollment-grant or revocation DSSE envelope, got '${payloadType}'`);
+      }
+      const inner: unknown = JSON.parse(decoded.payloadBytes.toString('utf8'));
+      const shape = validateValue(
+        payloadType === PAYLOAD_TYPE_ENROLLMENT_GRANT ? enrollmentGrantSchema : revocationSchema,
+        inner,
+      );
+      if (!shape.valid) {
+        throw new Error(`inner payload failed schema validation: ${summarizeIssues(shape.issues)}`);
+      }
     } catch (error) {
       throw new CliError(`owenloop trust relay: invalid DSSE file '${fileArg}': ${error instanceof Error ? error.message : String(error)}`);
-    }
-    if (payloadType !== PAYLOAD_TYPE_ENROLLMENT_GRANT && payloadType !== PAYLOAD_TYPE_REVOCATION) {
-      throw new CliError(`owenloop trust relay: expected an enrollment-grant or revocation DSSE envelope, got '${payloadType}'`);
     }
     const relayed = await relayEnvelopeToHub(io, args, envelope);
     print(io, { ok: true, path: filePath, payloadType, ...relayed });
@@ -1652,6 +1717,9 @@ async function dispatchTrust(io: CliIO, args: Args): Promise<number> {
     io.err(
       `✓ trust sync @ ${origin}: wrote ${result.grantsWritten.length} grant(s), ${result.revocationsWritten.length} revocation(s), ${result.unchanged} unchanged, ${result.skipped} skipped, ${result.conflicts.length} conflict(s)`,
     );
+    for (const warning of result.warnings) {
+      io.err(`! warning: ${warning}`);
+    }
     for (const conflict of result.conflicts) {
       io.err(`! conflict (${conflict.kind} ${conflict.keyid}): ${conflict.reason}`);
     }
@@ -1680,10 +1748,41 @@ async function dispatchTrust(io: CliIO, args: Args): Promise<number> {
     } | undefined;
 
     if (payloadOption !== undefined) {
+      const conflictingFlags = ['key', 'principal', 'preset', 'pools', 'labels', 'namespaces', 'delegate'].filter(
+        (opt) => trustOptionalOption(args, opt) !== undefined,
+      );
+      if (conflictingFlags.length > 0) {
+        throw new CliError(
+          `owenloop trust grant: --payload cannot be combined with ${conflictingFlags.map((f) => `--${f}`).join(', ')}`,
+        );
+      }
       try {
         preParsedPayload = loadGrantPayloadInput(payloadOption, io.cwd);
       } catch (error) {
         throw new CliError(`owenloop trust grant: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      const p = preParsedPayload;
+      const scopeSummary =
+        `pools=${Array.isArray(p.scope.pools) ? p.scope.pools.join(',') || '(none)' : p.scope.pools} ` +
+        `labels=${Array.isArray(p.scope.labels) ? p.scope.labels.join(',') || '(none)' : p.scope.labels} ` +
+        `namespaces=${Array.isArray(p.scope.namespaces) ? p.scope.namespaces.join(',') || '(none)' : p.scope.namespaces} ` +
+        `delegate=${p.scope.delegation.allowed ? String(p.scope.delegation.maxDepth) : 'no'}`;
+      io.err('Grant payload to sign:');
+      io.err(`  principal: ${p.principal.kind}:${p.principal.id}`);
+      io.err(`  newKey:    ${p.newKey.keyid}`);
+      io.err(`  grantedBy: ${p.grantedBy}`);
+      io.err(`  scope:     ${scopeSummary}`);
+      io.err(`  validFrom: ${new Date(p.validFrom).toISOString()} (${p.validFrom})`);
+      if (Math.abs(p.validFrom - nowMs()) > 5 * 60_000) {
+        io.err('! warning: --payload validFrom differs from local clock by more than 5 minutes');
+      }
+      if (p.scope.delegation.allowed && p.scope.delegation.maxDepth === 'unbounded') {
+        io.err('! warning: --payload grants UNBOUNDED delegation authority');
+      }
+      if (!flag(args, 'yes')) {
+        throw new CliError(
+          'owenloop trust grant: inspect the --payload summary above and re-run with --yes to confirm signing',
+        );
       }
     } else {
       const keyOption = trustRequiredOption(args, 'key');
@@ -1737,7 +1836,7 @@ async function dispatchTrust(io: CliIO, args: Args): Promise<number> {
       throw new CliError(`owenloop trust grant: ${error instanceof Error ? error.message : String(error)}`);
     }
 
-    return await withTrustSigningKey(io, signingPath, signingFd, async (signer) => {
+    const signedGrant = await withTrustSigningKey(io, signingPath, signingFd, async (signer) => {
       let record: EnrollmentGrantRecord;
       if (preParsedPayload !== undefined) {
         if (preParsedPayload.grantedBy !== signer.keyid) {
@@ -1765,27 +1864,47 @@ async function dispatchTrust(io: CliIO, args: Args): Promise<number> {
       const sshSigner = createSshSigner({ namespace: DSSE_SSH_NAMESPACE, signKeyPath: signer.path });
       try {
         const signed = await dsseSignEnrollmentGrant(Buffer.from(canonicalJsonBytes(record)), sshSigner);
-        let outputPath: string | undefined;
-        if (outputOption !== '-') {
-          outputPath = trustEnvelopeOutput(args, io.cwd, join(grantsDir(io.env), `${trustKeyHash(record.newKey.keyid)}.grant.dsse`));
-          writeTrustEnvelope(outputPath, signed.envelope);
-        }
-        const relayed = relayFlag ? await relayEnvelopeToHub(io, args, signed.envelope) : undefined;
-        print(io, {
-          ok: true,
-          ...(outputPath !== undefined ? { path: outputPath } : {}),
-          keyid: record.newKey.keyid,
-          grantedBy: signer.keyid,
-          principal: record.principal,
-          validFrom: record.validFrom,
-          ...(relayed !== undefined ? { relay: relayed } : {}),
-          ...(outputOption === '-' ? { envelope: signed.envelope } : {}),
-        });
+        return { record, signerKeyId: signer.keyid, envelope: signed.envelope };
       } finally {
         sshSigner.dispose();
       }
-      return 0;
     });
+
+    // Temp key material from --signing-key-fd is already wiped before disk/network I/O.
+    let outputPath: string | undefined;
+    if (outputOption !== '-') {
+      outputPath = trustEnvelopeOutput(args, io.cwd, join(grantsDir(io.env), `${trustKeyHash(signedGrant.record.newKey.keyid)}.grant.dsse`));
+      writeTrustEnvelope(outputPath, signedGrant.envelope, io.env);
+    }
+    let relayed: { hub: string; status: 'relayed' | 'already-present' } | undefined;
+    if (relayFlag) {
+      try {
+        relayed = await relayEnvelopeToHub(io, args, signedGrant.envelope);
+      } catch (error) {
+        if (outputOption === '-') {
+          print(io, {
+            ok: false,
+            keyid: signedGrant.record.newKey.keyid,
+            grantedBy: signedGrant.signerKeyId,
+            principal: signedGrant.record.principal,
+            validFrom: signedGrant.record.validFrom,
+            envelope: signedGrant.envelope,
+          });
+        }
+        throw error;
+      }
+    }
+    print(io, {
+      ok: true,
+      ...(outputPath !== undefined ? { path: outputPath } : {}),
+      keyid: signedGrant.record.newKey.keyid,
+      grantedBy: signedGrant.signerKeyId,
+      principal: signedGrant.record.principal,
+      validFrom: signedGrant.record.validFrom,
+      ...(relayed !== undefined ? { relay: relayed } : {}),
+      ...(outputOption === '-' ? { envelope: signedGrant.envelope } : {}),
+    });
+    return 0;
   }
 
   // sub === 'revoke'
@@ -1803,9 +1922,10 @@ async function dispatchTrust(io: CliIO, args: Args): Promise<number> {
       throw new CliError(`${error instanceof Error ? error.message : String(error)} (${TRUST_USAGE})`);
     }
   }
-  return await withTrustSigningKey(io, signingPath, signingFd, async (signer) => {
-    const issuedAt = nowMs();
-    const cut = effectiveFrom ?? issuedAt;
+  const issuedAt = nowMs();
+  const cut = effectiveFrom ?? issuedAt;
+  io.err(`  revoking ${revokedKey} (${principal.kind}:${principal.id}) effective from ${new Date(cut).toISOString()} (${cut})`);
+  const signedRevocation = await withTrustSigningKey(io, signingPath, signingFd, async (signer) => {
     const record: RevocationRecord = {
       revokedKey,
       principal,
@@ -1818,29 +1938,51 @@ async function dispatchTrust(io: CliIO, args: Args): Promise<number> {
     const sshSigner = createSshSigner({ namespace: DSSE_SSH_NAMESPACE, signKeyPath: signer.path });
     try {
       const signed = await dsseSignRevocation(Buffer.from(canonicalJsonBytes(record)), sshSigner);
-      let outputPath: string | undefined;
-      if (outputOption !== '-') {
-        outputPath = trustEnvelopeOutput(args, io.cwd, join(revocationsDir(io.env), `${trustKeyHash(revokedKey)}.revocation.dsse`));
-        writeTrustEnvelope(outputPath, signed.envelope);
-      }
-      const relayed = relayFlag ? await relayEnvelopeToHub(io, args, signed.envelope) : undefined;
-      print(io, {
-        ok: true,
-        ...(outputPath !== undefined ? { path: outputPath } : {}),
-        revokedKey,
-        revokedBy: signer.keyid,
-        principal,
-        issuedAt,
-        effectiveFrom: cut,
-        backdated: record.backdated,
-        ...(relayed !== undefined ? { relay: relayed } : {}),
-        ...(outputOption === '-' ? { envelope: signed.envelope } : {}),
-      });
+      return { record, signerKeyId: signer.keyid, envelope: signed.envelope };
     } finally {
       sshSigner.dispose();
     }
-    return 0;
   });
+
+  // Temp key material from --signing-key-fd is already wiped before disk/network I/O.
+  let outputPath: string | undefined;
+  if (outputOption !== '-') {
+    outputPath = trustEnvelopeOutput(args, io.cwd, join(revocationsDir(io.env), `${trustKeyHash(revokedKey)}.revocation.dsse`));
+    writeTrustEnvelope(outputPath, signedRevocation.envelope, io.env);
+  }
+  let relayed: { hub: string; status: 'relayed' | 'already-present' } | undefined;
+  if (relayFlag) {
+    try {
+      relayed = await relayEnvelopeToHub(io, args, signedRevocation.envelope);
+    } catch (error) {
+      if (outputOption === '-') {
+        print(io, {
+          ok: false,
+          revokedKey,
+          revokedBy: signedRevocation.signerKeyId,
+          principal,
+          issuedAt,
+          effectiveFrom: cut,
+          backdated: signedRevocation.record.backdated,
+          envelope: signedRevocation.envelope,
+        });
+      }
+      throw error;
+    }
+  }
+  print(io, {
+    ok: true,
+    ...(outputPath !== undefined ? { path: outputPath } : {}),
+    revokedKey,
+    revokedBy: signedRevocation.signerKeyId,
+    principal,
+    issuedAt,
+    effectiveFrom: cut,
+    backdated: signedRevocation.record.backdated,
+    ...(relayed !== undefined ? { relay: relayed } : {}),
+    ...(outputOption === '-' ? { envelope: signedRevocation.envelope } : {}),
+  });
+  return 0;
 }
 
 /** Default pack output: `<package-name>-<version>.wnlp` next to the source directory. */
@@ -1933,7 +2075,7 @@ ${' '.repeat(41)}dry-run or collect superseded content-addressed store objects
   trust status [--hub <url>]            inspect local org-root, signing keys, grants, and allowed_signers
   trust export [human|machine|agent] [--hub <url>] [--id <principalId>]
                                          print a principal's OpenSSH public key and SHA256 fingerprint
-  trust grant (--key <pubkey-path|line|-> --principal <kind>:<id> [--preset human-admin|human-author|machine-worker] [--pools a,b|*] [--labels a,b|*] [--namespaces a,b|*] [--delegate no|<n>|unbounded] | --payload <file|->) [--signing-key <path> | --signing-key-fd <n>] [--output <file|->] [--relay [--hub <url>]]
+  trust grant (--key <pubkey-path|line|-> --principal <kind>:<id> [--preset human-admin|human-author|machine-worker] [--pools a,b|*] [--labels a,b|*] [--namespaces a,b|*] [--delegate no|<n>|unbounded] | --payload <file|-> --yes) [--signing-key <path> | --signing-key-fd <n>] [--output <file|->] [--relay [--hub <url>]]
                                          mint (and optionally relay) a signed enrollment grant
   trust revoke --key <SHA256:…> --principal <kind>:<id> [--reason <text>] [--effective-from <epochMs|ISO-8601>] [--signing-key <path> | --signing-key-fd <n>] [--output <file|->] [--relay [--hub <url>]]
                                          mint (and optionally relay) a signed revocation
@@ -2096,7 +2238,7 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['logout', cmdOpts('hub', 'as')],
   ['connect', cmdOpts('hub', 'as')],
   ['publish', cmdOpts('unsigned', 'output', 'source', 'hub')],
-  ['trust', cmdOpts('force', 'key', 'principal', 'preset', 'payload', 'pools', 'labels', 'namespaces', 'delegate', 'signing-key', 'signing-key-fd', 'output', 'reason', 'effective-from', 'relay', 'hub', 'id', 'as')],
+  ['trust', cmdOpts('force', 'key', 'principal', 'preset', 'payload', 'pools', 'labels', 'namespaces', 'delegate', 'signing-key', 'signing-key-fd', 'output', 'reason', 'effective-from', 'relay', 'yes', 'hub', 'id', 'as')],
   ['push', cmdOpts('dry-run', 'force', 'hub', 'as', 'bundle', 'map')],
   ['install', cmdOpts('hub', 'as', 'map', 'accept-defaults', 'dry-run')],
   ['start', cmdOpts('hub', 'crew', 'title', 'provide', 'modifier', 'scope', 'priority')],
@@ -9156,35 +9298,27 @@ function enrollmentEnvelopeNewKeyId(value: unknown): string | undefined {
 }
 
 async function readEnrollmentEnvelopes(res: Response): Promise<unknown[]> {
-  // The roster endpoint has no paging contract. A page can omit a revocation.
-  if (res.status !== 200 || res.headers.has('content-range') || res.headers.has('link')) {
-    throw new CliError('enrollments: expected a complete, unpaginated roster response');
-  }
-  let body: unknown;
   try {
-    body = await res.json();
+    return await parseEnrollmentRosterResponse(res);
+  } catch (error) {
+    throw new CliError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+/**
+ * Distinguish a Hub RBAC non-admin 403 (`{ error: 'forbidden' }`) from other
+ * 403 causes (such as tier limits, suspended orgs, or missing scopes) so
+ * non-admin setup degrades gracefully only for genuine role-insufficient 403s.
+ */
+async function isNonAdminForbiddenResponse(res: Response): Promise<boolean> {
+  if (res.status !== 403) return false;
+  try {
+    const body = (await res.clone().json()) as { error?: unknown; message?: unknown };
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) return false;
+    return body.error === 'forbidden';
   } catch {
-    throw new CliError('enrollments: malformed response — body is not valid JSON');
+    return false;
   }
-  const unwrap = (row: unknown): unknown => {
-    const wrapper = recordOf(row);
-    return wrapper !== null && Object.hasOwn(wrapper, 'envelope') ? wrapper.envelope : row;
-  };
-  if (Array.isArray(body)) return body.map(unwrap);
-  const record = recordOf(body);
-  if (record === null) throw new CliError('enrollments: malformed response — expected an array of entries');
-  const fields = ['enrollments', 'entries', 'envelopes', 'items', 'envelope'].filter(key => Object.hasOwn(record, key));
-  if (fields.length > 1) throw new CliError('enrollments: ambiguous response — multiple roster fields');
-  if (fields.length === 1) {
-    const field = fields[0]!;
-    if (Object.keys(record).some(key => key !== field && key !== 'ok') || ('ok' in record && record.ok !== true)) {
-      throw new CliError('enrollments: unsupported roster metadata, cannot establish a complete listing');
-    }
-    if (field === 'envelope') return [record.envelope];
-    const rows = record[field];
-    if (Array.isArray(rows)) return rows.map(unwrap);
-  }
-  throw new CliError('enrollments: malformed response — expected an array of entries');
 }
 
 /**
@@ -9233,20 +9367,47 @@ async function registerMachineEnrollment(
     return skipped('machine key already registered');
   }
 
-  // If a local grant already exists for this machine key (e.g. minted offline
-  // by an org admin), relay that exact envelope instead of signing a second
-  // conflicting grant that would create an ambiguous roster.
-  let existingLocalEnvelope: unknown;
+  // Never silently mask stranded legacy grants under ~/.owenloop/roster/.
+  let hasStrandedLegacyGrants = false;
   try {
-    for (const rawBytes of loadGrants(io.env)) {
-      const parsed: unknown = JSON.parse(Buffer.from(rawBytes).toString('utf8'));
-      if (enrollmentEnvelopeNewKeyId(parsed) === machinePublicKey.keyid) {
+    assertNoStrandedLegacyGrants(io.env);
+  } catch (error) {
+    if (error instanceof StrandedLegacyGrantsError) {
+      hasStrandedLegacyGrants = true;
+    }
+  }
+
+  // If a cryptographically verified, non-revoked local grant already exists for
+  // this machine key (e.g. minted offline by an org admin), relay that exact
+  // envelope instead of signing a second conflicting grant.
+  let existingLocalEnvelope: unknown;
+  if (!hasStrandedLegacyGrants) {
+    try {
+      const localGrants = loadGrants(io.env);
+      const localRevs = loadRevocations(io.env);
+      const root = resolveOrgRoot(io.env);
+      for (const rawBytes of localGrants) {
+        const parsed: unknown = JSON.parse(Buffer.from(rawBytes).toString('utf8'));
+        if (enrollmentEnvelopeNewKeyId(parsed) !== machinePublicKey.keyid) continue;
+        if (root.kind === 'present') {
+          const check = await inspectEnrollmentChain({
+            orgRootPublicKey: root.publicKey,
+            grants: localGrants,
+            revocations: localRevs,
+            targetKeyId: machinePublicKey.keyid,
+            at: nowMs(),
+          });
+          if (check.kind !== 'verified') {
+            io.err(`! enrollment: existing local grant for machine:local failed verification (${check.reason}) — minting a fresh grant`);
+            break;
+          }
+        }
         existingLocalEnvelope = parsed;
         break;
       }
+    } catch {
+      // ignore unreadable local grants dir; proceed with normal registration
     }
-  } catch {
-    // ignore unreadable local grants dir; proceed with normal registration
   }
 
   let envelope: unknown;
@@ -9282,12 +9443,17 @@ async function registerMachineEnrollment(
   if (posted.res.status === 409) return skipped('machine key already registered');
   if (!posted.res.ok) return noted(`hub enrollment registration rejected (HTTP ${posted.res.status})`);
   if (existingLocalEnvelope === undefined) {
+    if (hasStrandedLegacyGrants) {
+      return noted(
+        'machine key registered on hub, but skipped local grant mirror because legacy grants are stranded in ~/.owenloop/roster/ — migrate them to ~/.owenloop/grants/ first',
+      );
+    }
     // Mirror the exact byte-identical envelope into local grants/ so offline
     // consumed-artifact verifiers on this machine trust machine:local immediately.
     try {
       const localPath = join(grantsDir(io.env), `${trustKeyHash(machinePublicKey.keyid)}.grant.dsse`);
       if (lstatSync(localPath, { throwIfNoEntry: false }) === undefined) {
-        writeTrustFileAtomic(localPath, Buffer.from(canonicalJsonBytes(envelope)), 0o644);
+        writeTrustFileAtomic(localPath, Buffer.from(canonicalJsonBytes(envelope)), 0o644, io.env);
       }
     } catch {
       // non-fatal: hub relay already succeeded
@@ -9465,11 +9631,26 @@ async function dispatchSetup(io: CliIO, args: Args): Promise<number> {
   // id (`agentId`), which rekey preserves and mint mints fresh.
   let agentPrincipalId: string | undefined;
 
-  if (idRes.status === 403) {
-    // Non-admin user: check whether a local agent credential already exists
+  if (await isNonAdminForbiddenResponse(idRes)) {
+    // Non-admin user: reject explicit admin-only flags rather than silently
+    // ignoring them, check whether a local agent credential already exists
     // (e.g. provisioned via `owenloop work join`), otherwise continue setup for
     // human login, signing keys, settings, and plugins.
+    const adminFlagsUsed = [
+      ...(newAgent !== undefined ? ['--new-agent'] : []),
+      ...(replaceAgent !== undefined ? ['--replace-agent'] : []),
+      ...(crews !== undefined ? ['--crews'] : []),
+      ...(scopes !== undefined ? ['--scopes'] : []),
+    ];
+    if (adminFlagsUsed.length > 0) {
+      throw new CliError(
+        `owenloop setup: ${adminFlagsUsed.join(', ')} require an organization admin account — ask an admin to mint a join code and run \`owenloop work join <code>\``,
+      );
+    }
     const localAccts = new Set<string>(enumerateAgentAccounts(io, origin) ?? []);
+    if (io.env.OWENLOOP_ACCOUNT !== undefined && io.env.OWENLOOP_ACCOUNT.trim() !== '') {
+      localAccts.add(io.env.OWENLOOP_ACCOUNT.trim());
+    }
     localAccts.add('default');
     const localProbe = await probeAgentSlots(io, origin, [...localAccts], []);
     if (localProbe.verified !== null) {
@@ -9755,7 +9936,7 @@ async function runDoctor(io: CliIO, origin: string): Promise<DoctorResult> {
   if (humanOk && usableHumanCred !== null) {
     try {
       const { res } = await authedGet(io, origin, { principal: 'human' }, usableHumanCred, '/api/agent_identities');
-      if (res.status === 403) {
+      if (await isNonAdminForbiddenResponse(res)) {
         identitiesForbidden = true;
       } else if (res.ok) {
         identities = asAgentIdentities(await res.json());
@@ -9770,16 +9951,36 @@ async function runDoctor(io: CliIO, origin: string): Promise<DoctorResult> {
   const candidateNames = new Set<string>(identities.map((i) => i.name));
   const fileAccts = enumerateAgentAccounts(io, origin);
   if (fileAccts !== null) for (const a of fileAccts) candidateNames.add(a);
+  if (io.env.OWENLOOP_ACCOUNT !== undefined && io.env.OWENLOOP_ACCOUNT.trim() !== '') {
+    candidateNames.add(io.env.OWENLOOP_ACCOUNT.trim());
+  }
   candidateNames.add('default');
   const agentProbe = await probeAgentSlots(io, origin, [...candidateNames], identities);
 
   if (!agentProbe.sawSlot) {
-    if (!identitiesAvailable && !humanOk && fileAccts === null) {
-      record('agent slot', false, 'not probeable without a working human credential', true);
+    if (identitiesForbidden) {
+      // Non-admin human accounts cannot mint agent tokens via `owenloop setup`;
+      // treat absent agent credentials as informational so non-admin setup exits 0.
+      record(
+        'agent slot',
+        true,
+        `non-admin account (optional — run \`owenloop work join <code>\` to attach a worker token)`,
+        false,
+      );
+      record(
+        'agent plane',
+        true,
+        `not configured (non-admin account — run \`owenloop work join <code>\` when joining a shift)`,
+        false,
+      );
     } else {
-      record('agent slot', false, `no agent credential stored for ${origin} — run owenloop setup`, true);
+      if (!identitiesAvailable && !humanOk && fileAccts === null) {
+        record('agent slot', false, 'not probeable without a working human credential', true);
+      } else {
+        record('agent slot', false, `no agent credential stored for ${origin} — run owenloop setup`, true);
+      }
+      record('agent plane', false, 'no agent credential to verify — run owenloop setup', true);
     }
-    record('agent plane', false, 'no agent credential to verify — run owenloop setup', true);
   } else {
     record('agent slot', true, 'present', true);
     if (agentProbe.verified !== null) {
@@ -9916,15 +10117,20 @@ async function runDoctor(io: CliIO, origin: string): Promise<DoctorResult> {
   // legacy grants, duplicate conflicts, or parse errors report ok:false (✗).
   try {
     const trust = await inspectLocalTrustState({ env: io.env });
-    if (!trust.orgRoot.present) {
+    if (trust.orgRoot.state === 'absent') {
       record(
         'trust root',
         true,
         `not configured (${trust.orgRoot.path} — run \`owenloop trust init\` as org admin or copy your org's org-root.pub there)`,
         false,
       );
-    } else if (trust.orgRoot.keyid === undefined) {
-      record('trust root', false, `malformed org-root.pub at ${trust.orgRoot.path}`, false);
+    } else if (trust.orgRoot.state === 'malformed') {
+      record(
+        'trust root',
+        false,
+        `malformed org-root.pub at ${trust.orgRoot.path}${trust.orgRoot.error ? ` (${trust.orgRoot.error})` : ''}`,
+        false,
+      );
     } else {
       record(
         'trust root',
@@ -9942,19 +10148,20 @@ async function runDoctor(io: CliIO, origin: string): Promise<DoctorResult> {
         `duplicate conflicting local grants for ${trust.duplicateKeyIds.join(', ')} in ${trust.grantsDir} — run \`owenloop trust status\``,
         false,
       );
-    } else if (trust.grants.length === 0) {
+    } else if (trust.grants.length === 0 && trust.revocations.length === 0) {
       record(
         'enrollment grants',
         true,
-        `none cached in ${trust.grantsDir}${trust.orgRoot.present ? ` — run \`owenloop trust sync --hub ${origin}\`` : ''}`,
+        `none cached in ${trust.grantsDir}${trust.orgRoot.state === 'present' ? ` — run \`owenloop trust sync --hub ${origin}\`` : ''}`,
         false,
       );
     } else {
       const validCount = trust.grants.filter((g) => g.status === 'valid').length;
+      const validRevs = trust.revocations.filter((r) => r.status === 'valid').length;
       record(
         'enrollment grants',
-        validCount === trust.grants.length,
-        `${validCount}/${trust.grants.length} valid in ${trust.grantsDir}, ${trust.revocations.length} revocation(s)`,
+        validCount === trust.grants.length && validRevs === trust.revocations.length,
+        `${validCount}/${trust.grants.length} valid in ${trust.grantsDir}, ${validRevs}/${trust.revocations.length} valid revocation(s)`,
         false,
       );
     }

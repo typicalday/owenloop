@@ -237,12 +237,14 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
 
   let orgRootPresent = false;
   let orgRootPath = '';
+  let orgRootWarning: string | undefined;
   try {
     const root = resolveOrgRoot(env);
     orgRootPresent = root.kind === 'present';
     orgRootPath = root.path;
-  } catch {
+  } catch (e) {
     orgRootPresent = false;
+    orgRootWarning = errMsg(e);
   }
 
   out(`joined ${origin} as Scoped Identity '${agentName}'`);
@@ -256,11 +258,18 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   // stderr above with the differing-origin detail.
   const settingsLine = recorded.outcome === 'written' ? `written -> ${recorded.path}` : `hubOrigin already set (unchanged) -> ${recorded.path}`;
   out(`  settings: ${settingsLine}`);
-  if (!orgRootPresent && orgRootPath !== '') {
+  if (orgRootWarning !== undefined) {
+    err(`owenloop work join: warning: local org-root.pub could not be read (${orgRootWarning})`);
+  } else if (!orgRootPresent && orgRootPath !== '') {
     out(`  trust root: missing (${orgRootPath}) — copy your org's org-root.pub here to verify signed steps`);
   }
   if (machineKeyLine !== undefined) {
-    out(`  enroll key (run as org admin): owenloop trust grant --key '${machineKeyLine}' --principal machine:local --preset machine-worker --relay --hub ${origin}`);
+    // Emit only `<keyType> <base64>` (no comment) and POSIX single-quote escape
+    // defensively so copying the command can never suffer shell quoting issues.
+    const keyParts = machineKeyLine.trim().split(/\s+/);
+    const bareKey = keyParts.length >= 2 ? `${keyParts[0]} ${keyParts[1]}` : machineKeyLine.trim();
+    const quotedKey = `'${bareKey.replace(/'/g, "'\\''")}'`;
+    out(`  enroll key (run as org admin): owenloop trust grant --key ${quotedKey} --principal machine:local --preset machine-worker --relay --hub ${origin}`);
   }
   const asSuffix = account === 'default' ? '' : ` --as ${account}`;
   const shiftScope = crews !== undefined && crews.length > 0 ? crews.join(' ') : '--all';
