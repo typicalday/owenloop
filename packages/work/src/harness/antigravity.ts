@@ -38,8 +38,9 @@ const NEUTRAL_TO_MODE: NeutralPermissionModeMap = Object.freeze({
   'full-access': 'auto',
 });
 
-export function resolveAntigravityBin(): string {
-  return process.env['OWENLOOP_ANTIGRAVITY_BIN'] ?? 'agy';
+export function resolveAntigravityBin(env: Record<string, string | undefined> = process.env): string {
+  const override = env['OWENLOOP_ANTIGRAVITY_BIN'];
+  return override !== undefined && override !== '' ? override : 'agy';
 }
 
 export function isAntigravityResumeMiss(err: unknown): boolean {

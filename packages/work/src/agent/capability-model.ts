@@ -31,6 +31,13 @@
  * adapter contract, not in this neutral shape module.
  */
 
+import {
+  CAPABILITY_WILDCARD,
+  compareCapabilityPatternSpecificity,
+  parseCapabilityPattern,
+  type ParsedCapabilityPattern,
+} from '../../../../src/capabilities.ts';
+
 /** Reasoning rungs the neutral start contract accepts, weakest to strongest. */
 export const EFFORT_LADDER = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 
@@ -84,6 +91,12 @@ export function validateRoster(
     if (capability.trim() === '') {
       throw new RosterError(`${ctx}: a capability key may not be empty`);
     }
+    try {
+      parseCapabilityPattern(capability);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new RosterError(`${ctx}['${capability}']: ${detail}`);
+    }
     if (!Array.isArray(rawCandidates)) {
       throw new RosterError(
         `${ctx}['${capability}'] must be a non-empty array of { harness: "<harness-id>", model: "<model-id>", effort: "high" }, got ${JSON.stringify(rawCandidates)}`,
@@ -120,8 +133,8 @@ export function validateRoster(
   }
 }
 
-/** Which roster row served the order: its exact compound, or the bare name fallback. */
-export type CapabilityMatch = 'exact' | 'bare';
+/** Which roster row served the order: exact compound, bare name, trailing-`*` prefix, or catch-all `*`. */
+export type CapabilityMatch = 'exact' | 'bare' | 'prefix' | 'wildcard';
 
 export interface CapabilityCandidates {
   /** The capability the winning row was keyed by (`wise:deep` or `wise`). */
@@ -155,10 +168,12 @@ export function resolveCapabilityCandidates(
   roster: Roster,
   capabilities: readonly string[],
 ): CapabilityCandidates | undefined {
+  // Pass 1: exact compound/literal match across all offered capabilities.
   for (const capability of capabilities) {
     const candidates = ownCandidates(roster, capability);
     if (candidates !== undefined) return { capability, match: 'exact', candidates };
   }
+  // Pass 2: bare name-part fallback across all offered capabilities.
   for (const capability of capabilities) {
     const name = capabilityNamePart(capability);
     // Skip a capability that IS its own name part — the first pass already
@@ -167,6 +182,40 @@ export function resolveCapabilityCandidates(
     if (name === capability) continue;
     const candidates = ownCandidates(roster, name);
     if (candidates !== undefined) return { capability: name, match: 'bare', candidates };
+  }
+  // Pass 3: longest matching trailing-`*` prefix pattern across all offered capabilities.
+  const prefixRows: Array<{ parsed: ParsedCapabilityPattern; candidates: readonly RosterCandidate[] }> = [];
+  for (const key of Object.keys(roster)) {
+    if (!Object.prototype.hasOwnProperty.call(roster, key)) continue;
+    if (!key.endsWith(CAPABILITY_WILDCARD) || key === CAPABILITY_WILDCARD) continue;
+    let parsed: ParsedCapabilityPattern;
+    try {
+      parsed = parseCapabilityPattern(key);
+    } catch {
+      continue;
+    }
+    if (parsed.kind !== 'prefix') continue;
+    const candidates = ownCandidates(roster, key);
+    if (candidates !== undefined) prefixRows.push({ parsed, candidates });
+  }
+  if (prefixRows.length > 0) {
+    let best: { parsed: ParsedCapabilityPattern; candidates: readonly RosterCandidate[] } | undefined;
+    for (const capability of capabilities) {
+      for (const row of prefixRows) {
+        if (!capability.startsWith(row.parsed.prefix)) continue;
+        if (best === undefined || compareCapabilityPatternSpecificity(row.parsed, best.parsed) > 0) {
+          best = row;
+        }
+      }
+    }
+    if (best !== undefined) {
+      return { capability: best.parsed.raw, match: 'prefix', candidates: best.candidates };
+    }
+  }
+  // Pass 4: catch-all wildcard `*` row.
+  const wildcardCandidates = ownCandidates(roster, CAPABILITY_WILDCARD);
+  if (wildcardCandidates !== undefined && capabilities.length > 0) {
+    return { capability: CAPABILITY_WILDCARD, match: 'wildcard', candidates: wildcardCandidates };
   }
   return undefined;
 }

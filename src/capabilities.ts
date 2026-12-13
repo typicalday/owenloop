@@ -34,6 +34,151 @@
  */
 export const MODIFIER_SEPARATOR = ':';
 
+/** Wildcard token for operator-side capability pattern matching (never regex). */
+export const CAPABILITY_WILDCARD = '*';
+
+/** Pattern kind for an operator-side capability pattern. */
+export type CapabilityPatternKind = 'exact' | 'prefix' | 'wildcard';
+
+/** Parsed, validated operator-side capability pattern. */
+export interface ParsedCapabilityPattern {
+  /** The exact input string (`*`, `build:*`, `bundle.*`, or `build:deep`). */
+  raw: string;
+  kind: CapabilityPatternKind;
+  /** Literal capability for `exact`, prefix before trailing `*` for `prefix`, or `''` for `wildcard`. */
+  prefix: string;
+}
+
+/** Thrown when an operator-side capability pattern is malformed. */
+export class CapabilityPatternError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CapabilityPatternError';
+  }
+}
+
+const DISALLOWED_PATTERN_META = /[?[\](){}|^$+\\]/;
+
+/**
+ * Parse and validate an operator-side capability pattern (NOT regex).
+ *
+ * Accepts:
+ *  - exact capability (`build`, `build:deep`, `pstack.plan:standard`)
+ *  - single trailing-`*` prefix (`build:*`, `pstack.*`, `pstack.plan:*`)
+ *  - catch-all wildcard (`*`)
+ *
+ * Rejects empty/whitespace-only keys, leading/trailing whitespace, control
+ * characters, mid-string `*`, repeated `*`, and regex/glob metacharacters.
+ */
+export function parseCapabilityPattern(raw: string): ParsedCapabilityPattern {
+  if (raw.length === 0 || raw.trim().length === 0) {
+    throw new CapabilityPatternError('capability pattern must not be empty or whitespace');
+  }
+  if (raw.trim() !== raw) {
+    throw new CapabilityPatternError(`invalid capability pattern ${JSON.stringify(raw)}: leading or trailing whitespace is not allowed`);
+  }
+  if (/\p{Cc}/u.test(raw)) {
+    throw new CapabilityPatternError(`invalid capability pattern ${JSON.stringify(raw)}: control characters are not allowed`);
+  }
+  if (DISALLOWED_PATTERN_META.test(raw)) {
+    throw new CapabilityPatternError(`invalid capability pattern ${JSON.stringify(raw)}: regex and glob metacharacters are not supported; only a single trailing '*' is allowed`);
+  }
+  if (raw === CAPABILITY_WILDCARD) {
+    return { raw, kind: 'wildcard', prefix: '' };
+  }
+  if (raw.includes(CAPABILITY_WILDCARD)) {
+    if (!raw.endsWith(CAPABILITY_WILDCARD)) {
+      throw new CapabilityPatternError(`invalid capability pattern ${JSON.stringify(raw)}: '*' is only allowed at the end`);
+    }
+    const prefix = raw.slice(0, -1);
+    if (prefix.includes(CAPABILITY_WILDCARD)) {
+      throw new CapabilityPatternError(`invalid capability pattern ${JSON.stringify(raw)}: repeated '*' is not supported`);
+    }
+    return { raw, kind: 'prefix', prefix };
+  }
+  return { raw, kind: 'exact', prefix: raw };
+}
+
+/** True when `raw` is a valid operator-side capability pattern (`exact`, trailing-`*` `prefix`, or `*`). */
+export function isValidCapabilityPattern(raw: string): boolean {
+  try {
+    parseCapabilityPattern(raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** True when `raw` is a valid wildcard (`*` or trailing-`*` prefix) pattern. */
+export function isWildcardCapabilityPattern(raw: string): boolean {
+  try {
+    return parseCapabilityPattern(raw).kind !== 'exact';
+  } catch {
+    return false;
+  }
+}
+
+/** True when `pattern` matches concrete capability `capability`. */
+export function capabilityPatternMatches(
+  pattern: string | ParsedCapabilityPattern,
+  capability: string,
+): boolean {
+  const parsed = typeof pattern === 'string' ? parseCapabilityPattern(pattern) : pattern;
+  if (parsed.kind === 'wildcard') return true;
+  if (parsed.kind === 'prefix') return capability.startsWith(parsed.prefix);
+  return parsed.prefix === capability;
+}
+
+const PATTERN_KIND_RANK: Record<CapabilityPatternKind, number> = {
+  exact: 3,
+  prefix: 2,
+  wildcard: 1,
+};
+
+/**
+ * Deterministic specificity comparator: positive means `a` is MORE specific than `b`.
+ * Precedence: `exact > longest trailing-* prefix > '*'`, with lexicographic tie-breaking.
+ */
+export function compareCapabilityPatternSpecificity(
+  a: ParsedCapabilityPattern,
+  b: ParsedCapabilityPattern,
+): number {
+  const rankDiff = PATTERN_KIND_RANK[a.kind] - PATTERN_KIND_RANK[b.kind];
+  if (rankDiff !== 0) return rankDiff;
+  if (a.kind === 'prefix' && b.kind === 'prefix') {
+    const lenDiff = a.prefix.length - b.prefix.length;
+    if (lenDiff !== 0) return lenDiff;
+  }
+  if (a.raw === b.raw) return 0;
+  return a.raw < b.raw ? 1 : -1;
+}
+
+/**
+ * Select the single most specific matching pattern entry for `capability`.
+ * Ignores malformed pattern strings safely rather than throwing on unrelated rows.
+ */
+export function selectBestCapabilityPattern<T>(
+  entries: readonly { pattern: string; value: T }[],
+  capability: string,
+): { pattern: string; kind: CapabilityPatternKind; value: T } | undefined {
+  let best: { parsed: ParsedCapabilityPattern; value: T } | undefined;
+  for (const entry of entries) {
+    let parsed: ParsedCapabilityPattern;
+    try {
+      parsed = parseCapabilityPattern(entry.pattern);
+    } catch {
+      continue;
+    }
+    if (!capabilityPatternMatches(parsed, capability)) continue;
+    if (best === undefined || compareCapabilityPatternSpecificity(parsed, best.parsed) > 0) {
+      best = { parsed, value: entry.value };
+    }
+  }
+  return best === undefined
+    ? undefined
+    : { pattern: best.parsed.raw, kind: best.parsed.kind, value: best.value };
+}
+
 /**
  * How a claim is matched against one offered capability.
  *
@@ -222,8 +367,18 @@ export function applyCapabilityRewrites(
   return changed ? { offered: out, reroutedFrom: [...offered] } : { offered: [...offered] };
 }
 
-/** True when one caller capability satisfies one offered capability under `mode`. */
+/** True when one caller capability (or operator wildcard pattern) satisfies one offered capability under `mode`. */
 function matchesOne(offered: string, caller: string, mode: MatchMode): boolean {
+  if (caller.includes(CAPABILITY_WILDCARD)) {
+    let parsed: ParsedCapabilityPattern;
+    try {
+      parsed = parseCapabilityPattern(caller);
+    } catch {
+      return false;
+    }
+    if (mode === 'exact') return capabilityPatternMatches(parsed, offered);
+    return capabilityPatternMatches(parsed, offered) || capabilityPatternMatches(parsed, capabilityName(offered));
+  }
   return mode === 'exact' ? caller === offered : capabilityName(caller) === capabilityName(offered);
 }
 

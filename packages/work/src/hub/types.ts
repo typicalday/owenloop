@@ -376,7 +376,7 @@ export type HeartbeatResponse = HubResponse;
  * `refused` is a real, reportable outcome: the shift found no row and will not
  * launch anything, and that is exactly the fact worth recording.
  */
-export type ResolutionMatch = 'exact' | 'bare' | 'refused';
+export type ResolutionMatch = 'exact' | 'bare' | 'prefix' | 'wildcard' | 'refused';
 
 export interface ResolutionPayload {
   /** The settings key that matched (`build:deep`, or `build` on a bare match). */

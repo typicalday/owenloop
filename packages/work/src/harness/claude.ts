@@ -51,6 +51,7 @@ import {
   type GateVerdict,
 } from './gatekeeper.ts';
 import { register } from './registry.ts';
+import { isCommandInstalled } from './executable.ts';
 import { filterOwenloopEnv } from './child-env.ts';
 import { normalizeStepPermissions, validateHarnessOptions } from './permissions.ts';
 import {
@@ -1876,6 +1877,7 @@ export const claudeAdapter: HarnessAdapter = {
   // The provider stores the session and resumes it from the opaque token this
   // adapter puts in `HarnessSessionRef.token`.
   resumeTier: 'native-token',
+  installed: (env = process.env) => isCommandInstalled(BIN_OVERRIDE_VAR, 'claude', env),
   recoveryPolicy: () => claudeRecoveryPolicy(),
   preflight: claudePreflight,
   start: startClaude,

@@ -24,10 +24,18 @@ import type { StepDef, WorkflowDef } from '../src/types.ts';
 import {
   applyCapabilityMappings,
   applyCapabilityRewrites,
+  CAPABILITY_WILDCARD,
   capabilityName,
+  CapabilityPatternError,
+  capabilityPatternMatches,
   claimMatches,
+  compareCapabilityPatternSpecificity,
   composeCapabilities,
+  isValidCapabilityPattern,
+  isWildcardCapabilityPattern,
+  parseCapabilityPattern,
   resolveStepCapabilities,
+  selectBestCapabilityPattern,
 } from '../src/capabilities.ts';
 import { def, input, step } from './helpers.ts';
 
@@ -818,4 +826,71 @@ test('scoped resolution binds exact step meaning and generation; explicit no-op 
   }
   assert.deepEqual(resolveStepCapabilities({ ...identity, authored: ['constructor', 'toString', 'constructor'],
     explicitMappings: {}, legacyMappings: {}, revision: 'r1' }).capabilities, ['constructor', 'toString', 'constructor']);
+});
+
+// ---- capability pattern grammar (wildcards, not regex) ----------------------
+
+test('parseCapabilityPattern accepts exact, trailing-* prefix, and * catch-all', () => {
+  assert.deepEqual(parseCapabilityPattern(CAPABILITY_WILDCARD), { raw: '*', kind: 'wildcard', prefix: '' });
+  assert.deepEqual(parseCapabilityPattern('build:*'), { raw: 'build:*', kind: 'prefix', prefix: 'build:' });
+  assert.deepEqual(parseCapabilityPattern('pstack.*'), { raw: 'pstack.*', kind: 'prefix', prefix: 'pstack.' });
+  assert.deepEqual(parseCapabilityPattern('build:deep'), { raw: 'build:deep', kind: 'exact', prefix: 'build:deep' });
+  assert.equal(isWildcardCapabilityPattern('*'), true);
+  assert.equal(isWildcardCapabilityPattern('build:*'), true);
+  assert.equal(isWildcardCapabilityPattern('build:deep'), false);
+});
+
+test('parseCapabilityPattern rejects regex syntax, mid-string *, repeated *, and invalid whitespace', () => {
+  const invalid = ['', '   ', ' build', 'build ', 'build\n', '**', 'build:**', '*build', 'build:*:deep', 'build?', 'build[a-z]', 'build(a|b)', '^build$', 'build+'];
+  for (const raw of invalid) {
+    assert.throws(() => parseCapabilityPattern(raw), CapabilityPatternError, `expected reject for ${JSON.stringify(raw)}`);
+    assert.equal(isValidCapabilityPattern(raw), false, JSON.stringify(raw));
+  }
+});
+
+test('capabilityPatternMatches and selectBestCapabilityPattern follow exact > longest prefix > *', () => {
+  assert.equal(capabilityPatternMatches('*', 'anything:deep'), true);
+  assert.equal(capabilityPatternMatches('build:*', 'build:deep'), true);
+  assert.equal(capabilityPatternMatches('build:*', 'build'), false);
+  assert.equal(capabilityPatternMatches('pstack.*', 'pstack.build:deep'), true);
+  assert.equal(capabilityPatternMatches('pstack.*', 'other.build:deep'), false);
+
+  const patterns = ['*', 'pstack.*', 'pstack.build:*', 'pstack.build:deep'].map((pattern) => ({ pattern, value: pattern }));
+  assert.equal(selectBestCapabilityPattern(patterns, 'pstack.build:deep')?.value, 'pstack.build:deep');
+  assert.equal(selectBestCapabilityPattern(patterns, 'pstack.build:express')?.value, 'pstack.build:*');
+  assert.equal(selectBestCapabilityPattern(patterns, 'pstack.review:deep')?.value, 'pstack.*');
+  assert.equal(selectBestCapabilityPattern(patterns, 'other:deep')?.value, '*');
+
+  const pLong = parseCapabilityPattern('pstack.build:*');
+  const pShort = parseCapabilityPattern('pstack.*');
+  const pWild = parseCapabilityPattern('*');
+  assert.ok(compareCapabilityPatternSpecificity(pLong, pShort) > 0);
+  assert.ok(compareCapabilityPatternSpecificity(pShort, pWild) > 0);
+});
+
+test('claimMatches supports caller * and trailing-* prefix patterns', () => {
+  assert.equal(claimMatches(['build:deep'], ['*'], { 'build:deep': 'exact' }), true);
+  assert.equal(claimMatches(['build:deep'], ['build:*'], { 'build:deep': 'exact' }), true);
+  assert.equal(claimMatches(['review:deep'], ['build:*'], { 'review:deep': 'exact' }), false);
+  assert.equal(claimMatches(['pstack.build:deep'], ['pstack.*'], { 'pstack.build:deep': 'exact' }), true);
+  assert.equal(claimMatches(['build:deep'], ['**'], { 'build:deep': 'exact' }), false);
+});
+
+test('authored workflow steps forbid * in capabilities', () => {
+  assert.throws(
+    () => buildDef({
+      name: 'wildcard-authored',
+      inputs: [{ name: 'in' }],
+      steps: [{ name: 'run', consumes: ['in'], produces: ['out'], capabilities: ['*'] }],
+    }),
+    /must not contain '\*'/u,
+  );
+  assert.throws(
+    () => buildDef({
+      name: 'prefix-authored',
+      inputs: [{ name: 'in' }],
+      steps: [{ name: 'run', consumes: ['in'], produces: ['out'], capabilities: ['build*'] }],
+    }),
+    /must not contain '\*'/u,
+  );
 });

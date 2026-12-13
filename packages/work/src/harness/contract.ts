@@ -443,6 +443,15 @@ export interface HarnessAdapter {
   id: string;
   resumeTier: ResumeTier;
   /**
+   * Optional synchronous probe reporting whether this adapter's local CLI
+   * executable is installed in `env` (defaulting to `process.env`). Used by
+   * multi-harness roster fallthrough and `roster show --resolve` so an
+   * uninstalled candidate falls through to the next candidate in roster order.
+   * When omitted (e.g., in-memory test fakes), registry membership implies
+   * availability.
+   */
+  installed?(env?: Record<string, string | undefined>): boolean;
+  /**
    * Reads and validates adapter-owned recovery configuration.  The worker calls
    * it exactly once per firing and passes the resulting neutral policy back to
    * every provider dispatch.

@@ -41,13 +41,28 @@ export {
   applyCapabilityMappings,
   applyCapabilityRewrites,
   capabilityName,
+  capabilityPatternMatches,
   claimMatches,
+  compareCapabilityPatternSpecificity,
   composeCapabilities,
+  isValidCapabilityPattern,
+  isWildcardCapabilityPattern,
+  parseCapabilityPattern,
   resolveStepCapabilities,
+  selectBestCapabilityPattern,
+  CAPABILITY_WILDCARD,
+  CapabilityPatternError,
   DEFAULT_MATCH_MODE,
   MODIFIER_SEPARATOR,
 } from './capabilities.ts';
-export type { CapabilityMappings, CapabilityRewrites, CrewStamps, MatchMode } from './capabilities.ts';
+export type {
+  CapabilityMappings,
+  CapabilityPatternKind,
+  CapabilityRewrites,
+  CrewStamps,
+  MatchMode,
+  ParsedCapabilityPattern,
+} from './capabilities.ts';
 
 export { createEngine } from './factory.ts';
 export type { CreateEngineOpts, CreatedEngine } from './factory.ts';

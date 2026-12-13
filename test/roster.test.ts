@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -218,5 +218,86 @@ test('roster payload and sync-slot syntax fail before any credential lookup or h
     assert.equal(await mainAsync(args, t.io), 1, args.join(' '));
     assert.equal(credentialAccesses, 0, `${args.join(' ')} must not access credentials`);
     assert.equal(calls.length, 0, `${args.join(' ')} must not call the hub`);
+  }
+});
+
+test('roster org put accepts * and trailing-* prefixes and rejects invalid wildcards before hub I/O', async () => {
+  const routes: Record<string, RouteHandler> = {
+    'POST /api/put_roster': (req) => {
+      const body = JSON.parse(req.body ?? '{}') as { capability: string; candidates: Array<{ harness: string; model: string; effort: string }> };
+      return {
+        status: 200,
+        json: { crewId: null, crewName: null, capability: body.capability, candidates: body.candidates, warnings: [] },
+      };
+    },
+  };
+  const { fetch } = routedFetch(routes);
+  const t = makeIo({ fetch });
+  t.store.set(kcHuman(ORIGIN), JSON.stringify(human));
+
+  assert.equal(
+    await mainAsync(['roster', 'org', 'put', '*', '--candidate', 'codex:gpt-5:high', '--hub', ORIGIN], t.io),
+    0,
+    t.err.join('\n'),
+  );
+  assert.equal(
+    await mainAsync(['roster', 'org', 'put', 'build:*', '--candidate', 'codex:gpt-5:high', '--hub', ORIGIN], t.io),
+    0,
+    t.err.join('\n'),
+  );
+
+  for (const bad of ['**', '*build', 'build:*:deep', 'build[a-z]']) {
+    const { fetch: badFetch, calls } = routedFetch({});
+    const badIo = makeIo({ fetch: badFetch });
+    assert.equal(
+      await mainAsync(['roster', 'org', 'put', bad, '--candidate', 'codex:gpt-5:high', '--hub', ORIGIN], badIo.io),
+      1,
+      bad,
+    );
+    assert.equal(calls.length, 0, `${bad} must fail before hub I/O`);
+  }
+});
+
+test('roster show --resolve previews specificity tier, source layer, and installed harness selection', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'owenloop-roster-resolve-'));
+  try {
+    const binDir = join(home, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const fakeCodex = join(binDir, 'codex');
+    writeFileSync(fakeCodex, '#!/bin/sh\nexit 0\n', 'utf8');
+    chmodSync(fakeCodex, 0o755);
+
+    mkdirSync(join(home, '.owenloop'), { recursive: true });
+    writeFileSync(
+      join(home, '.owenloop', 'settings.json'),
+      JSON.stringify({
+        roster: {
+          '*': [
+            { harness: 'claude-code', model: 'claude-sonnet', effort: 'high' },
+            { harness: 'codex', model: 'gpt-5', effort: 'high' },
+          ],
+          'build:*': [{ harness: 'codex', model: 'gpt-5-build', effort: 'xhigh' }],
+        },
+      }),
+    );
+
+    const t = makeIo({
+      fetch: routedFetch({}).fetch,
+      env: { HOME: home, PATH: binDir },
+    });
+    const code = await mainAsync(
+      ['roster', 'show', '--resolve', 'build:deep', '--resolve', 'review:deep'],
+      t.io,
+    );
+    assert.equal(code, 0, t.err.join('\n'));
+    const out = t.out.join('\n');
+    assert.match(out, /resolution:/u);
+    assert.match(out, /build:deep: matched 'build:\*' \(prefix\) from machine settings/u);
+    assert.match(out, /harness=codex model=gpt-5-build effort=xhigh \(installed\) ← selected/u);
+    assert.match(out, /review:deep: matched '\*' \(wildcard\) from machine settings/u);
+    assert.match(out, /harness=claude-code model=claude-sonnet effort=high \(not installed\)/u);
+    assert.match(out, /harness=codex model=gpt-5 effort=high \(installed\) ← selected/u);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });

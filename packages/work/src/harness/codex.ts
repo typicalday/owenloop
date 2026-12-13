@@ -77,6 +77,7 @@ import type {
 } from './contract.ts';
 import type { LintFinding } from './types.ts';
 import { register } from './registry.ts';
+import { isCommandInstalled } from './executable.ts';
 import { normalizeStepPermissions, validateHarnessOptions } from './permissions.ts';
 import { ADMITTED_OWENLOOP_KEYS, filterOwenloopEnv } from './child-env.ts';
 import { JsonRpcError, startStdioRpc, type StdioRpcClient } from './jsonrpc-stdio.ts';
@@ -1534,6 +1535,7 @@ function deniesAllWrites(permissions: StepPermissions): boolean {
 export const codexAdapter: HarnessAdapter = {
   id: HARNESS_ID,
   resumeTier: 'native-token',
+  installed: (env = process.env) => isCommandInstalled('OWENLOOP_CODEX_BIN', 'codex', env),
   preflight: codexPreflight,
   lintStep,
   deniesAllWrites,
