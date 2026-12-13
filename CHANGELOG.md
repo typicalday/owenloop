@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.64](https://github.com/typicalday/owenloop/compare/v0.5.63...v0.5.64) (2026-12-13)
+
+
+### Features
+
+* **trust:** add signing guide, trust CLI ergonomics, and verified hub enrollment sync ([#448](https://github.com/typicalday/owenloop/issues/448)) ([e948944](https://github.com/typicalday/owenloop/commit/e948944fff6b02ea42ee2fbc7780c337fe30bb7f))
+
 ## [0.5.63](https://github.com/typicalday/owenloop/compare/v0.5.62...v0.5.63) (2026-12-12)
 
 
