@@ -286,7 +286,8 @@ export function createLeaseLoop(opts: LeaseLoopOptions): LeaseLoop {
 	).catch(() => undefined);
 	if (stopped) return undefined;
 	if (heldWorkflow !== undefined && closed?.run === runId && closed.workflow === heldWorkflow
-	  && closed.lease?.claimed === false && closed.lease.outcome === 'ok') return 'completed';
+	  && closed.lease?.claimed === false
+	  && (closed.lease.outcome === 'ok' || closed.lease.outcome === 'no_work')) return 'completed';
         opts.err(`owenloop work ${role}: heartbeat forbidden — the claim is no longer yours`);
         return 'ownership-error';
       }
