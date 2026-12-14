@@ -418,7 +418,6 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     const consumedVerifier = createConsumedVerifier({
       env,
       now: () => Date.now(),
-      warn: (line) => err(`owenloop work hold: ${line}`),
     });
     const reviewerFeedback = nonEmpty(env['OWENLOOP_REVIEWER_WITNESS_SOCKET']) !== undefined
       ? createNativeReviewerFeedback({

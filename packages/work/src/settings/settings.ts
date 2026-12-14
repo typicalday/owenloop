@@ -256,6 +256,8 @@ export function settingsPath(env: Record<string, string | undefined>): string {
  * `dispatchCap` must be a positive integer; `commandRouting` must be one of the
  * two literals. Any other type on a known key is a hard error.
  */
+const ACCOUNT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
 export function validateSettings(raw: unknown, path: string): ValidatedSettings {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     const got = Array.isArray(raw) ? 'array' : raw === null ? 'null' : typeof raw;
@@ -271,8 +273,8 @@ export function validateSettings(raw: unknown, path: string): ValidatedSettings 
   for (const key of ['hubOrigin', 'defaultAccount', 'cacheDir', 'stateDir', 'shiftLogDir', 'workRoot', 'workRepo'] as const) {
     if (key in obj && typeof obj[key] !== 'string') throw bad(key, 'a string', obj[key]);
   }
-  if ('defaultAccount' in obj && (obj['defaultAccount'] as string).trim() === '') {
-    throw bad('defaultAccount', 'a non-empty string', obj['defaultAccount']);
+  if ('defaultAccount' in obj && !ACCOUNT_RE.test(obj['defaultAccount'] as string)) {
+    throw bad('defaultAccount', 'a valid account name (1–64 chars matching /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)', obj['defaultAccount']);
   }
   if ('shiftLogMaxAgeMs' in obj) {
     // NON-NEGATIVE, not positive: 0 means "reap every completed run's log at the

@@ -202,6 +202,25 @@ test('setup: fresh machine, scripted --new-agent runs steps 2-8 in order and con
   assertNoOlp(t);
 });
 
+test('setup: re-running with default agent clears stale non-default defaultAccount in settings.json', async () => {
+  const { routes } = makeIdentityHub();
+  const { fetch } = routedFetch(routes);
+  const t = makeIo({ fetch, onOpenUrl: driveCallback() });
+
+  assert.equal(await mainAsync(['setup', '--hub', HUB, '--new-agent', 'buildbox'], t.io), 0, t.err.join('\n'));
+  assert.equal(JSON.parse(readFileSync(owenloopSettingsPath(t.io.env), 'utf8')).defaultAccount, 'buildbox');
+
+  // Remove the previous buildbox credential slot so setup mints/selects the 'default' agent.
+  t.store.delete(kcKey(ORIGIN, { principal: 'agent', account: 'buildbox' }));
+  t.out.length = 0;
+  t.err.length = 0;
+  assert.equal(await mainAsync(['setup', '--hub', HUB, '--new-agent', 'default'], t.io), 0, t.err.join('\n'));
+  const settings = JSON.parse(readFileSync(owenloopSettingsPath(t.io.env), 'utf8')) as Record<string, unknown>;
+  assert.equal(settings.hubOrigin, ORIGIN);
+  assert.equal('defaultAccount' in settings, false, 'stale non-default defaultAccount must be cleared');
+  assertNoOlp(t);
+});
+
 test('setup: existing crew roster is never overwritten', async () => {
   const { routes } = makeIdentityHub();
   const { fetch } = routedFetch(routes);

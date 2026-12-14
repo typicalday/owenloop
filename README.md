@@ -175,11 +175,9 @@ A `produces:` entry can declare one or more **judges**. When every required
 judge approves the submitted version, the artifact turns `green`. An accepted
 rejection moves it to `rejected`.
 
-On a local run, the producer's retry order includes the reviewer's reason.
-On a hosted run, the verified order reader refuses a retry order that contains
-unsupported reviewer feedback. The rejection still counts toward the retry
-limit. See the [hosted order reader](docs/hosted-local-order-adapter.md),
-[judge authoring guide](docs/authoring.md#judges--quality-gates-before-green),
+On both local and hosted runs, the producer's retry order includes the
+reviewer's reason thread and rejection counts, and counts toward the retry
+limit. See the [judge authoring guide](docs/authoring.md#judges--quality-gates-before-green)
 and [research workflow example](examples/workflows/judged-research.yaml).
 
 ### Durable by default

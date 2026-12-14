@@ -454,7 +454,7 @@ test('loadSettings: defaultAccount accepts a non-empty string and rejects non-st
   } finally {
     rmSync(ok, { recursive: true, force: true });
   }
-  for (const bad of ['', '   ', 42, null]) {
+  for (const bad of ['', '   ', '-leading', 'has space', 'foo/bar', 'a'.repeat(65), 42, null]) {
     const xdg = withSettingsFile(JSON.stringify({ defaultAccount: bad }));
     try {
       assert.throws(() => loadSettings({ HOME: xdg }), /'defaultAccount' must be/);

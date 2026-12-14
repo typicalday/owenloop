@@ -896,7 +896,8 @@ steps:
       assert.deepEqual(res.body.order.consumes, packet.consumes);
       assert.ok(seen.includes(`/api/bundles/${packed.digest}`), 'standalone hold --mcp recovered bundle from Hub');
       assert.match(mcpWarn.stderr(), /defPolicy=warn allows agent execution/);
-      assert.match(mcpWarn.stderr(), /consumed artifact warning/);
+      const consumedWarnings = mcpWarn.stderr().split('\n').filter((line) => line.includes('consumed artifact warning'));
+      assert.equal(consumedWarnings.length, 1, `expected exactly one consumed artifact warning, got:\n${mcpWarn.stderr()}`);
       mcpWarn.endStdin();
       assert.equal(await mcpWarn.exited, 0);
     } finally {

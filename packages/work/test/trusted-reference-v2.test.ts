@@ -103,13 +103,13 @@ test('strict v2 parser preserves absent witness and rework feedback while refusi
     judgmentRejects: 1,
     schemaRejects: 0,
     reasons: [{
-      at: 1_700_000_000_000,
+      at: 1_700_000_000_000.5,
       action: 'reject',
       kind: 'judgment',
-      by: 'reviewer',
+      by: 'r'.repeat(512),
       text: 'Add error handling for empty inputs',
       fromVersion: 1,
-      requested: 'deep',
+      requested: 'd'.repeat(4096),
     }],
   };
   assert.deepEqual(parseTrustedReferenceV2(withFeedback, expected), withFeedback);
@@ -131,6 +131,9 @@ test('strict v2 parser preserves absent witness and rework feedback while refusi
   bad(wire => { wire.order.owes[0]!.schemaRejects = -1; });
   bad(wire => { wire.order.owes[0]!.reasons = [{ at: 1, action: 'bogus', kind: 'judgment', by: 'r', text: 'x' }]; });
   bad(wire => { wire.order.owes[0]!.reasons = [{ at: 1, action: 'reject', kind: 'bogus', by: 'r', text: 'x' }]; });
+  bad(wire => { wire.order.owes[0]!.reasons = [{ at: -1, action: 'reject', kind: 'judgment', by: 'r', text: 'x' }]; });
+  bad(wire => { wire.order.owes[0]!.reasons = [{ at: 1, action: 'reject', kind: 'judgment', by: 'r'.repeat(513), text: 'x' }]; });
+  bad(wire => { wire.order.owes[0]!.reasons = [{ at: 1, action: 'reject', kind: 'judgment', by: 'r', text: 'x', requested: 'd'.repeat(4097) }]; });
   bad(wire => { (wire as unknown as Record<string, unknown>).feedback = 'omitted-v1'; });
   assert.throws(() => parseTrustedReferenceV2({ ...available(), protocol: 'trusted-reference-read-v1' }, expected));
   assert.throws(() => parseTrustedReferenceV2({ ...available(), extra: true }, expected));

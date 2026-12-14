@@ -40,16 +40,18 @@ export function recordHubOrigin(
   const path = settingsPath(env);
   const { settings } = inspectSettings(env);
   const existing = settings.hubOrigin;
+  const pendingAccount =
+    defaultAccount !== undefined && defaultAccount.trim() !== '' && defaultAccount !== 'default'
+    && settings.defaultAccount === undefined
+      ? defaultAccount
+      : undefined;
 
   if (existing === undefined || existing.trim() === '') {
     mkdirSync(dirname(path), { recursive: true });
     const next = {
       ...settings,
       hubOrigin: origin,
-      ...(defaultAccount !== undefined && defaultAccount.trim() !== '' && defaultAccount !== 'default'
-        && settings.defaultAccount === undefined
-        ? { defaultAccount }
-        : {}),
+      ...(pendingAccount !== undefined ? { defaultAccount: pendingAccount } : {}),
     };
     writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`);
     return { outcome: 'written', path };
@@ -62,6 +64,13 @@ export function recordHubOrigin(
     return { outcome: 'conflict', path, existing };
   }
 
-  if (normalizedExisting === origin) return { outcome: 'unchanged', path };
+  if (normalizedExisting === origin) {
+    if (pendingAccount !== undefined) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, `${JSON.stringify({ ...settings, defaultAccount: pendingAccount }, null, 2)}\n`);
+      return { outcome: 'written', path };
+    }
+    return { outcome: 'unchanged', path };
+  }
   return { outcome: 'conflict', path, existing };
 }

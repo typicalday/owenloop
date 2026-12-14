@@ -76,14 +76,14 @@ const exact = (value: Record<string, unknown>, allowed: ReadonlySet<string>): bo
 function validReasonEntry(raw: unknown): boolean {
   const entry = rec(raw);
   if (!entry || !exact(entry, REASON_FIELDS)) return false;
-  if (!nonNegative(entry.at)) return false;
+  if (typeof entry.at !== 'number' || !Number.isFinite(entry.at) || entry.at < 0) return false;
   if (typeof entry.action !== 'string' || !REASON_ACTIONS.has(entry.action)) return false;
   if (typeof entry.kind !== 'string' || !REJECT_KINDS.has(entry.kind)) return false;
-  if (typeof entry.by !== 'string' || entry.by.length === 0 || entry.by.length > 256) return false;
+  if (typeof entry.by !== 'string' || entry.by.length === 0 || entry.by.length > 512) return false;
   if (typeof entry.text !== 'string' || entry.text.length > MAX_REASON_TEXT_LENGTH) return false;
   if (Object.hasOwn(entry, 'fromVersion') && !nonNegative(entry.fromVersion)) return false;
   if (Object.hasOwn(entry, 'requested')
-    && (typeof entry.requested !== 'string' || entry.requested.length === 0 || entry.requested.length > 160)) {
+    && (typeof entry.requested !== 'string' || entry.requested.length > 4096)) {
     return false;
   }
   return true;

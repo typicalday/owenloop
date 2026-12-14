@@ -300,19 +300,38 @@ test('first-write-wins conflict: credential still stored, settings left untouche
   }
 });
 
-test('unchanged: pre-seeded settings matching the stub origin resolves without --hub, file stays byte-identical', async () => {
+test('unchanged: pre-seeded settings matching the stub origin and defaultAccount resolves without --hub, file stays byte-identical', async () => {
   const { home, env } = fixture();
   const { server, origin } = await startStubHub({
     status: 200,
     body: { token: TOKEN, agentName: 'box1', hubOrigin: 'https://ignored.example' },
   });
-  writeSettings(home, { hubOrigin: origin });
+  writeSettings(home, { hubOrigin: origin, defaultAccount: 'box1' });
   const before = readFileSync(settingsFilePath(home), 'utf8');
   try {
     const { code } = await runRole([CODE], env);
     assert.equal(code, 0);
     const after = readFileSync(settingsFilePath(home), 'utf8');
     assert.equal(after, before);
+  } finally {
+    server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('join persists defaultAccount even when hubOrigin already matched and defaultAccount was unset', async () => {
+  const { home, env } = fixture();
+  const { server, origin } = await startStubHub({
+    status: 200,
+    body: { token: TOKEN, agentName: 'box1', hubOrigin: 'https://ignored.example' },
+  });
+  writeSettings(home, { hubOrigin: origin });
+  try {
+    const { code } = await runRole([CODE], env);
+    assert.equal(code, 0);
+    const settings = readSettingsFile(home);
+    assert.equal(settings.hubOrigin, origin);
+    assert.equal(settings.defaultAccount, 'box1');
   } finally {
     server.close();
     rmSync(home, { recursive: true, force: true });

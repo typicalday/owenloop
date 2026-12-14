@@ -9796,10 +9796,10 @@ async function dispatchSetup(io: CliIO, args: Args): Promise<number> {
   const existingSettings = readOwenloopSettingsRaw(settingsPath); // corrupt file → hard CliError (never clobber)
   const currentHub = existingSettings && typeof existingSettings.hubOrigin === 'string' ? existingSettings.hubOrigin : undefined;
   const currentAccount = existingSettings && typeof existingSettings.defaultAccount === 'string' ? existingSettings.defaultAccount : undefined;
-  const targetAccount = agentAccount !== undefined && agentAccount !== 'default' ? agentAccount : undefined;
   const hubNeedsUpdate = existingSettings === null || currentHub !== origin;
-  const accountNeedsUpdate = targetAccount !== undefined && currentAccount !== targetAccount;
-  if (!hubNeedsUpdate && !accountNeedsUpdate) {
+  const setAccount = agentAccount !== undefined && agentAccount !== 'default' && currentAccount !== agentAccount;
+  const clearAccount = agentAccount === 'default' && currentAccount !== undefined;
+  if (!hubNeedsUpdate && !setAccount && !clearAccount) {
     const accountNote = currentAccount !== undefined ? `, defaultAccount already ${currentAccount}` : '';
     io.err(`✓ owenloop settings: hubOrigin already ${origin}${accountNote}`);
     steps.push({ step: 'owenloop settings', action: 'skipped', detail: settingsPath });
@@ -9809,9 +9809,12 @@ async function dispatchSetup(io: CliIO, args: Args): Promise<number> {
       const written = writeOwenloopHubOrigin(io.env, origin);
       changes.push(`hubOrigin ${written.previous ?? '(unset)'} → ${origin}`);
     }
-    if (accountNeedsUpdate && targetAccount !== undefined) {
-      const written = writeOwenloopDefaultAccount(io.env, targetAccount);
-      changes.push(`defaultAccount ${written.previous ?? '(unset)'} → ${targetAccount}`);
+    if (setAccount && agentAccount !== undefined) {
+      const written = writeOwenloopDefaultAccount(io.env, agentAccount);
+      changes.push(`defaultAccount ${written.previous ?? '(unset)'} → ${agentAccount}`);
+    } else if (clearAccount) {
+      const written = writeOwenloopDefaultAccount(io.env, undefined);
+      changes.push(`defaultAccount ${written.previous ?? '(unset)'} → (default)`);
     }
     io.err(`✓ owenloop settings: ${changes.join(', ')}`);
     steps.push({ step: 'owenloop settings', action: 'done', detail: changes.join(', ') });

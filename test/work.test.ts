@@ -12,7 +12,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { configDir, credentialFilePath } from '../src/hub.ts';
-import { owenloopSettingsPath, readOwenloopSettingsRaw, writeOwenloopHubOrigin } from '../src/work-settings.ts';
+import { owenloopSettingsPath, readOwenloopSettingsRaw, writeOwenloopDefaultAccount, writeOwenloopHubOrigin } from '../src/work-settings.ts';
 import { recordHubOrigin } from '../packages/work/src/settings/provision.ts';
 import { settingsPath as workSettingsPath } from '../packages/work/src/settings/settings.ts';
 
@@ -139,5 +139,36 @@ test('shared owenloop config keeps credentials and lock siblings byte-identical 
       rmSync(xdg, { recursive: true, force: true });
       rmSync(home, { recursive: true, force: true });
     }
+  }
+});
+
+test('writeOwenloopDefaultAccount: validates ACCOUNT_RE, writes, and clears with undefined while preserving other keys', () => {
+  const home = freshHome();
+  try {
+    const env = { HOME: home };
+    const path = owenloopSettingsPath(env);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ hubOrigin: 'https://api.owenloop.com', dispatchCap: 4 }));
+
+    for (const bad of ['', '   ', '-leading', 'has space', 'foo/bar', 'a'.repeat(65)]) {
+      assert.throws(() => writeOwenloopDefaultAccount(env, bad), /invalid defaultAccount/);
+    }
+
+    const first = writeOwenloopDefaultAccount(env, 'buildbox.01');
+    assert.equal(first.previous, undefined);
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), {
+      hubOrigin: 'https://api.owenloop.com',
+      dispatchCap: 4,
+      defaultAccount: 'buildbox.01',
+    });
+
+    const cleared = writeOwenloopDefaultAccount(env, undefined);
+    assert.equal(cleared.previous, 'buildbox.01');
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), {
+      hubOrigin: 'https://api.owenloop.com',
+      dispatchCap: 4,
+    });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
