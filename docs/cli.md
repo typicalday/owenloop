@@ -896,19 +896,13 @@ Producer artifacts still require signed value and producer-chain verification.
 
 The holder rechecks the live order and input witnesses before writes, including
 a second check after submission signing. A moved input version or value, lost
-claim, unavailable Service witness, or unsupported feedback refuses the operation.
-The v2 holder cannot fall back to legacy verification. Rework feedback and
-routing require their separate authority migration; this input protocol does
-not authorize them.
-
-After the Service supports the rework projection, operators can set
-`OWENLOOP_NATIVE_REWORK_FEEDBACK=omit-v1` on ordinary agent shifts. The agent
-checks each assignment with the Service before starting. On rework the model
-receives current verified inputs and owed output versions with
-`reworkFeedback: "withheld"`. Review text and the previous output stay private.
-Use a Service that supports `complete_groups/v1/whats_next` for native rework.
-This claim lane defers a partial exclusive offer while its sibling is waiting
-for a human answer.
+claim, or unavailable Service witness refuses the operation.
+The v2 holder cannot fall back to legacy verification. Rework feedback
+(`judgmentRejects`, `schemaRejects`, and the `reasons` thread on each owed
+output) is projected directly through the Service v2 observation and committed
+to by the admission digest so agents and Phase 4 session resume receive the
+exact feedback thread out of the box. Optional signed reviewer witness checks
+remain opt-in via `OWENLOOP_REVIEWER_WITNESS_SOCKET`.
 
 Route siblings can be submitted when the Service projects them as owed by the
 current run. An older Service that cannot project a sibling's issued target

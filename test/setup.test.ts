@@ -185,9 +185,10 @@ test('setup: fresh machine, scripted --new-agent runs steps 2-8 in order and con
   assert.equal(human.accessToken, 'mcpat_access');
   assert.ok(t.store.get(kcKey(ORIGIN, { principal: 'agent', account: 'buildbox' })), 'agent:buildbox stored');
 
-  // owenloop settings written with hubOrigin = the hub.
+  // owenloop settings written with hubOrigin = the hub and defaultAccount = the chosen non-default agent name.
   const settings = JSON.parse(readFileSync(owenloopSettingsPath(t.io.env), 'utf8'));
   assert.equal(settings.hubOrigin, ORIGIN);
+  assert.equal(settings.defaultAccount, 'buildbox');
   const rosterFile = crewRosterPath(t.io.env, 'personal-alex');
   assert.equal(existsSync(rosterFile), true, 'setup materializes an empty strongest-layer roster for the agent crew');
   assert.deepEqual(JSON.parse(readFileSync(rosterFile, 'utf8')).roster, {});
@@ -198,6 +199,25 @@ test('setup: fresh machine, scripted --new-agent runs steps 2-8 in order and con
   assert.equal(summary.hub, ORIGIN);
   assert.ok(Array.isArray(summary.doctor.checks) && summary.doctor.checks.length >= 5, 'doctor checks present');
 
+  assertNoOlp(t);
+});
+
+test('setup: re-running with default agent clears stale non-default defaultAccount in settings.json', async () => {
+  const { routes } = makeIdentityHub();
+  const { fetch } = routedFetch(routes);
+  const t = makeIo({ fetch, onOpenUrl: driveCallback() });
+
+  assert.equal(await mainAsync(['setup', '--hub', HUB, '--new-agent', 'buildbox'], t.io), 0, t.err.join('\n'));
+  assert.equal(JSON.parse(readFileSync(owenloopSettingsPath(t.io.env), 'utf8')).defaultAccount, 'buildbox');
+
+  // Remove the previous buildbox credential slot so setup mints/selects the 'default' agent.
+  t.store.delete(kcKey(ORIGIN, { principal: 'agent', account: 'buildbox' }));
+  t.out.length = 0;
+  t.err.length = 0;
+  assert.equal(await mainAsync(['setup', '--hub', HUB, '--new-agent', 'default'], t.io), 0, t.err.join('\n'));
+  const settings = JSON.parse(readFileSync(owenloopSettingsPath(t.io.env), 'utf8')) as Record<string, unknown>;
+  assert.equal(settings.hubOrigin, ORIGIN);
+  assert.equal('defaultAccount' in settings, false, 'stale non-default defaultAccount must be cleared');
   assertNoOlp(t);
 });
 

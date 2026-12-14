@@ -41,6 +41,8 @@ import { type Roster, validateRoster } from '../agent/capability-model.ts';
 export interface Settings {
   /** Default hub origin when `--origin` is omitted. */
   hubOrigin?: string;
+  /** Default Scoped Identity account when `--as` and `OWENLOOP_ACCOUNT` are omitted. */
+  defaultAccount?: string;
   /** Bundle cache root; overrides the XDG default (see bundle/cache.ts). */
   cacheDir?: string;
   /** Shift in-flight state dir; fallback below `--state-dir`/env. */
@@ -171,6 +173,7 @@ export interface Settings {
 /** The known settings keys, in the order `owenloop work settings` prints them. */
 export const KNOWN_SETTINGS_KEYS = [
   'hubOrigin',
+  'defaultAccount',
   'cacheDir',
   'stateDir',
   'dispatchCap',
@@ -253,6 +256,8 @@ export function settingsPath(env: Record<string, string | undefined>): string {
  * `dispatchCap` must be a positive integer; `commandRouting` must be one of the
  * two literals. Any other type on a known key is a hard error.
  */
+const ACCOUNT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
 export function validateSettings(raw: unknown, path: string): ValidatedSettings {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     const got = Array.isArray(raw) ? 'array' : raw === null ? 'null' : typeof raw;
@@ -265,8 +270,11 @@ export function validateSettings(raw: unknown, path: string): ValidatedSettings 
       `invalid settings file at ${path}: '${key}' must be ${expected}, got ${JSON.stringify(value)}`,
     );
 
-  for (const key of ['hubOrigin', 'cacheDir', 'stateDir', 'shiftLogDir', 'workRoot', 'workRepo'] as const) {
+  for (const key of ['hubOrigin', 'defaultAccount', 'cacheDir', 'stateDir', 'shiftLogDir', 'workRoot', 'workRepo'] as const) {
     if (key in obj && typeof obj[key] !== 'string') throw bad(key, 'a string', obj[key]);
+  }
+  if ('defaultAccount' in obj && !ACCOUNT_RE.test(obj['defaultAccount'] as string)) {
+    throw bad('defaultAccount', 'a valid account name (1–64 chars matching /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)', obj['defaultAccount']);
   }
   if ('shiftLogMaxAgeMs' in obj) {
     // NON-NEGATIVE, not positive: 0 means "reap every completed run's log at the

@@ -56,7 +56,7 @@ import { valueDigestHex } from '../../../../src/crypto/canonical.ts';
 import type { SshProcessAdapter } from '../../../../src/crypto/ssh.ts';
 import type { ConsumedVerifier } from '../consumed-verifier.ts';
 import type { NativeReviewerFeedback, VerifiedReviewerCorrection } from '../hosted/reviewer-feedback.ts';
-import { hasUnsupportedFeedback, type TrustedInputAdmission } from '../hosted/trusted-input-admission.ts';
+import type { TrustedInputAdmission } from '../hosted/trusted-input-admission.ts';
 import { createHoldLoop, type HoldLoop, type HoldOutcome } from './loop.ts';
 
 export const HOLD_MCP_TOOL_NAMES = ['get_order', 'submit', 'reject', 'ask', 'put_file_artifact'] as const;
@@ -88,8 +88,6 @@ export interface HoldMcpDeps {
   requireTrustedInputV2?: boolean;
   /** Let a native model tool reread a transiently unavailable witness for its held order. */
   retryTrustedInputReads?: boolean;
-  /** Only for a private get_order-only mount wrapped by conditional-v1 submit. */
-  owedVersionMode?: 'conditional-v1';
   /** B3 holder tag; rides get_order/heartbeat when known. */
   holder?: ContactHolder;
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -161,7 +159,7 @@ function guessContentType(path: string): string {
  * particular, hub-carried static extensions, schema and previousValue do not
  * inherit authenticity from a valid consumes/reasons proof. */
 function orderView(res: GetOrderResponse, inputWitnesses?: Array<{ path: string; version: number; present: boolean }>,
-  feedbackOmitted?: true, corrections?: VerifiedReviewerCorrection[]): unknown {
+  corrections?: VerifiedReviewerCorrection[]): unknown {
   const order = res.order;
   if (order === null) return { workflow: res.workflow, run: res.run, order: null };
   return {
@@ -177,16 +175,13 @@ function orderView(res: GetOrderResponse, inputWitnesses?: Array<{ path: string;
       outputs: order.outputs,
       consumes: order.consumes,
       ...(inputWitnesses === undefined ? {} : { inputWitnesses }),
-      ...(feedbackOmitted && !corrections?.length ? { reworkFeedback: 'withheld' } : {}),
       ...(corrections?.length ? { reviewerCorrections: corrections } : {}),
       owes: order.owes.map((owed) => ({
 	path: owed.path,
 	...(owed.version === undefined ? {} : { version: owed.version }),
-	...(feedbackOmitted ? {} : {
-	  judgmentRejects: owed.judgmentRejects,
-	  schemaRejects: owed.schemaRejects,
-	  reasons: owed.reasons,
-	}),
+	judgmentRejects: owed.judgmentRejects,
+	schemaRejects: owed.schemaRejects,
+	reasons: owed.reasons,
       })),
     },
   };
@@ -200,9 +195,6 @@ function orderView(res: GetOrderResponse, inputWitnesses?: Array<{ path: string;
  * starts `loop.run()`, and pumps stdin — stopping the loop on stdin EOF.
  */
 export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
-  if (deps.owedVersionMode && (deps.tools?.length !== 1 || deps.tools[0] !== 'get_order')) {
-    throw new Error('conditional owed-version refresh requires a private get_order-only mount');
-  }
   const { hub, workflow, run } = deps;
   const holderReq = deps.holder !== undefined ? { holder: deps.holder } : {};
 
@@ -211,7 +203,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
   // a tool call gates it; only a gated response may populate `captured` and reach
   // either the model or submit-proof construction.
   let v2Required = deps.requireTrustedInputV2 === true;
-  let v2Pin: { packetDigest: string; witnessDigest: string; feedbackOmitted?: true } | undefined;
+  let v2Pin: { packetDigest: string; witnessDigest: string } | undefined;
   let inputWitnesses: Array<{ path: string; version: number; present: boolean }> | undefined;
   let firstContact: GetOrderResponse | undefined;
   let captured: GetOrderResponse | undefined;
@@ -357,8 +349,10 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
     // A routing sidecar also leaves the static compatibility branch, even
     // when empty or null. Its presence cannot authorize a legacy write while
     // Service independently refuses routing until its signed protocol is ready.
-    const hasFeedback = hasUnsupportedFeedback(res.order);
-    v2Required ||= (deps.trustedInputV2 !== undefined && (res.order.inputs.length > 0 || hasFeedback))
+    const hasReworkFeedback = res.order.owes.some(
+      (owed) => owed.reasons.length > 0 || owed.judgmentRejects > 0 || owed.schemaRejects > 0,
+    );
+    v2Required ||= (deps.trustedInputV2 !== undefined && (res.order.inputs.length > 0 || hasReworkFeedback))
       || res.order.inputs.some(path => !Object.hasOwn(res.order!.consumes, path))
       || Object.hasOwn(res.order, 'routing');
     if (!v2Required) {
@@ -399,19 +393,17 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
 	const stopped = terminalGuard(requestRevision);
 	if (stopped !== undefined) return stopped;
       }
-      const packetDigest = deps.owedVersionMode ? observed.stablePacketDigest : observed.packetDigest;
-      if (packetDigest === undefined) return textResult({ error: 'trusted input v2 refusal: stable claim binding unavailable' }, true);
+      const packetDigest = observed.packetDigest;
       if (v2Pin && (v2Pin.packetDigest !== packetDigest || v2Pin.witnessDigest !== observed.witnessDigest)) {
 	captured = undefined;
 	return textResult({ error: 'trusted input v2 refusal: claim input observation changed' }, true);
       }
-      v2Pin ??= { packetDigest, witnessDigest: observed.witnessDigest,
-	...(observed.feedbackOmitted ? { feedbackOmitted: true } : {}) };
+      v2Pin ??= { packetDigest, witnessDigest: observed.witnessDigest };
       inputWitnesses = observed.inputs.map(({ path, version, present }) => ({ path, version, present }));
       return undefined;
     }
     const hasConsumedData = Object.keys(res.order.consumes).length > 0
-      || res.order.owes.some((owed) => owed.reasons.length > 0 || owed.proof !== undefined);
+      || res.order.owes.some((owed) => owed.proof !== undefined);
     if (deps.consumedVerifier === undefined) {
       if (!hasConsumedData) return undefined;
       return textResult({
@@ -432,7 +424,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
 
   function gatedView(res: GetOrderResponse, revision: number, witnesses?: Array<{ path: string; version: number; present: boolean }>,
     corrections?: VerifiedReviewerCorrection[]): ToolResult {
-    const result = textResult(orderView(res, witnesses, v2Pin?.feedbackOmitted, corrections));
+    const result = textResult(orderView(res, witnesses, corrections));
     gatedResults.set(result, { response: res, revision });
     return result;
   }

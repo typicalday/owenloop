@@ -32,14 +32,28 @@ export type RecordHubOriginResult =
  *   - present, normalizes equal → `unchanged`, no write (file byte-identical).
  *   - present, differs (or does not itself normalize) → `conflict`, no write.
  */
-export function recordHubOrigin(env: Record<string, string | undefined>, origin: string): RecordHubOriginResult {
+export function recordHubOrigin(
+  env: Record<string, string | undefined>,
+  origin: string,
+  defaultAccount?: string,
+): RecordHubOriginResult {
   const path = settingsPath(env);
   const { settings } = inspectSettings(env);
   const existing = settings.hubOrigin;
+  const pendingAccount =
+    defaultAccount !== undefined && defaultAccount.trim() !== '' && defaultAccount !== 'default'
+    && settings.defaultAccount === undefined
+      ? defaultAccount
+      : undefined;
 
   if (existing === undefined || existing.trim() === '') {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `${JSON.stringify({ ...settings, hubOrigin: origin }, null, 2)}\n`);
+    const next = {
+      ...settings,
+      hubOrigin: origin,
+      ...(pendingAccount !== undefined ? { defaultAccount: pendingAccount } : {}),
+    };
+    writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`);
     return { outcome: 'written', path };
   }
 
@@ -50,6 +64,13 @@ export function recordHubOrigin(env: Record<string, string | undefined>, origin:
     return { outcome: 'conflict', path, existing };
   }
 
-  if (normalizedExisting === origin) return { outcome: 'unchanged', path };
+  if (normalizedExisting === origin) {
+    if (pendingAccount !== undefined) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, `${JSON.stringify({ ...settings, defaultAccount: pendingAccount }, null, 2)}\n`);
+      return { outcome: 'written', path };
+    }
+    return { outcome: 'unchanged', path };
+  }
   return { outcome: 'conflict', path, existing };
 }

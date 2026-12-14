@@ -199,9 +199,12 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     return 2;
   }
 
+  const envAccount = env['OWENLOOP_ACCOUNT']?.trim();
+  const settingsAccount = settings.defaultAccount?.trim();
+  const listAccount = (envAccount ? envAccount : undefined) ?? (settingsAccount ? settingsAccount : undefined) ?? 'default';
   const bearerArgs: ResolveBearerArgs =
     parsed.action === 'list'
-      ? { principal: 'agent', origin, account: env['OWENLOOP_ACCOUNT'] ?? 'default', env }
+      ? { principal: 'agent', origin, account: listAccount, env }
       : { principal: 'human', origin, env };
   const bearer = await (deps.resolveBearer ?? resolveBearer)(bearerArgs);
   if (!bearer.ok) {

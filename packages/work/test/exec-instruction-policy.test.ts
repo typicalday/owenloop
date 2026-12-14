@@ -194,3 +194,44 @@ for (const preset of ['L0', 'L1', 'L2'] as const) {
     assert.match(result.reason, /unsigned/);
   });
 }
+
+test('resolveHostedStep honors defPolicy for agent steps while always enforcing on command steps and invalid signatures', async () => {
+  const installed = await fixture();
+  for (const policy of ['warn', 'off', 'enforce'] as const) {
+    const warnings: string[] = [];
+    const resolver = createStoreInstructionResolver({
+      projectRoot: installed.projectRoot,
+      globalRoot: installed.globalRoot,
+      verifier: createBundleIngestor(),
+      defPolicy: policy,
+      warn: (line) => warnings.push(line),
+      definitionVerifier: () => verdict('unsigned'),
+    });
+    const agentRes = await resolver.resolveHostedStep!(order(installed.defDigest, 'agent-step'));
+    if (policy === 'enforce') {
+      refusal(agentRes);
+      assert.match(agentRes.reason, /unverified-def/);
+      assert.deepEqual(warnings, []);
+    } else {
+      assert.equal(agentRes.ok, true);
+      assert.equal(warnings.length, policy === 'warn' ? 1 : 0);
+    }
+
+    // Command steps ALWAYS refuse unsigned definitions in resolveHostedStep regardless of defPolicy.
+    const cmdRes = await resolver.resolveHostedStep!(order(installed.defDigest, 'command-step', 'command'));
+    refusal(cmdRes);
+    assert.match(cmdRes.reason, /unverified-def/);
+  }
+
+  // Invalid signatures ALWAYS fail closed even under defPolicy=off.
+  const invalidResolver = createStoreInstructionResolver({
+    projectRoot: installed.projectRoot,
+    globalRoot: installed.globalRoot,
+    verifier: createBundleIngestor(),
+    defPolicy: 'off',
+    definitionVerifier: () => verdict('invalid'),
+  });
+  const invalidRes = await invalidResolver.resolveHostedStep!(order(installed.defDigest, 'agent-step'));
+  refusal(invalidRes);
+  assert.match(invalidRes.reason, /unverified-def/);
+});

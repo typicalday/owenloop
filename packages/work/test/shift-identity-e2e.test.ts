@@ -6,7 +6,7 @@
  * presence names remain distinct, and socket `clock_in` changes only the scope
  * of the daemon that received the request.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -133,6 +133,71 @@ test('two identical-argv shift children get distinct presence names, and clock_i
   } finally {
     shiftA.child.kill('SIGKILL');
     shiftB.child.kill('SIGKILL');
+    server.close();
+  }
+});
+
+test('shift resolves account with precedence --as > OWENLOOP_ACCOUNT > settings.defaultAccount > default', async () => {
+  const { origin, reqs, server } = await startMockHub((verb) => {
+    switch (verb) {
+      case 'wake':
+        return { text: '', cursor: 1, changed: false };
+      case 'presence_ping':
+        return { text: '', ok: true, name: 'p', lastSeen: 1 };
+      default:
+        return { text: '' };
+    }
+  });
+  try {
+    mkdirSync(join(configDir, '.owenloop'), { recursive: true });
+    writeFileSync(
+      join(configDir, '.owenloop', 'settings.json'),
+      JSON.stringify({ hubOrigin: origin, defaultAccount: 'from-settings' }),
+    );
+    writeFileSync(
+      join(configDir, '.owenloop', 'credentials.json'),
+      JSON.stringify({
+        version: 2,
+        hubs: {
+          [origin]: {
+            'agent:from-settings': { kind: 'agent', accessToken: 'tok-settings' },
+            'agent:from-env': { kind: 'agent', accessToken: 'tok-env' },
+            'agent:from-flag': { kind: 'agent', accessToken: 'tok-flag' },
+          },
+        },
+      }),
+    );
+
+    const cases: Array<{ label: string; extraArgs: string[]; envAccount?: string; expectedToken: string; stateDir: string; cacheDir: string }> = [
+      { label: 'settings.defaultAccount', extraArgs: [], expectedToken: 'tok-settings', stateDir: stateDirA, cacheDir: cacheDirA },
+      { label: 'OWENLOOP_ACCOUNT', extraArgs: [], envAccount: 'from-env', expectedToken: 'tok-env', stateDir: stateDirB, cacheDir: cacheDirB },
+      { label: '--as flag', extraArgs: ['--as', 'from-flag'], envAccount: 'from-env', expectedToken: 'tok-flag', stateDir: join(root, 'state-c'), cacheDir: join(root, 'cache-c') },
+    ];
+
+    for (const c of cases) {
+      const startIdx = reqs.length;
+      const shift = spawnShift(
+        ['crew-a', '--cap', '2', '--poll-interval', '25', '--cache-dir', c.cacheDir, '--state-dir', c.stateDir, ...c.extraArgs],
+        {
+          HOME: configDir,
+          OWENLOOP_CONFIG_DIR: undefined,
+          OWENLOOP_TOKEN: '',
+          OWENLOOP_NO_KEYCHAIN: '1',
+          ...(c.envAccount !== undefined ? { OWENLOOP_ACCOUNT: c.envAccount } : { OWENLOOP_ACCOUNT: '' }),
+        },
+      );
+      try {
+        await shift.ready;
+        await until(() => reqs.slice(startIdx).some((r) => r.verb === 'presence_ping'), `presence ping for ${c.label}`);
+        const ping = reqs.slice(startIdx).find((r) => r.verb === 'presence_ping');
+        assert.equal(ping?.auth, `Bearer ${c.expectedToken}`, `account precedence failed for ${c.label}`);
+        await shift.request({ op: 'end' });
+        assert.equal(await shift.exited, 0, `${c.label} stderr:\n${shift.stderr()}`);
+      } finally {
+        if (shift.child.exitCode === null) shift.child.kill('SIGKILL');
+      }
+    }
+  } finally {
     server.close();
   }
 });

@@ -19,7 +19,8 @@ import type { TrustedReferenceV2 } from '../src/hosted/trusted-reference-v2.ts';
 const expected = { workflow: 'wf_example', run: 'run_example' };
 const available = (): TrustedReferenceV2 => ({ protocol: 'trusted-reference-read-v2', state: 'available', ...expected,
   order: { ...expected, step: 'planner', key: '', defDigest: 'a'.repeat(64), inputs: ['optional'], outputs: ['plan'],
-    consumes: {}, consumedFingerprint: { optional: 1 }, owes: [{ path: 'plan', version: 1 }] },
+    consumes: {}, consumedFingerprint: { optional: 1 },
+    owes: [{ path: 'plan', version: 1, judgmentRejects: 0, schemaRejects: 0, reasons: [] }] },
   inputs: [{ path: 'optional', version: 1, present: false }], lease: { claimed: true } }) as unknown as TrustedReferenceV2;
 
 test('writable v2 judge binds a verdict to the exact witnessed producer artifact', async () => {
@@ -27,7 +28,7 @@ test('writable v2 judge binds a verdict to the exact witnessed producer artifact
     consumes: [parseConsume('result')] } as unknown as StepDef;
   const wire = available();
   Object.assign(wire.order, { step: step.name, judge: 'result', inputs: ['result'], outputs: ['result'],
-    owes: [{ path: 'result', version: 3 }], consumes: { result: 'sample' },
+    owes: [{ path: 'result', version: 3, judgmentRejects: 0, schemaRejects: 0, reasons: [] }], consumes: { result: 'sample' },
     consumedFingerprint: { result: 2 }, consumesProof: JSON.stringify({ result: 'producer-envelope' }) });
   wire.inputs = [{ path: 'result', version: 2, present: true, value: 'sample' }];
   const gate = (source = wire, pinned = step, inputAlias = false, validProof = true) =>
@@ -93,8 +94,25 @@ test('v2 admission binds the child to the independent Service read and refuses c
     { ok: false, reason: 'canonical-workflow-changed' });
 });
 
-test('strict v2 parser preserves absent witness and refuses malformed authority', () => {
+test('strict v2 parser preserves absent witness and rework feedback while refusing malformed authority', () => {
   assert.deepEqual(parseTrustedReferenceV2(available(), expected), available());
+  const withFeedback = structuredClone(available());
+  withFeedback.order.owes[0] = {
+    path: 'plan',
+    version: 2,
+    judgmentRejects: 1,
+    schemaRejects: 0,
+    reasons: [{
+      at: 1_700_000_000_000.5,
+      action: 'reject',
+      kind: 'judgment',
+      by: 'r'.repeat(512),
+      text: 'Add error handling for empty inputs',
+      fromVersion: 1,
+      requested: 'd'.repeat(4096),
+    }],
+  };
+  assert.deepEqual(parseTrustedReferenceV2(withFeedback, expected), withFeedback);
   const bad = (change: (wire: ReturnType<typeof available>) => void) => {
     const wire = structuredClone(available());
     change(wire);
@@ -107,10 +125,23 @@ test('strict v2 parser preserves absent witness and refuses malformed authority'
   bad(wire => { wire.order.inputs.push('unknown'); });
   bad(wire => { (wire.order as unknown as Record<string, unknown>).crews = 'builders'; });
   bad(wire => { (wire.order as unknown as Record<string, unknown>).escalated = false; });
+  bad(wire => { (wire.order.owes[0] as unknown as Record<string, unknown>).previousValue = 'leaked'; });
+  bad(wire => { (wire.order.owes[0] as unknown as Record<string, unknown>).proof = 'leaked'; });
+  bad(wire => { wire.order.owes[0]!.judgmentRejects = -1; });
+  bad(wire => { wire.order.owes[0]!.schemaRejects = -1; });
+  bad(wire => { wire.order.owes[0]!.reasons = [{ at: 1, action: 'bogus', kind: 'judgment', by: 'r', text: 'x' }]; });
+  bad(wire => { wire.order.owes[0]!.reasons = [{ at: 1, action: 'reject', kind: 'bogus', by: 'r', text: 'x' }]; });
+  bad(wire => { wire.order.owes[0]!.reasons = [{ at: -1, action: 'reject', kind: 'judgment', by: 'r', text: 'x' }]; });
+  bad(wire => { wire.order.owes[0]!.reasons = [{ at: 1, action: 'reject', kind: 'judgment', by: 'r'.repeat(513), text: 'x' }]; });
+  bad(wire => { wire.order.owes[0]!.reasons = [{ at: 1, action: 'reject', kind: 'judgment', by: 'r', text: 'x', requested: 'd'.repeat(4097) }]; });
+  bad(wire => { (wire as unknown as Record<string, unknown>).feedback = 'omitted-v1'; });
   assert.throws(() => parseTrustedReferenceV2({ ...available(), protocol: 'trusted-reference-read-v1' }, expected));
   assert.throws(() => parseTrustedReferenceV2({ ...available(), extra: true }, expected));
-  assert.deepEqual(parseTrustedReferenceV2({ protocol: 'trusted-reference-read-v2', state: 'unavailable', ...expected }, expected),
-    { protocol: 'trusted-reference-read-v2', state: 'unavailable', ...expected });
+  assert.throws(() => parseTrustedReferenceV2({ protocol: 'trusted-reference-read-v2', state: 'unsupported-feedback', ...expected }, expected));
+  for (const state of ['unavailable', 'stale', 'denied', 'routing-unsupported'] as const) {
+    assert.deepEqual(parseTrustedReferenceV2({ protocol: 'trusted-reference-read-v2', state, ...expected }, expected),
+      { protocol: 'trusted-reference-read-v2', state, ...expected });
+  }
 });
 
 test('worker-owned HTTPS POST binds bearer/body, refuses redirect, old Service, and non-no-store response', async () => {
@@ -453,7 +484,7 @@ test('a late native judge witness is refused and can only retry with fresh held 
   let elapsed = 0;
   let checks = 0;
   let leaseClosed = false;
-  const admission = createTrustedInputV2Admission({ expected, omitUnsupportedFeedback: true,
+  const admission = createTrustedInputV2Admission({ expected,
     now: () => wall, elapsedNow: () => elapsed,
     reader: { async read() {
 	return leaseClosed ? { protocol: direct.protocol, state: 'unavailable', ...expected } : direct;
@@ -478,12 +509,13 @@ test('a late native judge witness is refused and can only retry with fresh held 
   assert.equal(checks, 3);
 });
 
-test('slow native rework takes a fresh witness for the same child and rechecks its proof', async (t) => {
+test('slow native rework takes a fresh witness for the same child, rechecks its proof, and preserves real reasons', async (t) => {
   const cases = {
     unchanged: undefined,
     inputMoved: 'claim-input-observation-changed',
     childMoved: 'claim-input-observation-changed',
     owedMoved: 'claim-input-observation-changed',
+    reasonMoved: 'claim-input-observation-changed',
     leaseClosed: 'service-unavailable',
     freshReadExpired: 'observation-expired',
     proofRevoked: 'producer-proof-refused',
@@ -491,29 +523,29 @@ test('slow native rework takes a fresh witness for the same child and rechecks i
   };
   for (const [scenario, refusal] of Object.entries(cases)) {
     await t.test(scenario, async () => {
+      const reworkReason = { at: 100, action: 'reject', kind: 'judgment', by: 'reviewer', text: 'fix missing test' };
       const direct = available();
       direct.workflow = direct.order.workflow = 'wf_child';
-      direct.feedback = 'omitted-v1';
+      direct.order.owes = [{ path: 'plan', version: 1, judgmentRejects: 1, schemaRejects: 0, reasons: [reworkReason] }];
       const step = { name: 'planner', consumes: [parseConsume('optional')],
 	produces: [parseProduce('plan')] } as StepDef;
       const privateOrder = { ...direct.order, owes: [{ path: 'plan', version: 1,
-	reasons: [{ at: 100, action: 'reject', kind: 'judgment', by: 'reviewer', text: 'private review' }],
-	judgmentRejects: 1, schemaRejects: 0 }] };
+	reasons: [reworkReason], judgmentRejects: 1, schemaRejects: 0 }] };
       let wall = 1_000;
       let elapsed = 0;
       let reads = 0;
       let proofs = 0;
       const advance = (ms: number) => { wall += ms; elapsed += ms; };
-      const admission = createTrustedInputV2Admission({ expected, omitUnsupportedFeedback: true,
+      const admission = createTrustedInputV2Admission({ expected,
 	now: () => wall, elapsedNow: () => elapsed,
-	reader: { async read(_signal, feedback) {
-	  assert.equal(feedback, 'omit-v1');
+	reader: { async read() {
 	  if (++reads === 1) return direct;
 	  advance(scenario === 'freshReadExpired' ? 5_000 : 100);
 	  if (scenario === 'leaseClosed') return { protocol: direct.protocol, state: 'unavailable', ...expected };
 	  const next = structuredClone(direct);
 	  if (scenario === 'inputMoved') next.inputs[0]!.version = next.order.consumedFingerprint!.optional = 2;
 	  if (scenario === 'owedMoved') next.order.owes[0]!.version = 2;
+	  if (scenario === 'reasonMoved') next.order.owes[0]!.reasons[0]!.text = 'mutated feedback';
 	  if (scenario === 'childMoved') next.workflow = next.order.workflow = 'wf_other';
 	  return next;
 	} },
@@ -530,6 +562,7 @@ test('slow native rework takes a fresh witness for the same child and rechecks i
 	async consumedVerifier(order, options) {
 	  assert.equal(options.hardRule, true);
 	  assert.equal(order.workflow, 'wf_child');
+	  assert.deepEqual(order.owes[0]!.reasons, [], 'reasons are stripped only for consumedVerifier');
 	  if (++proofs === 2 && scenario === 'proofRevoked') return { ok: false, reason: 'revoked' };
 	  return { ok: true, order, warnings: [] };
 	},
@@ -541,12 +574,95 @@ test('slow native rework takes a fresh witness for the same child and rechecks i
 	assert.equal(proofs, 2);
 	assert.equal(result.observedAt, 6_100);
 	assert.equal(result.expiresAt, 11_100);
-	assert.equal(result.feedbackOmitted, true);
-	assert.deepEqual(result.order.owes[0]!.reasons, []);
+	assert.equal(result.order.owes[0]!.judgmentRejects, 1);
+	assert.deepEqual(result.order.owes[0]!.reasons, [reworkReason]);
       }
       assert.equal(reads, scenario === 'onlyWallExpired' ? 1 : 2);
     });
   }
+});
+
+test('v2 admission refuses privateOrder/v2 feedback mismatch and binds real feedback in packetDigest', async () => {
+  const direct = available();
+  const reasonA = { at: 100, action: 'reject', kind: 'judgment', by: 'reviewer', text: 'reason A' };
+  const reasonB = { at: 200, action: 'reject', kind: 'judgment', by: 'reviewer', text: 'reason B' };
+  direct.order.owes = [{ path: 'plan', version: 2, judgmentRejects: 1, schemaRejects: 0, reasons: [reasonA] }];
+  const step = { name: 'planner', consumes: [parseConsume('optional')], produces: [parseProduce('plan')] } as StepDef;
+  const makeAdmission = (wire: TrustedReferenceV2, hardRule?: boolean) => createTrustedInputV2Admission({
+    expected,
+    hardRule,
+    reader: { read: async () => wire },
+    instructions: {
+      resolveCommand: async () => ({ ok: false, kind: 'unknown-step', reason: 'unused' }),
+      resolveStep: async () => ({ ok: true, step }),
+      resolveHostedStep: async () => ({ ok: true, step, declaredInputs: [{ name: 'optional', producer: 'human', seedOwed: false }], callsProducers: {} }),
+    },
+    consumedVerifier: async (order, options) => {
+      if (hardRule === false) assert.equal(options.hardRule, false);
+      return { ok: true, order, warnings: [] };
+    },
+  });
+  const matching = await makeAdmission(direct, false).observe({ ...direct.order });
+  assert.equal(matching.ok, true);
+  if (matching.ok) {
+    assert.deepEqual(matching.order.owes[0]!.reasons, [reasonA]);
+  }
+  const mismatched = await makeAdmission(direct).observe({
+    ...direct.order,
+    owes: [{ path: 'plan', version: 2, judgmentRejects: 1, schemaRejects: 0, reasons: [reasonB] }],
+  });
+  assert.deepEqual(mismatched, { ok: false, reason: 'private-order-v2-mismatch' });
+
+  const directB = structuredClone(direct);
+  directB.order.owes[0]!.reasons = [reasonB];
+  const matchingB = await makeAdmission(directB).observe({ ...directB.order });
+  assert.equal(matchingB.ok, true);
+  if (matching.ok && matchingB.ok) {
+    assert.notEqual(matching.packetDigest, matchingB.packetDigest, 'packetDigest commits to rework feedback');
+  }
+});
+
+test('bindTrustedReferenceV2 returns intact owes and always forces hardRule:true on command steps', async () => {
+  const reworkReason = { at: 42, action: 'reject', kind: 'judgment', by: 'reviewer', text: 'fix it' };
+  const wire = available();
+  wire.order.owes = [{ path: 'plan', version: 2, judgmentRejects: 1, schemaRejects: 0, reasons: [reworkReason] }];
+  const agentStep = { name: 'planner', consumes: [parseConsume('optional')], produces: [parseProduce('plan')] } as StepDef;
+  const cmdStep = { ...agentStep, executor: 'command', command: 'echo ok' } as StepDef;
+
+  const seenHardRules: boolean[] = [];
+  const boundAgent = await bindTrustedReferenceV2({
+    response: wire,
+    expected: { ...expected, defDigest: wire.order.defDigest, step: 'planner', key: '' },
+    step: agentStep,
+    declaredInputs: [{ name: 'optional', producer: 'human', seedOwed: false }],
+    callsProducers: {},
+    hardRule: false,
+    consumedVerifier: async (order, opts) => {
+      seenHardRules.push(opts.hardRule);
+      assert.deepEqual(order.owes[0]!.reasons, []);
+      return { ok: true, order, warnings: [] };
+    },
+  });
+  assert.equal(boundAgent.ok, true);
+  if (boundAgent.ok) {
+    assert.equal(boundAgent.order.owes[0]!.judgmentRejects, 1);
+    assert.deepEqual(boundAgent.order.owes[0]!.reasons, [reworkReason]);
+  }
+
+  const boundCmd = await bindTrustedReferenceV2({
+    response: wire,
+    expected: { ...expected, defDigest: wire.order.defDigest, step: 'planner', key: '' },
+    step: cmdStep,
+    declaredInputs: [{ name: 'optional', producer: 'human', seedOwed: false }],
+    callsProducers: {},
+    hardRule: false,
+    consumedVerifier: async (order, opts) => {
+      seenHardRules.push(opts.hardRule);
+      return { ok: true, order, warnings: [] };
+    },
+  });
+  assert.equal(boundCmd.ok, true);
+  assert.deepEqual(seenHardRules, [false, true]);
 });
 
 

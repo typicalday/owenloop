@@ -8,11 +8,12 @@
  * `owenloop setup` can point `owenloop work` at the hub it just authenticated
  * against.
  *
- * This module writes exactly ONE key — `hubOrigin` — and preserves every other
- * key byte-for-byte (forward-compat with the execution settings' `cacheDir`,
- * `agentsDir`, `stateDir`, `dispatchCap`, `commandRouting`, and any future or
- * unknown key). It never writes a secret: nothing secret is in scope here by
- * construction (the hub ORIGIN is public).
+ * This module manages two public keys — `hubOrigin` and `defaultAccount` — and
+ * preserves every other key byte-for-byte (forward-compat with the execution
+ * settings' `cacheDir`, `agentsDir`, `stateDir`, `dispatchCap`,
+ * `commandRouting`, and any future or unknown key). It never writes a secret:
+ * nothing secret is in scope here by construction (the hub ORIGIN and account
+ * label are public).
  *
  * Corrupt-file policy: a settings file that exists but does not parse as a JSON
  * OBJECT is a hard error naming the path — the writer refuses to CLOBBER a file
@@ -90,6 +91,37 @@ export function writeOwenloopHubOrigin(env: Record<string, string | undefined>, 
   const existing = readOwenloopSettingsRaw(path);
   const previous = existing !== undefined && existing !== null && typeof existing.hubOrigin === 'string' ? existing.hubOrigin : undefined;
   const merged = { ...(existing ?? {}), hubOrigin: origin };
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileAtomic(path, `${JSON.stringify(merged, null, 2)}\n`);
+  return { path, previous };
+}
+
+const ACCOUNT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/**
+ * Set or clear ONLY the `defaultAccount` key in the execution settings file,
+ * preserving every other key. Used by `owenloop setup` when a non-default
+ * Scoped Identity name is chosen (or cleared when switching back to `default`)
+ * so `owenloop shift start` works with zero extra flags.
+ */
+export function writeOwenloopDefaultAccount(
+  env: Record<string, string | undefined>,
+  account: string | undefined,
+): OwenloopWriteResult {
+  if (account !== undefined && !ACCOUNT_RE.test(account)) {
+    throw new CliError(`invalid defaultAccount '${account}' — expected 1–64 chars matching ${ACCOUNT_RE.source}`);
+  }
+  const path = owenloopSettingsPath(env);
+  const existing = readOwenloopSettingsRaw(path);
+  const previous = existing !== undefined && existing !== null && typeof existing.defaultAccount === 'string'
+    ? existing.defaultAccount
+    : undefined;
+  const merged: Record<string, unknown> = { ...(existing ?? {}) };
+  if (account === undefined) {
+    delete merged.defaultAccount;
+  } else {
+    merged.defaultAccount = account;
+  }
   mkdirSync(dirname(path), { recursive: true });
   writeFileAtomic(path, `${JSON.stringify(merged, null, 2)}\n`);
   return { path, previous };

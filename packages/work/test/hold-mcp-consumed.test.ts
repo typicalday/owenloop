@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { createHoldMcp } from '../src/hold/mcp.ts';
+import { createConsumedVerifier } from '../src/consumed-verifier.ts';
 import type { ConsumedVerifier } from '../src/consumed-verifier.ts';
 import type { HubClient } from '../src/hub/client.ts';
 import type { GetOrderResponse, OrderPacket } from '../src/hub/types.ts';
@@ -149,4 +150,43 @@ test('a submit-fetched packet is not cached or submitted before consumed verific
   assert.equal((second as { isError?: boolean }).isError, true);
   assert.equal(seen.length, 2);
   assert.deepEqual(calls, ['get_order', 'get_order']);
+});
+
+test('consumedVerifier ignores owes[].reasons when proof is absent, and refuses when proof is present and invalid', async () => {
+  const warnings: string[] = [];
+  const verifier = createConsumedVerifier({
+    env: {},
+    now: () => 1_700_000_000_000,
+    artifactPolicy: 'enforce',
+    warn: (line) => warnings.push(line),
+  });
+  const reworkOrder: OrderPacket = {
+    workflow: 'wf-rework',
+    run: 'run-rework',
+    step: 'builder',
+    key: '',
+    defDigest: 'a'.repeat(64),
+    inputs: [],
+    outputs: ['out'],
+    consumes: {},
+    owes: [{
+      path: 'out',
+      version: 2,
+      judgmentRejects: 1,
+      schemaRejects: 0,
+      reasons: [{ at: 100, action: 'reject', kind: 'judgment', by: 'reviewer', text: 'fix it' }],
+    }],
+  };
+  const okRes = await verifier(reworkOrder, { hardRule: true });
+  assert.equal(okRes.ok, true);
+  if (okRes.ok) assert.deepEqual(okRes.warnings, []);
+  assert.deepEqual(warnings, []);
+
+  // Present proof must still be checked and refused under enforce / hardRule.
+  const badProofOrder: OrderPacket = {
+    ...reworkOrder,
+    owes: [{ ...reworkOrder.owes[0]!, proof: 'not-a-valid-dsse-envelope' }],
+  };
+  const refused = await verifier(badProofOrder, { hardRule: true });
+  assert.equal(refused.ok, false);
 });

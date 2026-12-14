@@ -34,7 +34,6 @@ test('the admitted set includes only names with a reachable child consumer', () 
       'OWENLOOP_CREDENTIAL_COMMAND',
       'OWENLOOP_CREDENTIAL_COMMAND_TIMEOUT_MS',
       'OWENLOOP_INSTRUCTION_CWD',
-      'OWENLOOP_NATIVE_REWORK_FEEDBACK',
       'OWENLOOP_NO_KEYCHAIN',
       'OWENLOOP_REVIEWER_WITNESS_KEY',
       'OWENLOOP_REVIEWER_WITNESS_SOCKET',

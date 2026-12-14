@@ -435,7 +435,12 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     process.stderr.write(`${roleLabel}: --as requires a non-empty account name\n`);
     return 2;
   }
-  const account = parsed.as ?? 'default';
+  const envAccount = env['OWENLOOP_ACCOUNT']?.trim();
+  const settingsAccount = settings.defaultAccount?.trim();
+  const account = parsed.as
+    ?? (envAccount !== undefined && envAccount !== '' ? envAccount : undefined)
+    ?? (settingsAccount !== undefined && settingsAccount !== '' ? settingsAccount : undefined)
+    ?? 'default';
 
   const now = () => Date.now();
   const shiftId = `shf_${randomUUID()}`;
@@ -596,19 +601,12 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     parsed.workRoots !== undefined && parsed.workRoots.length > 0
       ? parsed.workRoots.map((entry) => resolve(process.cwd(), entry))
       : resolveAllowedWorkdirRoots(env, settings.allowedWorkdirRoots, process.cwd());
-  const reworkFeedback = env['OWENLOOP_NATIVE_REWORK_FEEDBACK'];
-  if (reworkFeedback === undefined || reworkFeedback === '') {
-    process.stderr.write(
-      `${roleLabel}: warning: OWENLOOP_NATIVE_REWORK_FEEDBACK is unset; rework orders will be refused before harness start (set omit-v1 or signed-v1)\n`,
-    );
-  } else if (reworkFeedback === 'omit-v1') {
-    process.stderr.write(
-      `${roleLabel}: note: OWENLOOP_NATIVE_REWORK_FEEDBACK=omit-v1 withholds reviewer rejection reasons on rework; configure signed-v1 for signed feedback\n`,
-    );
-  }
-  const hub = createHubClient({ origin, getToken: async () => token,
-    reviewerFeedback: reworkFeedback === 'signed-v1',
-    completeGroups: reworkFeedback === 'omit-v1' || reworkFeedback === 'signed-v1' });
+  const witnessSocket = (env['OWENLOOP_REVIEWER_WITNESS_SOCKET'] ?? '').trim() !== '';
+  const hub = createHubClient({
+    origin,
+    getToken: async () => token,
+    ...(witnessSocket ? { reviewerFeedback: true } : {}),
+  });
   const monotonicNow = () => performance.now();
   const home = [env.HOME, env.USERPROFILE].find(
     (value) => value !== undefined && value.trim() !== '',

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { packageVersion } from '../../../src/package-version.ts';
 
 // Exercise the real binary end to end (build runs via pretest). This pins the
 // "role dispatch demonstrable" verify criterion against the shipped shim.
@@ -33,10 +34,11 @@ test('no args prints usage and exits 0', () => {
   assert.match(stdout, /Usage:/);
 });
 
-test('--version prints a version and exits 0', () => {
+test('--version prints the real package version and exits 0', () => {
   const { status, stdout } = runCli(['--version']);
   assert.equal(status, 0);
-  assert.match(stdout, /^\d+\.\d+\.\d+/);
+  assert.equal(stdout.trim(), packageVersion());
+  assert.notEqual(stdout.trim(), '0.0.0');
 });
 
 test('unknown role exits 2 with usage on stderr', () => {

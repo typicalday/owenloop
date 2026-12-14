@@ -509,14 +509,22 @@ export function createStoreInstructionResolver(
       const resolved = await resolveVerifiedStep(order);
       if (!resolved.ok) return resolved;
       const verdict = await trustFor(order, resolved);
-      // A hosted adapter never downgrades publication trust with defPolicy.
-      if (verdict.kind !== 'verified') return refuseUnverified(order, verdict);
+      // Command steps ALWAYS require a verified publication regardless of defPolicy.
+      // Agent steps honor defPolicy (default 'warn'), while still refusing invalid signatures.
+      if (verdict.kind !== 'verified') {
+        if (resolved.step.executor === 'command' || verdict.kind === 'invalid') {
+          return refuseUnverified(order, verdict);
+        }
+        const selected = readPolicy();
+        if (selected === 'enforce') return refuseUnverified(order, verdict);
+        if (selected === 'warn') {
+          warn(`workflow definition '${order.defDigest}' is ${verdict.kind}; defPolicy=warn allows agent execution: ${verdict.kind === 'unverifiable' ? verdict.reason : 'no publication signature'}`);
+        }
+      }
       const originRefusal = await checkOrigin(order, resolved);
       if (originRefusal !== undefined) return originRefusal;
       const calls = await verifiedCallsProducers(order, resolved, true);
       if (!calls.ok) return calls;
-      // Every calls-produced consumed path now has a verified child closure.
-      // The consume verifier checks the corresponding relay under hardRule.
       return {
 	  ok: true,
 	  step: resolved.step,

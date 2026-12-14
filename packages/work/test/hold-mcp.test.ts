@@ -1260,9 +1260,9 @@ test('put_file_artifact refuses once the hold is terminal', async () => {
 
 // Hermetic input-boundary tests, not deployed workflow acceptance evidence.
 function optionalInputHolder(cfg: { required?: boolean; producer?: boolean; supplied?: boolean;
-  workdir?: string; canonicalChild?: boolean; conditional?: boolean; admissionNow?: () => number; proofHook?: () => Promise<void>;
+  workdir?: string; canonicalChild?: boolean; admissionNow?: () => number; proofHook?: () => Promise<void>;
   reviewerFeedback?: Parameters<typeof createHoldMcp>[0]['reviewerFeedback'];
-  omitUnsupportedFeedback?: boolean } = {}) {
+  requireTrustedInputV2?: boolean } = {}) {
   const definition = buildDef({ name: 'optional-input-holder',
     inputs: [{ name: 'optional', seedOwed: cfg.required ?? false }],
     steps: [{ name: 'planner', consumes: ['optional'], produces: ['plan'] }] });
@@ -1275,22 +1275,21 @@ function optionalInputHolder(cfg: { required?: boolean; producer?: boolean; supp
     consumedFingerprint: { optional: 1 },
     owes: [{ path: 'plan', version: 1, reasons: [], judgmentRejects: 0, schemaRejects: 0 }] };
   const wire = { protocol: 'trusted-reference-read-v2', state: 'available', workflow: response.workflow, run: 'run1',
-    order: { ...response.order, owes: [{ path: 'plan', version: 1 }] },
+    order: { ...response.order, owes: [{ path: 'plan', version: 1, judgmentRejects: 0, schemaRejects: 0, reasons: [] as Array<Record<string, unknown>> }] },
     inputs: [{ path: 'optional', version: 1, present: cfg.supplied ?? false,
       ...(cfg.supplied ? { value: 'supplied input' as unknown } : {}) }], lease: { claimed: true } };
   let reads = 0;
   let unavailable = false;
   let serviceRefused = false;
   const trustedInputV2 = createTrustedInputV2Admission({ expected: { workflow: 'wf1', run: 'run1' },
-    omitUnsupportedFeedback: cfg.omitUnsupportedFeedback,
     ...(cfg.admissionNow ? { now: cfg.admissionNow, elapsedNow: () => 10 } : {}),
-    reader: { async read(_signal, feedback) {
+    reader: { async read() {
       reads++;
       if (unavailable) throw new Error('offline');
       if (serviceRefused) return parseTrustedReferenceV2({ protocol: wire.protocol, state: 'unavailable',
 	workflow: 'wf1', run: wire.run }, { workflow: 'wf1', run: 'run1' });
       return parseTrustedReferenceV2(JSON.parse(JSON.stringify(wire)),
-      { workflow: 'wf1', run: 'run1' }, feedback);
+      { workflow: 'wf1', run: 'run1' });
     } }, instructions: {
       resolveCommand: async () => ({ ok: false, kind: 'unknown-step', reason: 'unused' }),
       resolveStep: async () => ({ ok: true, step: local }),
@@ -1304,9 +1303,8 @@ function optionalInputHolder(cfg: { required?: boolean; producer?: boolean; supp
     } });
   const { hub, calls } = mockHub({ getOrder: response });
   const mount = createHoldMcp(deps(hub, { trustedInputV2, workdir: cfg.workdir ?? process.cwd(),
-    requireTrustedInputV2: cfg.omitUnsupportedFeedback,
+    requireTrustedInputV2: cfg.requireTrustedInputV2,
     reviewerFeedback: cfg.reviewerFeedback,
-    ...(cfg.conditional ? { tools: ['get_order'], owedVersionMode: 'conditional-v1' } : {}),
     // Legacy exact membership refuses this order. The service witness must
     // be consulted; accepting via a softened legacy verifier would fail.
     modelOrderVerifier: async order => validModelOrderFields(local, order)
@@ -1335,21 +1333,6 @@ test('private per-result gates expire after a newer independent refusal or hold 
   assert.equal(f.mount.readGatedResult?.(fresh), f.response);
   f.mount.loop.stop('released');
   assert.equal(f.mount.readGatedResult?.(fresh), undefined);
-});
-
-test('private conditional get-order refreshes only owed versions while retaining claim/input fences', async () => {
-  const f = optionalInputHolder({ conditional: true });
-  const get = tool(f.mount.tools, 'get_order');
-  assert.equal((await get.handler({}, ctx)).isError, undefined);
-  f.response.order!.owes[0]!.version = 2;f.wire.order.owes[0]!.version = 2;
-  const refreshed = await get.handler({}, ctx);
-  assert.equal(refreshed.isError, undefined);
-  assert.equal(parse(refreshed).order.owes[0].version, 2);
-  f.response.order!.consumedFingerprint!.optional = 2;
-  f.wire.order.consumedFingerprint!.optional = 2;f.wire.inputs[0]!.version = 2;
-  assert.equal((await get.handler({}, ctx)).isError, true, 'target refresh cannot authorize changed input versions');
-  const { hub } = mockHub({});
-  assert.throws(() => createHoldMcp(deps(hub, { owedVersionMode: 'conditional-v1' })), /private get_order-only/);
 });
 
 test('ordinary input holder verifies the canonical child but keeps every submit bound to the requested root', async () => {
@@ -1427,7 +1410,7 @@ function unconsumedInputWorkdirHolder(cfg: { noReader?: boolean } = {}) {
     inputs: [], outputs: ['plan'], consumes: {}, consumedFingerprint: {}, workdir: '/owned/workdir',
     owes: [{ path: 'plan', version: 1, reasons: [], judgmentRejects: 0, schemaRejects: 0 }] };
   const wire = { protocol: 'trusted-reference-read-v2', state: 'available', workflow: 'wf1', run: 'run1',
-    order: { ...response.order, owes: [{ path: 'plan', version: 1 }] }, inputs: [],
+    order: { ...response.order, owes: [{ path: 'plan', version: 1, judgmentRejects: 0, schemaRejects: 0, reasons: [] }] }, inputs: [],
     workdirInput: { stem: 'config', version: 1, value: { path: '/owned/workdir' } }, lease: { claimed: true } };
   let reads = 0;
   let unavailable = false;
@@ -1518,46 +1501,55 @@ test('ordinary held MCP admits witnessed optional absence and never synthesizes 
   assert.equal(f.calls.filter(call => call.verb === 'submit').length, 1);
 });
 
-test('opt-in native rework exposes current inputs and owed versions while withholding feedback', async () => {
-  const f = optionalInputHolder({ supplied: true, omitUnsupportedFeedback: true });
+test('native rework projects verified reasons and counters in get_order while omitting previousValue', async () => {
+  const f = optionalInputHolder({ supplied: true, requireTrustedInputV2: true });
+  const reason = { text: 'Fix edge case on empty list', at: 1, action: 'reject', by: 'reviewer', kind: 'judgment' };
   const owed = f.response.order!.owes[0]!;
   owed.judgmentRejects = 1;
-  owed.reasons = [{ text: 'UNVERIFIED_REJECTION', at: 1, action: 'reject', by: 'unsigned-reviewer', kind: 'judgment' }];
-  owed.previousValue = 'UNVERIFIED_PREVIOUS_OUTPUT';
+  owed.reasons = [reason];
+  owed.previousValue = 'PRIVATE_PREVIOUS_OUTPUT';
   const get = tool(f.mount.tools, 'get_order');
-  assert.equal((await get.handler({}, ctx)).isError, true, 'no acknowledged omission');
-  Object.assign(f.wire, { feedback: 'omitted-v1' });
+  assert.equal((await get.handler({}, ctx)).isError, true, 'must refuse when v2 wire disagrees on reasons');
+  f.wire.order.owes[0]!.judgmentRejects = 1;
+  f.wire.order.owes[0]!.reasons = [reason];
   const result = await get.handler({}, ctx);
   assert.equal(result.isError, undefined);
   assert.deepEqual(parse(result).order.consumes, { optional: 'supplied input' });
-  assert.deepEqual(parse(result).order.owes, [{ path: 'plan', version: 1 }]);
-  assert.equal(parse(result).order.reworkFeedback, 'withheld');
-  assert.doesNotMatch(JSON.stringify(result), /UNVERIFIED|unsigned-reviewer/);
+  assert.deepEqual(parse(result).order.owes, [{
+    path: 'plan',
+    version: 1,
+    judgmentRejects: 1,
+    schemaRejects: 0,
+    reasons: [reason],
+  }]);
+  assert.equal(parse(result).order.reworkFeedback, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PREVIOUS_OUTPUT/);
   const submit = tool(f.mount.tools, 'submit');
   assert.equal((await submit.handler({ path: 'plan', value: {} }, ctx)).isError, undefined);
-  Object.assign(f.wire, { feedback: undefined });
+  f.wire.order.owes[0]!.reasons = [{ ...reason, text: 'changed feedback' }];
   assert.equal((await submit.handler({ path: 'plan', value: {} }, ctx)).isError, true);
   assert.equal(f.calls.filter(call => call.verb === 'submit').length, 1);
 });
 
-test('replacement maker must receive current signed corrections before submitting', async () => {
+test('replacement maker must receive current signed corrections before submitting when witness socket is configured', async () => {
   let reason: string | undefined = 'Include untracked files in the acceptance check';
-  const f = optionalInputHolder({ supplied: true, omitUnsupportedFeedback: true, reviewerFeedback: {
+  const f = optionalInputHolder({ supplied: true, requireTrustedInputV2: true, reviewerFeedback: {
     async read() { return reason ? [{ path: 'plan', rejectedVersion: 1, reviewer: 'audit', reason }] : []; },
     async reject() { throw new Error('unexpected rejection'); },
     async close() {},
   } });
+  const historyEntry = { text: 'unsigned history', at: 1, action: 'reject', by: 'audit', kind: 'judgment' };
   const owed = f.response.order!.owes[0]!;
   owed.version = f.wire.order.owes[0]!.version = 2;
-  owed.reasons = [{ text: 'unsigned history', at: 1, action: 'reject', by: 'audit', kind: 'judgment' }];
-  Object.assign(f.wire, { feedback: 'omitted-v1' });
+  owed.judgmentRejects = f.wire.order.owes[0]!.judgmentRejects = 1;
+  owed.reasons = [historyEntry];
+  f.wire.order.owes[0]!.reasons = [historyEntry];
   const get = () => tool(f.mount.tools, 'get_order').handler({}, ctx);
   const submit = () => tool(f.mount.tools, 'submit').handler({ path: 'plan', value: {} }, ctx);
   assert.match(parse(await submit()).error, /Call get_order/);
   const first = await get();
   assert.equal(parse(first).order.reviewerCorrections[0].reason, reason);
   assert.equal(parse(first).order.reworkFeedback, undefined);
-  assert.doesNotMatch(JSON.stringify(first), /unsigned history/);
   reason = undefined;
   assert.match(parse(await submit()).error, /unavailable/);
   reason = 'Check staged, unstaged, and untracked files';
@@ -1653,7 +1645,7 @@ test('a claim changing during submit preparation is refused by the final observa
 
 // A producer proof is not rejecting-actor or history authority. Normal holders
 // must consult the existing Service refusal even when the step consumes nothing.
-function zeroInputFeedbackHolder(reason = 'service-unsupported-feedback', requireTrustedInputV2 = false) {
+function zeroInputFeedbackHolder(reason = 'service-stale', requireTrustedInputV2 = false) {
   const response = defaultOrderResponse();
   response.order = { ...response.order!, inputs: [], consumes: {}, consumedFingerprint: {},
     owes: [{ path: 'pr', version: 1, reasons: [], judgmentRejects: 0, schemaRejects: 0 }] };
@@ -1789,20 +1781,20 @@ test('conflicting first contact aborts a native ask already waiting to retry its
   assert.equal(await holding, 'stopped');
 });
 
-test('opted-in zero-input orders require the independent reader before display or submit', async () => {
-  const f = zeroInputFeedbackHolder('service-unsupported-feedback', true);
+test('hosted zero-input orders require the independent reader before display or submit', async () => {
+  const f = zeroInputFeedbackHolder('service-stale', true);
   assert.equal(f.response.order!.owes[0]!.reasons.length, 0);
   for (const [name, args] of [['get_order', {}], ['submit', { path: 'pr', value: {} }]] as const) {
     const refused = await tool(f.mount.tools, name).handler(args, ctx);
     assert.equal(refused.isError, true);
-    assert.match(parse(refused).error, /service-unsupported-feedback/);
+    assert.match(parse(refused).error, /service-stale/);
   }
   assert.equal(f.reads(), 2);
   assert.equal(f.calls.some(call => call.verb === 'submit'), false);
 });
 
-test('opted-in first contact with no order cannot perform any held mutation', async () => {
-  const f = zeroInputFeedbackHolder('service-unsupported-feedback', true);
+test('hosted first contact with no order cannot perform any held mutation', async () => {
+  const f = zeroInputFeedbackHolder('service-stale', true);
   f.response.order = null;
   for (const [name, args] of [
     ['submit', { path: 'pr', value: {} }],
@@ -1817,21 +1809,19 @@ test('opted-in first contact with no order cannot perform any held mutation', as
   assert.equal(f.calls.some(call => call.verb !== 'get_order'), false);
 });
 
-test('normal zero-input feedback cannot enter the static compatibility path', async () => {
-  for (const field of ['reasons', 'judgmentRejects', 'schemaRejects', 'proof', 'previousValue'] as const) {
-    const f = zeroInputFeedbackHolder();
+test('normal zero-input feedback requires the v2 witness instead of entering the static compatibility path', async () => {
+  for (const field of ['reasons', 'judgmentRejects', 'schemaRejects'] as const) {
+    const f = zeroInputFeedbackHolder('service-stale');
     const owed = f.response.order!.owes[0]!;
     if (field === 'reasons') owed.reasons = [{ text: 'untrusted actor feedback', at: 1,
       action: 'reject', by: 'unverified-test-actor', kind: 'judgment' }];
-    else if (field === 'proof') owed.proof = 'producer-proof-is-not-actor-authority';
-    else if (field === 'previousValue') owed.previousValue = 'untrusted history';
     else owed[field] = 1;
     for (const [name, args] of [['get_order', {}], ['submit', { path: 'pr', value: {} }],
       ['ask', { path: 'pr', question: 'why' }], ['reject', { path: 'pr', text: 'retry' }]] as const) {
       const refused = await tool(f.mount.tools, name).handler(args, ctx);
       assert.equal(refused.isError, true, field + ': ' + name);
-      assert.match(parse(refused).error, /service-unsupported-feedback/);
-      assert.doesNotMatch(JSON.stringify(parse(refused)), /untrusted actor feedback|untrusted history/);
+      assert.match(parse(refused).error, /service-stale/);
+      assert.doesNotMatch(JSON.stringify(parse(refused)), /untrusted actor feedback/);
     }
     assert.equal(f.reads(), 4);
     assert.equal(f.mount.readGatedOrder(), undefined);
@@ -1839,14 +1829,14 @@ test('normal zero-input feedback cannot enter the static compatibility path', as
   }
 });
 
-test('zero-input feedback arriving before submit is refused and its required witness stays latched', async () => {
-  const f = zeroInputFeedbackHolder();
+test('zero-input feedback arriving before submit is refused when witness refuses and stays latched', async () => {
+  const f = zeroInputFeedbackHolder('service-stale');
   assert.equal((await tool(f.mount.tools, 'get_order').handler({}, ctx)).isError, undefined);
   assert.equal(f.reads(), 0, 'an empty static packet retains compatibility');
   f.response.order!.owes[0]!.judgmentRejects = 1;
   const refused = await tool(f.mount.tools, 'submit').handler({ path: 'pr', value: {} }, ctx);
   assert.equal(refused.isError, true);
-  assert.match(parse(refused).error, /service-unsupported-feedback/);
+  assert.match(parse(refused).error, /service-stale/);
   f.response.order!.owes[0]!.judgmentRejects = 0;
   f.offline();
   const removed = await tool(f.mount.tools, 'get_order').handler({}, ctx);

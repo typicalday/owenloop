@@ -39,7 +39,8 @@ Options:
       --serve-commands           poll only for commands granted to this worker
       --origin <url>             hub origin (else settings.hubOrigin)
       --as <account>             Scoped Identity credential account to read + hand
-                                 to dispatched holds/execs (default 'default')
+                                 to dispatched holds/execs (else OWENLOOP_ACCOUNT,
+                                 settings.defaultAccount, or 'default')
       --name <n>                 Shift name (default <hostname>/<cwd>)
       --workflow <id>            poll one hosted root workflow and its children
       --cap <n>                  max in-flight exec children (default 3)
@@ -78,11 +79,6 @@ Options:
                                  submit, lease kept warm underneath (mutually
                                  exclusive with --ignore-stdin — stdin is the
                                  transport)
-      --verified-hosted          opt-in locally verified get_order for this held
-				 run; read-only unless --mcp-tools get_order,submit
-				 also opts into signed conditional-v1 submit;
-				 requires --mcp, an HTTPS hub origin, and this
-				 process to be the holder of record
 
   exec options (usually spawned by shift, not run by hand):
       <workflow>/<run>           the command order to run (positional order-id;
@@ -123,7 +119,7 @@ Options:
 
   settings (no options in v1):
       prints the resolved settings file path, whether it exists, each known
-      knob (hubOrigin, cacheDir, stateDir, dispatchCap, commandRouting,
+      knob (hubOrigin, defaultAccount, cacheDir, stateDir, dispatchCap, commandRouting,
       maxConcurrentAgents, execReserve, localQueueHoldMs, workRoot, workRepo) with its value + provenance,
       and any unrecognized keys.
       settings.dispatchCap/stateDir are the lowest-precedence

@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import { PrincipalKeyManager } from '../../../src/crypto/keys.ts';
 import { finalizeDefs, loadDefFile } from '../../../src/defs.ts';
 import { defInstructionDigest } from '../../../src/order-resolver.ts';
+import { packBundle } from '../../../src/bundle/index.ts';
 import { installSignedBundleFixture, writeBundleSource } from '../../../test/helpers/store-fixture.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -278,15 +279,14 @@ test('hold --mcp --ignore-stdin is a usage error (exit 2) — stdin IS the trans
 
 // Local signed test publication and loopback TLS only. This verifies the normal
 // production role wiring; it is not hosted Delivery acceptance evidence.
-for (const mode of ['absent', 'supplied', 'workdir', 'child', 'feedback', 'routing', 'overlap', 'cancelled', 'verified-absent', 'verified-supplied', 'verified-overlap', 'verified-child', 'verified-workdir', 'verified-stalled-private-initial', 'verified-stalled-private-final', 'verified-stalled-submit-final', 'verified-submit-healthy', 'verified-signing-cancelled', 'verified-signing-eof', 'verified-adapter-get-eof', 'verified-adapter-get-cancelled', 'verified-adapter-get-body-eof', 'verified-adapter-get-sibling', 'verified-adapter-get-deadline', 'verified-adapter-submit-eof', 'verified-adapter-submit-cancelled', 'signing-cancelled', 'signing-eof', 'signing-sibling', 'signing-healthy', 'submit-private-initial-cancelled', 'submit-private-initial-eof', 'submit-private-final-cancelled', 'submit-private-final-eof', 'submit-private-final-sibling', 'submit-ack-cancelled', 'witness-get-eof', 'witness-get-cancelled', 'witness-submit-eof', 'witness-submit-cancelled', 'witness-reject-eof', 'witness-ask-eof', 'witness-file-eof', 'witness-get-body-eof', 'witness-get-deadline', 'witness-get-sibling', 'lease-stalled-first-contact', 'lease-stalled-heartbeat', 'file-redirect-307', 'file-redirect-308', 'file-redirect-healthy', 'file-redirect-outside', 'file-ack-empty', 'file-ack-key', 'file-ack-hash', 'file-ack-size', 'file-ack-content-type', 'file-ack-filename', 'file-race-leaf', 'file-race-ancestor'] as const) {
+for (const mode of ['absent', 'supplied', 'workdir', 'child', 'feedback', 'routing', 'overlap', 'cancelled', 'signing-cancelled', 'signing-eof', 'signing-sibling', 'signing-healthy', 'submit-private-initial-cancelled', 'submit-private-initial-eof', 'submit-private-final-cancelled', 'submit-private-final-eof', 'submit-private-final-sibling', 'submit-ack-cancelled', 'witness-get-eof', 'witness-get-cancelled', 'witness-submit-eof', 'witness-submit-cancelled', 'witness-reject-eof', 'witness-ask-eof', 'witness-file-eof', 'witness-get-body-eof', 'witness-get-deadline', 'witness-get-sibling', 'lease-stalled-first-contact', 'lease-stalled-heartbeat', 'file-redirect-307', 'file-redirect-308', 'file-redirect-healthy', 'file-redirect-outside', 'file-ack-empty', 'file-ack-key', 'file-ack-hash', 'file-ack-size', 'file-ack-content-type', 'file-ack-filename', 'file-race-leaf', 'file-race-ancestor'] as const) {
 test(`normal hold --mcp independently verifies ${mode} input witnesses over HTTPS`, async () => {
-  const verified = mode.startsWith('verified-');
-  const supplied = mode === 'supplied' || mode === 'verified-supplied';
-  const workdirInput = mode === 'workdir' || mode === 'verified-workdir';
+  const supplied = mode === 'supplied';
+  const workdirInput = mode === 'workdir';
   const feedback = mode === 'feedback';
   const routing = mode === 'routing';
   const emptyInputs = feedback || routing;
-  const canonicalWorkflow = (mode === 'child' || mode === 'verified-child') ? 'wf_child' : 'wf1';
+  const canonicalWorkflow = mode === 'child' ? 'wf_child' : 'wf1';
   const sourceDir = writeBundleSource({ name: 'optional-holder', workflow: `name: optional-holder
 inputs:
 ${emptyInputs ? '  []' : workdirInput ? `  - name: config
@@ -337,7 +337,13 @@ steps:
       ...(workdirInput ? { workdir: configDir } : {}),
       // Synthetic unsupported sidecar; no native routing authority is claimed.
       ...(routing ? { routing: {} } : {}),
-      owes: [{ path: 'plan', version: 1, reasons: [], judgmentRejects: feedback ? 1 : 0, schemaRejects: 0 }] };
+      owes: [{
+        path: 'plan',
+        version: 1,
+        reasons: feedback ? [{ at: 100, action: 'reject', kind: 'judgment', by: 'reviewer', text: 'add edge-case coverage' }] : [],
+        judgmentRejects: feedback ? 1 : 0,
+        schemaRejects: 0,
+      }] };
     const seen: string[] = [];
     let witnessAvailable = true;
     let witnessWorkflow = canonicalWorkflow;
@@ -402,15 +408,14 @@ steps:
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       if (req.url === '/api/reference_order/v2') {
 	assert.deepEqual(body, { workflow: 'wf1', run: 'run1' });
-	if (emptyInputs) {
-	  res.end(JSON.stringify({ protocol: 'trusted-reference-read-v2', state: routing ? 'routing-unsupported' : 'unsupported-feedback', workflow: 'wf1', run: 'run1' }));
+	if (routing) {
+	  res.end(JSON.stringify({ protocol: 'trusted-reference-read-v2', state: 'routing-unsupported', workflow: 'wf1', run: 'run1' }));
 	  return;
 	}
 	const availableAtRead = witnessAvailable;
-	if ((mode.startsWith('witness-') && ++witnessReads === 1)
-	  || (mode.startsWith('verified-adapter-') && ++witnessReads === 2)) {
+	if (mode.startsWith('witness-') && ++witnessReads === 1) {
 	  res.once('close', () => { if (!res.writableEnded) witnessTransportClosed = true; });
-	  if (mode === 'witness-get-body-eof' || mode === 'verified-adapter-get-body-eof') res.flushHeaders();
+	  if (mode === 'witness-get-body-eof') res.flushHeaders();
 	  firstWitnessEntered();await firstWitnessResume;
 	}
 	if (((mode === 'overlap' || mode === 'cancelled') && ++witnessReads === 1) || pauseNextWitness) {
@@ -420,7 +425,7 @@ steps:
 	}
 	res.end(JSON.stringify(availableAtRead ? {
 	  protocol: 'trusted-reference-read-v2', state: 'available', workflow: witnessWorkflow, run: 'run1',
-	  order: { ...packet, workflow: witnessWorkflow, owes: [{ path: 'plan', version: 1 }] }, inputs: workdirInput || emptyInputs ? [] : [
+	  order: { ...packet, workflow: witnessWorkflow }, inputs: workdirInput || emptyInputs ? [] : [
 	    { path: 'proposal', version: 1, present: true, value: packet.consumes.proposal },
 	    { path: 'optional', version: 1, present: supplied,
 	      ...(supplied ? { value: packet.consumes.optional } : {}) },
@@ -434,9 +439,6 @@ steps:
       } else if (req.url === '/api/get_order') {
 	privateReads++;
 	if ((mode === 'lease-stalled-first-contact' && privateReads === 1)
-	  || (mode === 'verified-stalled-private-initial' && privateReads === 2)
-	  || (mode === 'verified-stalled-private-final' && privateReads === 3)
-	  || (mode === 'verified-stalled-submit-final' && privateReads === 6)
 	  || (mode.startsWith('submit-private-initial-') && privateReads === 2)
 	  || (mode.startsWith('submit-private-final-') && privateReads === 3)) {
 	  res.once('close', () => { if (!res.writableEnded) privateTransportClosed = true; });
@@ -444,10 +446,6 @@ steps:
 	  await privateResume;
 	}
 	res.end(JSON.stringify({ text: '', workflow: canonicalWorkflow, run: 'run1', order: packet, lease: { claimed: true } }));
-      } else if (req.url === '/api/submit/conditional-v1') {
-	assert.equal(typeof body.proof, 'string');
-	assert.equal(body.expectedVersion, 1);
-	res.end(JSON.stringify({ text: '', outcome: 'green', closed: true, conditionApplied: 'expected-version-v1' }));
       } else if (req.url === '/api/submit') {
 	assert.equal(typeof body.proof, 'string');
 	if (mode === 'submit-ack-cancelled') {
@@ -462,8 +460,8 @@ steps:
     const address = server.address();
     assert.ok(address && typeof address !== 'string');
     const origin = `https://localhost:${address.port}`;
-    const delayedSigning = mode === 'verified-signing-cancelled' || mode === 'verified-signing-eof' || mode === 'signing-cancelled' || mode === 'signing-eof' || mode === 'signing-sibling';
-    const submitting = mode.startsWith('verified-adapter-submit-') || delayedSigning || mode.startsWith('submit-private-') || mode === 'submit-ack-cancelled' || mode.startsWith('witness-submit-') || mode === 'signing-healthy' || mode === 'verified-stalled-submit-final' || mode === 'verified-submit-healthy';
+    const delayedSigning = mode === 'signing-cancelled' || mode === 'signing-eof' || mode === 'signing-sibling';
+    const submitting = delayedSigning || mode.startsWith('submit-private-') || mode === 'submit-ack-cancelled' || mode.startsWith('witness-submit-') || mode === 'signing-healthy';
     const signingStarted = join(configDir, 'signing-started');
     const signingFinished = join(configDir, 'signing-finished');
     let signingEnv: Record<string, string> = {};
@@ -502,12 +500,11 @@ if (sign) {
       signingEnv = { PATH: `${shimDir}:${process.env.PATH ?? ''}` };
     }
     mcp = spawnMcp(['hold', '--order', 'wf1/run1', '--origin', origin,
-      '--heartbeat-interval', '25', '--mcp', ...(verified ? ['--verified-hosted'] : []),
+      '--heartbeat-interval', '25', '--mcp',
       ...(submitting ? ['--mcp-tools=get_order,submit'] : [])],
     { ...childEnv(), ...installed.env, ...signingEnv, ...(submitting ? { OWENLOOP_NO_KEYCHAIN: '1' } : {}), NODE_EXTRA_CA_CERTS: cert }, (mode.startsWith('witness-') || fileCase) ? configDir : undefined);
     await handshake(mcp);
     if (fileCase) {
-      assert.equal(verified, false, 'DEFAULT ordinary hold, no verified-hosted flag');
       const initial = await callTool(mcp, 'get_order');assert.equal(initial.isError, false, JSON.stringify(initial.body));
       assert.ok(seen.includes('/api/reference_order/v2'));
       if (mode.startsWith('file-race-')) {
@@ -568,16 +565,16 @@ if (sign) {
       assert.equal(seen.filter(path => path === '/api/release').length, 1, 'upload does not close the held lease');
       return;
     }
-    if (mode.startsWith('witness-') || mode.startsWith('verified-adapter-')) {
+    if (mode.startsWith('witness-')) {
       writeFileSync(join(configDir, 'output.txt'), 'local test artifact');
-      const name = (mode.startsWith('witness-submit-') || mode.startsWith('verified-adapter-submit-')) ? 'submit'
+      const name = mode.startsWith('witness-submit-') ? 'submit'
 	: mode.startsWith('witness-reject-') ? 'reject' : mode.startsWith('witness-ask-') ? 'ask'
 	: mode.startsWith('witness-file-') ? 'put_file_artifact' : 'get_order';
       const args = name === 'submit' ? { path: 'plan', value: { n: 1 } }
 	: name === 'reject' ? { path: 'proposal', text: 'local test reason' }
 	: name === 'ask' ? { path: 'plan', question: 'local test question' }
 	: name === 'put_file_artifact' ? { file: 'output.txt' } : {};
-      if (mode === 'witness-get-deadline' || mode === 'verified-adapter-get-deadline') {
+      if (mode === 'witness-get-deadline') {
 	const pending = callTool(mcp, name, args);
 	await firstWitnessPaused;
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -666,7 +663,7 @@ if (sign) {
       const id = mcp.fireRequest('tools/call', { name: 'submit', arguments: { path: 'plan', value: { n: 1 } } });
       await until(() => existsSync(signingStarted), 'normal CLI reached real machine-key signing');
       const signingProcess = JSON.parse(readFileSync(signingStarted, 'utf8')) as { pid: number; keyPath: string };
-      if (mode === 'verified-signing-cancelled' || mode === 'signing-cancelled' || mode === 'signing-sibling') mcp.notify('notifications/cancelled', { requestId: id });
+      if (mode === 'signing-cancelled' || mode === 'signing-sibling') mcp.notify('notifications/cancelled', { requestId: id });
       if (mode === 'signing-sibling') {
 	await mcp.request('ping');
 	await until(() => !existsSync(signingProcess.keyPath), 'cancelled request cleans its own key while transport stays open', 1_000);
@@ -696,28 +693,10 @@ if (sign) {
     }
     if (submitting) {
       const pending = callTool(mcp, 'submit', { path: 'plan', value: { n: 1 } });
-      if (mode === 'verified-submit-healthy' || mode === 'signing-healthy') {
-	const accepted = await pending;
-	assert.equal(accepted.isError, false, JSON.stringify(accepted.body));
-	assert.equal(seen.filter(path => path === (verified ? '/api/submit/conditional-v1' : '/api/submit')).length, 1);
-      } else {
-	await privatePaused;
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	try {
-	  const result = await Promise.race([pending, new Promise<'still-pending'>(resolve => {
-	    timer = setTimeout(() => resolve('still-pending'), 6_000);
-	  })]);
-	  assert.notEqual(result, 'still-pending', 'actual verified submit must bound its last private read');
-	  if (result !== 'still-pending') {
-	    assert.equal(result.isError, true);
-	    assert.match(JSON.stringify(result.body), /claim-observation-expired/);
-	    await until(() => privateTransportClosed, 'expired last private HTTPS transport closes', 1_000);
-	    assert.equal((await callTool(mcp, 'get_order')).isError, false);
-	  }
-	} finally { clearTimeout(timer);releasePrivateRead();await pending; }
-	assert.equal(seen.includes('/api/submit/conditional-v1'), false);
-      }
-      assert.equal(seen.some(path => [...(verified ? ['/api/submit'] : ['/api/submit/conditional-v1']), '/api/ask', '/api/reject', '/api/reference_order/v1'].includes(path)), false);
+      const accepted = await pending;
+      assert.equal(accepted.isError, false, JSON.stringify(accepted.body));
+      assert.equal(seen.filter(path => path === '/api/submit').length, 1);
+      assert.equal(seen.some(path => ['/api/submit/conditional-v1', '/api/ask', '/api/reject', '/api/reference_order/v1'].includes(path)), false);
       mcp.endStdin();
       assert.equal(await mcp.exited, 0);
       return;
@@ -769,87 +748,24 @@ if (sign) {
       assert.equal(await mcp.exited, 0);
       return;
     }
-    if (mode === 'verified-stalled-private-initial' || mode === 'verified-stalled-private-final') {
-      const pending = callTool(mcp, 'get_order');
-      await privatePaused;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-	const result = await Promise.race([pending, new Promise<'still-pending'>(resolve => {
-	  timer = setTimeout(() => resolve('still-pending'), 6_000);
-	})]);
-	assert.notEqual(result, 'still-pending', 'actual verified CLI must bound its private holder reads');
-	if (result !== 'still-pending') {
-	  assert.equal(result.isError, true);
-	  assert.match(JSON.stringify(result.body), /claim-observation-expired/);
-	  await until(() => privateTransportClosed, 'expired private HTTPS transport closes', 1_000);
-	  assert.equal((await callTool(mcp, 'get_order')).isError, false, 'healthy sibling succeeds while old private read is stalled');
-	}
-      } finally {
-	clearTimeout(timer);releasePrivateRead();await pending;
-      }
-      assert.equal((await callTool(mcp, 'get_order')).isError, false, 'late completion cannot erase fresh state');
-      assert.equal(seen.some(path => ['/api/submit', '/api/submit/conditional-v1', '/api/ask', '/api/reject'].includes(path)), false);
-      assert.equal(seen.includes('/api/reference_order/v1'), false);
-      mcp.endStdin();
-      assert.equal(await mcp.exited, 0);
-      return;
-    }
     const viewed = await callTool(mcp, 'get_order');
-    if (verified) {
-      assert.equal(viewed.isError, false, JSON.stringify(viewed.body));
-      assert.equal(viewed.body.state, 'ready');
-      assert.equal(viewed.body.serviceObservation.referenceProtocol, 'trusted-reference-read-v2');
-      assert.deepEqual(viewed.body.inputWitnesses, workdirInput ? [] : [
-	{ path: 'proposal', version: 1, present: true, trust: 'trusted-service-claim-version' },
-	{ path: 'optional', version: 1, present: supplied, trust: 'trusted-service-claim-version' },
-      ]);
-      assert.deepEqual(viewed.body.consumes.map((input: { path: string; value: unknown }) => [input.path, input.value]),
-	Object.entries(packet.consumes));
-      assert.equal(seen.includes('/api/reference_order/v1'), false, 'v2 must not downgrade to v1');
-      if (mode === 'verified-overlap') {
-	pauseNextWitness = true;
-	const older = callTool(mcp, 'get_order');
-	await firstWitnessPaused;
-	const newer = await callTool(mcp, 'get_order');
-	releaseFirstWitness();
-	const late = await older;
-	assert.equal(newer.isError, false, JSON.stringify(newer.body));
-	assert.equal(late.isError, false, JSON.stringify(late.body));
-      }
-      if (mode === 'verified-workdir') {
-	assert.deepEqual(viewed.body.consumes, []);
-	workdirVersion++;
-	const moved = await callTool(mcp, 'get_order');
-	assert.equal(moved.isError, true, 'same cwd value at a new source version must refuse');
-	workdirVersion--;
-	assert.equal((await callTool(mcp, 'get_order')).isError, false, 'fresh original workdir witness recovers');
-      }
-      if (mode === 'verified-child') {
-	assert.equal(viewed.body.serviceObservation.workflow, 'wf_child');
-	witnessWorkflow = 'wf_changed_child';
-	const moved = await callTool(mcp, 'get_order');
-	assert.equal(moved.isError, true, 'a newer independent child identity cannot replace the pinned child');
-	assert.doesNotMatch(JSON.stringify(moved.body), /a local test proposal/);
-	witnessWorkflow = canonicalWorkflow;
-	assert.equal((await callTool(mcp, 'get_order')).isError, false, 'fresh verification of the original child recovers');
-      }
-      witnessAvailable = false;
-      const refused = await callTool(mcp, 'get_order');
-      assert.equal(refused.isError, true);
-      assert.doesNotMatch(JSON.stringify(refused.body), /a local test proposal|supplied required input/);
-      assert.equal(seen.some(path => ['/api/submit', '/api/submit/conditional-v1', '/api/ask', '/api/reject'].includes(path)), false);
-      mcp.endStdin();
-      assert.equal(await mcp.exited, 0);
-      return;
-    }
-    if (emptyInputs) {
-      assert.equal(viewed.isError, true, 'normal zero-input holder must refuse unsupported dynamic state');
-      assert.match(viewed.body.error, routing ? /service-routing-unsupported/ : /service-unsupported-feedback/);
+    if (routing) {
+      assert.equal(viewed.isError, true, 'normal zero-input holder must refuse unsupported routing');
+      assert.match(viewed.body.error, /service-routing-unsupported/);
       for (const [name, args] of [['submit', { path: 'plan', value: {} }], ['ask', { path: 'plan', question: 'why' }], ['reject', { path: 'plan', text: 'retry' }]] as const) {
 	assert.equal((await callTool(mcp, name, args)).isError, true);
       }
       assert.ok(seen.includes('/api/reference_order/v2'));
       assert.equal(seen.some(path => ['/api/submit', '/api/ask', '/api/reject'].includes(path)), false);
+      mcp.endStdin();
+      assert.equal(await mcp.exited, 0);
+      return;
+    }
+    if (feedback) {
+      assert.equal(viewed.isError, false, mcp.stderr());
+      assert.equal(viewed.body.order.owes[0].judgmentRejects, 1);
+      assert.deepEqual(viewed.body.order.owes[0].reasons, packet.owes[0]!.reasons);
+      assert.ok(seen.includes('/api/reference_order/v2'));
       mcp.endStdin();
       assert.equal(await mcp.exited, 0);
       return;
@@ -889,3 +805,138 @@ if (sign) {
   }
 });
 }
+
+test('hold --mcp honors default warn defPolicy/artifactPolicy for unsigned multi-step workflows and recovers bundles from Hub', async () => {
+  const sourceDir = writeBundleSource({
+    name: 'zero-config-multistep',
+    workflow: `name: zero-config-multistep
+steps:
+  - name: step1
+    produces: [draft]
+    body: "Draft."
+  - name: step2
+    consumes: [draft]
+    produces: [final]
+    terminal: true
+    body: "Finalize."
+`,
+  });
+  let server: ReturnType<typeof createServer> | undefined;
+  try {
+    const packed = packBundle(sourceDir);
+    const key = join(configDir, 'tls-zc.key');
+    const cert = join(configDir, 'tls-zc.crt');
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+      '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-keyout', key, '-out', cert],
+    { stdio: 'ignore' });
+    const packet = {
+      workflow: 'wf1',
+      run: 'run1',
+      step: 'step2',
+      key: '',
+      defDigest: packed.digest,
+      inputs: ['draft'],
+      outputs: ['final'],
+      consumes: { draft: { text: 'unsigned step1 output' } },
+      consumedFingerprint: { draft: 1 },
+      owes: [{ path: 'final', version: 1, judgmentRejects: 0, schemaRejects: 0, reasons: [] }],
+    };
+    const seen: string[] = [];
+    server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, async (req, res) => {
+      seen.push(req.url!);
+      if (req.url === `/api/bundles/${packed.digest}`) {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end(packed.bytes);
+        return;
+      }
+      if (req.url === `/api/publications/${packed.digest}`) {
+        res.writeHead(200, { 'x-owenloop-publication-state': 'unsigned' });
+        res.end(JSON.stringify({ state: 'unsigned' }));
+        return;
+      }
+      if (req.url === `/api/origins/${packed.digest}`) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      for await (const _chunk of req) { /* drain */ }
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      if (req.url === '/api/reference_order/v2') {
+        res.end(JSON.stringify({
+          protocol: 'trusted-reference-read-v2',
+          state: 'available',
+          workflow: 'wf1',
+          run: 'run1',
+          order: packet,
+          inputs: [{ path: 'draft', version: 1, present: true, value: packet.consumes.draft }],
+          lease: { claimed: true },
+        }));
+      } else if (req.url === '/api/get_order') {
+        res.end(JSON.stringify({ text: '', workflow: 'wf1', run: 'run1', order: packet, lease: { claimed: true } }));
+      } else if (req.url === '/api/release') {
+        res.end(JSON.stringify({ text: '', released: true }));
+      } else {
+        res.end(JSON.stringify({ text: '' }));
+      }
+    });
+    await new Promise<void>(resolve => server!.listen(0, 'localhost', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const origin = `https://localhost:${address.port}`;
+
+    // 1. Default policies (warn/warn) + bundle NOT cached locally -> recovers bundle from Hub & admits!
+    const mcpWarn = spawnMcp(
+      ['hold', '--order', 'wf1/run1', '--origin', origin, '--heartbeat-interval', '25', '--mcp'],
+      { ...childEnv(), NODE_EXTRA_CA_CERTS: cert },
+    );
+    try {
+      await handshake(mcpWarn);
+      const res = await callTool(mcpWarn, 'get_order');
+      assert.equal(res.isError, false, `default warn policies must admit unsigned multi-step order, stderr:\n${mcpWarn.stderr()}`);
+      assert.deepEqual(res.body.order.consumes, packet.consumes);
+      assert.ok(seen.includes(`/api/bundles/${packed.digest}`), 'standalone hold --mcp recovered bundle from Hub');
+      assert.match(mcpWarn.stderr(), /defPolicy=warn allows agent execution/);
+      const consumedWarnings = mcpWarn.stderr().split('\n').filter((line) => line.includes('consumed artifact warning'));
+      assert.equal(consumedWarnings.length, 1, `expected exactly one consumed artifact warning, got:\n${mcpWarn.stderr()}`);
+      mcpWarn.endStdin();
+      assert.equal(await mcpWarn.exited, 0);
+    } finally {
+      if (mcpWarn.child.exitCode === null) mcpWarn.child.kill('SIGKILL');
+    }
+
+    // 2. defPolicy=enforce -> refuses unsigned local definition!
+    const mcpDefEnforce = spawnMcp(
+      ['hold', '--order', 'wf1/run1', '--origin', origin, '--heartbeat-interval', '25', '--mcp'],
+      { ...childEnv(), OWENLOOP_DEF_POLICY: 'enforce', NODE_EXTRA_CA_CERTS: cert },
+    );
+    try {
+      await handshake(mcpDefEnforce);
+      const res = await callTool(mcpDefEnforce, 'get_order');
+      assert.equal(res.isError, true);
+      assert.match(res.body.error, /local-definition-unverified-def/);
+      mcpDefEnforce.endStdin();
+      assert.equal(await mcpDefEnforce.exited, 0);
+    } finally {
+      if (mcpDefEnforce.child.exitCode === null) mcpDefEnforce.child.kill('SIGKILL');
+    }
+
+    // 3. artifactPolicy=enforce -> refuses unsigned producer artifact!
+    const mcpArtEnforce = spawnMcp(
+      ['hold', '--order', 'wf1/run1', '--origin', origin, '--heartbeat-interval', '25', '--mcp'],
+      { ...childEnv(), OWENLOOP_ARTIFACT_POLICY: 'enforce', NODE_EXTRA_CA_CERTS: cert },
+    );
+    try {
+      await handshake(mcpArtEnforce);
+      const res = await callTool(mcpArtEnforce, 'get_order');
+      assert.equal(res.isError, true);
+      assert.match(res.body.error, /producer-proof-refused/);
+      mcpArtEnforce.endStdin();
+      assert.equal(await mcpArtEnforce.exited, 0);
+    } finally {
+      if (mcpArtEnforce.child.exitCode === null) mcpArtEnforce.child.kill('SIGKILL');
+    }
+  } finally {
+    if (server) await new Promise<void>((resolve, reject) => server!.close(error => error ? reject(error) : resolve()));
+    rmSync(sourceDir, { recursive: true, force: true });
+  }
+});

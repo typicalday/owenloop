@@ -47,37 +47,31 @@ export type TrustedInputAdmission = {
   order: OrderPacket;
   step: ResolvedHostedStep;
   packetDigest: string;
-  /** Same claim/input binding with only owed target versions excluded. */
-  stablePacketDigest?: string;
   witnessDigest: string;
   observedAt: number;
   expiresAt: number;
   inputs: TrustedInputWitness[];
-  feedbackOmitted?: true;
 } | { ok: false; reason: string; retryableTransport?: true; retryableObservation?: true; retryAfterMs?: number };
-
-export function hasUnsupportedFeedback(order: OrderPacket): boolean {
-  return order.owes.some(owed => owed.reasons.length !== 0 || owed.judgmentRejects !== 0
-    || owed.schemaRejects !== 0 || owed.proof !== undefined || owed.previousValue !== undefined);
-}
-
-export function withoutUnsupportedFeedback(order: OrderPacket): OrderPacket {
-  return { ...order, owes: order.owes.map(({ path, version }) => ({
-    path, ...(version === undefined ? {} : { version }), reasons: [], judgmentRejects: 0, schemaRejects: 0,
-  })) };
-}
 
 export function createTrustedInputV2Admission(args: {
   reader: TrustedReferenceV2Reader;
   instructions: InstructionResolver;
   consumedVerifier: ConsumedVerifier;
   expected: { workflow: string; run: string };
-  omitUnsupportedFeedback?: boolean;
+  /**
+   * Whether `bindTrustedReferenceV2` enforces `hardRule: true` on producer
+   * artifacts (default `true`). Agent `hold --mcp` and `agent-run` pass `false`
+   * so `consumedVerifier` honors effective `artifactPolicy`; command steps
+   * always force `hardRule: true` regardless of this option.
+   */
+  hardRule?: boolean;
   now?: () => number;
   /** An elapsed clock across remote awaits. */
   elapsedNow?: () => number;
   /** Optional sink for sanitized `producer-proof-refused` diagnostics. */
   onRefusalDetail?: (detail: string) => void;
+  /** Optional sink for non-fatal consume-side policy warnings. */
+  onWarning?: (warning: string) => void;
 }): { observe(privateOrder: OrderPacket, signal?: AbortSignal): Promise<TrustedInputAdmission> } {
   const now = args.now ?? Date.now;
   const elapsedNow = args.elapsedNow ?? (() => performance.now());
@@ -97,24 +91,18 @@ export function createTrustedInputV2Admission(args: {
     if (!Number.isSafeInteger(started.wall) || privateOrder.run !== args.expected.run) {
       return refused('private-order-out-of-scope');
     }
-    const hasFeedback = hasUnsupportedFeedback(privateOrder);
-    const omitFeedback = args.omitUnsupportedFeedback === true && hasFeedback;
     let response: Awaited<ReturnType<TrustedReferenceV2Reader['read']>>;
-    try { response = await args.reader.read(signal, omitFeedback ? 'omit-v1' : undefined); }
+    try { response = await args.reader.read(signal); }
     catch (error) { return unavailable(error, signal); }
     signal?.throwIfAborted();
     if (response.state !== 'available') return refused(`service-${response.state}`);
-    const feedbackOmitted = response.feedback === 'omitted-v1';
-    if (hasFeedback !== feedbackOmitted || (feedbackOmitted && !omitFeedback)) {
-      return refused('private-order-v2-mismatch');
-    }
     const direct = response.order;
     if (response.run !== args.expected.run || direct.run !== args.expected.run
       || response.workflow !== direct.workflow) return refused('private-order-v2-mismatch');
     if (canonicalWorkflow !== undefined && direct.workflow !== canonicalWorkflow) {
       return refused('canonical-workflow-changed');
     }
-    const initialDigest = args.omitUnsupportedFeedback === true && direct.worker !== 'command' && direct.judge === undefined
+    const initialDigest = direct.worker !== 'command' && direct.judge === undefined
       ? valueDigestHex(response) : undefined;
     const dynamic = (order: OrderPacket) => ({
       workflow: order.workflow, run: order.run, step: order.step, key: order.key,
@@ -124,7 +112,13 @@ export function createTrustedInputV2Admission(args: {
       cause: order.cause ?? null,
       offer: Object.fromEntries(CLAIM_FACING_FIELDS.filter(field => Object.hasOwn(order, field))
 	.map(field => [field, (order as unknown as Record<string, unknown>)[field]])),
-      owes: order.owes.map(owed => ({ path: owed.path, version: owed.version ?? null })),
+      owes: order.owes.map(owed => ({
+        path: owed.path,
+        version: owed.version ?? null,
+        judgmentRejects: owed.judgmentRejects,
+        schemaRejects: owed.schemaRejects,
+        reasons: owed.reasons,
+      })),
     });
     if (!equal(dynamic(privateOrder), dynamic(direct))) {
       return refused('private-order-v2-mismatch');
@@ -176,6 +170,8 @@ export function createTrustedInputV2Admission(args: {
 	defDigest: direct.defDigest, step: privateOrder.step, key: privateOrder.key },
       step: step.step, declaredInputs: step.declaredInputs,
       consumedVerifier: args.consumedVerifier, callsProducers: step.callsProducers,
+      ...(args.hardRule === undefined ? {} : { hardRule: args.hardRule }),
+      ...(args.onWarning === undefined ? {} : { onWarning: args.onWarning }),
       signal,
       onRefusalDetail: reportRefusal });
     let bound = await bind(response);
@@ -190,7 +186,7 @@ export function createTrustedInputV2Admission(args: {
       }
       // A native judge needs a new, complete observation of the same held
       // order. It cannot use the quicker renewal below or admit this witness.
-      if (args.omitUnsupportedFeedback === true && local.executor !== 'command' && local.judges !== undefined) {
+      if (local.executor !== 'command' && local.judges !== undefined) {
 	return { ok: false, reason: 'observation-expired', retryableObservation: true };
       }
       // Native agents can spend most of a witness window verifying a cold
@@ -200,7 +196,7 @@ export function createTrustedInputV2Admission(args: {
       if (initialDigest === undefined || local.executor === 'command' || local.judges !== undefined || (local.groups?.length ?? 0) > 0) return refused('observation-expired');
       started = finished;
       let renewed: Awaited<ReturnType<TrustedReferenceV2Reader['read']>>;
-      try { renewed = await args.reader.read(signal, omitFeedback ? 'omit-v1' : undefined); }
+      try { renewed = await args.reader.read(signal); }
       catch (error) { return unavailable(error, signal); }
       signal?.throwIfAborted();
       if (renewed.state !== 'available') return refused(`service-${renewed.state}`);
@@ -216,12 +212,15 @@ export function createTrustedInputV2Admission(args: {
     }
     signal?.throwIfAborted();
     canonicalWorkflow ??= direct.workflow;
-    const feedback = response.feedback ?? null;
-    return { ok: true, order: feedbackOmitted ? withoutUnsupportedFeedback(privateOrder) : privateOrder, step,
-      packetDigest: valueDigestHex({ ...dynamic(direct), feedback }),
-      stablePacketDigest: valueDigestHex({ ...dynamic(direct), feedback, owes: direct.owes.map(owed => ({ path: owed.path })) }),
+    return {
+      ok: true,
+      order: privateOrder,
+      step,
+      packetDigest: valueDigestHex(dynamic(direct)),
       witnessDigest: bound.witnessDigest,
-      observedAt: started.wall, expiresAt: started.wall + MAX_OBSERVATION_MS,
-      inputs: response.inputs, ...(feedbackOmitted ? { feedbackOmitted: true } : {}) };
+      observedAt: started.wall,
+      expiresAt: started.wall + MAX_OBSERVATION_MS,
+      inputs: response.inputs,
+    };
   } };
 }
