@@ -20,7 +20,18 @@ const transientNetworkCodes = new Set([
 const ORDER_FIELDS = new Set(['workflow', 'run', 'step', 'key', 'index', 'defDigest', 'inputs', 'outputs',
   'consumes', 'consumedFingerprint', 'consumesProof', 'consumesProofRelay', 'owes', 'workdir', 'cause',
   'capabilities', 'crews', 'reroutedFrom', 'modifier', 'escalated', 'model', 'worker', 'judge', 'spec', 'x']);
-const ENVELOPE_FIELDS = new Set(['protocol', 'state', 'workflow', 'run', 'order', 'inputs', 'workdirInput', 'lease', 'feedback']);
+const ENVELOPE_FIELDS = new Set(['protocol', 'state', 'workflow', 'run', 'order', 'inputs', 'workdirInput', 'lease']);
+const NON_AVAILABLE_STATES = new Set(['unavailable', 'stale', 'denied', 'routing-unsupported']);
+const OWED_FIELDS = new Set(['path', 'version', 'judgmentRejects', 'schemaRejects', 'reasons']);
+const REASON_FIELDS = new Set(['at', 'action', 'kind', 'by', 'text', 'fromVersion', 'requested']);
+const REASON_ACTIONS = new Set([
+  'reject', 'retract', 'skip', 'reopen', 'retry', 'ask', 'born-rejected', 'schema-reject', 'pinned',
+]);
+const REJECT_KINDS = new Set([
+  'judgment', 'structural', 'validation', 'invalidated-irreversible', 'question', 'exclusive',
+]);
+const MAX_REASONS = 256;
+const MAX_REASON_TEXT_LENGTH = 65_536;
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const DIGEST = /^[a-f0-9]{64}$/i;
 
@@ -38,29 +49,54 @@ export interface TrustedReferenceV2 {
   run: string;
   order: OrderPacket;
   inputs: TrustedInputWitness[];
-  feedback?: 'omitted-v1';
   workdirInput?: { stem: string; version: number; value: unknown };
   lease: { claimed: true };
 }
 
 export type TrustedReferenceV2Result = TrustedReferenceV2 | {
   protocol: typeof PROTOCOL;
-  state: 'unavailable' | 'unsupported-feedback' | 'routing-unsupported';
+  state: 'unavailable' | 'stale' | 'denied' | 'routing-unsupported';
   workflow: string;
   run: string;
 };
 
 export interface TrustedReferenceV2Reader {
-  read(signal?: AbortSignal, feedback?: 'omit-v1'): Promise<TrustedReferenceV2Result>;
+  read(signal?: AbortSignal): Promise<TrustedReferenceV2Result>;
 }
 
 const rec = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const positive = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
+const nonNegative = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const ident = (value: unknown): value is string => typeof value === 'string' && value.length <= 160 && IDENTIFIER.test(value);
 const pathName = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512;
 const exact = (value: Record<string, unknown>, allowed: ReadonlySet<string>): boolean =>
   Object.keys(value).every(key => allowed.has(key));
+
+function validReasonEntry(raw: unknown): boolean {
+  const entry = rec(raw);
+  if (!entry || !exact(entry, REASON_FIELDS)) return false;
+  if (!nonNegative(entry.at)) return false;
+  if (typeof entry.action !== 'string' || !REASON_ACTIONS.has(entry.action)) return false;
+  if (typeof entry.kind !== 'string' || !REJECT_KINDS.has(entry.kind)) return false;
+  if (typeof entry.by !== 'string' || entry.by.length === 0 || entry.by.length > 256) return false;
+  if (typeof entry.text !== 'string' || entry.text.length > MAX_REASON_TEXT_LENGTH) return false;
+  if (Object.hasOwn(entry, 'fromVersion') && !nonNegative(entry.fromVersion)) return false;
+  if (Object.hasOwn(entry, 'requested')
+    && (typeof entry.requested !== 'string' || entry.requested.length === 0 || entry.requested.length > 160)) {
+    return false;
+  }
+  return true;
+}
+
+function validOwedEntry(raw: unknown): boolean {
+  const owed = rec(raw);
+  if (!owed || !exact(owed, OWED_FIELDS)) return false;
+  if (!pathName(owed.path) || !positive(owed.version)) return false;
+  if (!nonNegative(owed.judgmentRejects) || !nonNegative(owed.schemaRejects)) return false;
+  if (!Array.isArray(owed.reasons) || owed.reasons.length > MAX_REASONS) return false;
+  return owed.reasons.every(validReasonEntry);
+}
 
 function bounded(value: unknown): boolean {
   const pending: Array<{ value: unknown; depth: number }> = [{ value, depth: 0 }];
@@ -77,21 +113,17 @@ function bounded(value: unknown): boolean {
 }
 
 /** Parse the entire bounded v2 wire envelope; never coerce a v1 response. */
-export function parseTrustedReferenceV2(raw: unknown, expected: { workflow: string; run: string },
-  feedback?: 'omit-v1'): TrustedReferenceV2Result {
+export function parseTrustedReferenceV2(raw: unknown, expected: { workflow: string; run: string }): TrustedReferenceV2Result {
   if (!bounded(raw)) throw new Error('trusted reference v2 response exceeds bounds');
   const wire = rec(raw);
   if (!wire || wire.protocol !== PROTOCOL || !ident(wire.workflow) || wire.run !== expected.run
     || !exact(wire, ENVELOPE_FIELDS)) throw new Error('trusted reference v2 envelope mismatch');
   if (wire.state !== 'available') {
-    if (wire.state !== 'unavailable' && wire.state !== 'unsupported-feedback' && wire.state !== 'routing-unsupported'
+    if (typeof wire.state !== 'string' || !NON_AVAILABLE_STATES.has(wire.state)
       || wire.workflow !== expected.workflow || Object.keys(wire).length !== 4) {
       throw new Error('trusted reference v2 refusal malformed');
     }
     return wire as TrustedReferenceV2Result;
-  }
-  if (Object.hasOwn(wire, 'feedback') && (feedback !== 'omit-v1' || wire.feedback !== 'omitted-v1')) {
-    throw new Error('trusted reference v2 feedback marker malformed');
   }
   const order = rec(wire.order);
   const lease = rec(wire.lease);
@@ -101,14 +133,14 @@ export function parseTrustedReferenceV2(raw: unknown, expected: { workflow: stri
     || order.workflow !== wire.workflow || order.run !== expected.run || !ident(order.step)
     || typeof order.key !== 'string' || order.key.length > 200 || typeof order.defDigest !== 'string'
     || !DIGEST.test(order.defDigest) || !Array.isArray(order.inputs) || order.inputs.length > MAX_PATHS
-    || !Array.isArray(order.outputs) || order.outputs.length > MAX_PATHS || !Array.isArray(order.owes)
+    || !Array.isArray(order.outputs) || order.outputs.length > MAX_PATHS
+    || !Array.isArray(order.owes) || order.owes.length > MAX_PATHS
     || !consumes || !fingerprint
     || order.inputs.some(path => !pathName(path)) || new Set(order.inputs).size !== order.inputs.length
     || Object.keys(fingerprint).length !== order.inputs.length
     || (order.consumesProof !== undefined && typeof order.consumesProof !== 'string')
     || (order.consumesProofRelay !== undefined && !rec(order.consumesProofRelay))
-    || order.owes.some(owed => !rec(owed) || !exact(owed, new Set(['path', 'version']))
-      || !pathName(owed.path) || !positive(owed.version))) throw new Error('trusted reference v2 order malformed');
+    || order.owes.some(owed => !validOwedEntry(owed))) throw new Error('trusted reference v2 order malformed');
   for (const field of ['capabilities', 'crews', 'reroutedFrom']) {
     if (!Object.hasOwn(order, field)) continue;
     const value = order[field];
@@ -237,7 +269,7 @@ export function createTrustedReferenceV2Reader(options: {
   const now = options.now ?? Date.now;
   const elapsedNow = options.elapsedNow ?? (() => performance.now());
   let canonicalWorkflow: string | undefined;
-  return { async read(signal, feedback) {
+  return { async read(signal) {
     signal?.throwIfAborted();
     const began = now();
     const beganElapsed = elapsedNow();
@@ -269,7 +301,7 @@ export function createTrustedReferenceV2Reader(options: {
     if (typeof token !== 'string' || token.length === 0 || /[\r\n]/.test(token) || remaining <= 0) {
       throw new Error('trusted reference v2 credential or deadline unavailable');
     }
-    const response = await postHttps(url, token, JSON.stringify({ ...options.expected, feedback }),
+    const response = await postHttps(url, token, JSON.stringify({ workflow: options.expected.workflow, run: options.expected.run }),
       remaining, options.trustedCa, signal);
     signal?.throwIfAborted();
     if (response.status !== 200) {
@@ -281,7 +313,7 @@ export function createTrustedReferenceV2Reader(options: {
       || !String(response.headers['cache-control'] ?? '').toLowerCase().split(',').map(part => part.trim()).includes('no-store')) {
       throw new Error('trusted reference v2 transport refused');
     }
-    const parsed = parseTrustedReferenceV2(JSON.parse(response.body) as unknown, options.expected, feedback);
+    const parsed = parseTrustedReferenceV2(JSON.parse(response.body) as unknown, options.expected);
     if (remainingBudget() <= 0) throw new Error('trusted reference v2 deadline exceeded');
     signal?.throwIfAborted();
     if (parsed.state === 'available') {

@@ -96,8 +96,6 @@ export const ADMITTED_OWENLOOP_KEYS: ReadonlySet<string> = new Set([
   // `hold --mcp` uses the same project workflow store as its agent-run parent
   // even when the harness starts in a separate per-run work directory.
   'OWENLOOP_INSTRUCTION_CWD',
-  // Ordinary `hold --mcp` must use the same rework projection as its parent.
-  'OWENLOOP_NATIVE_REWORK_FEEDBACK',
   // The hold mount's public trust anchor and operator-owned Unix socket.
   'OWENLOOP_REVIEWER_WITNESS_KEY',
   'OWENLOOP_REVIEWER_WITNESS_SOCKET',

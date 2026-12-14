@@ -48,20 +48,20 @@
  * in `src/usage.ts`.
  */
 import { hostname } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as sleepFor } from 'node:timers/promises';
 
+import { packageVersion } from '../../../../src/package-version.ts';
 import { createHubClient, type HubClient } from '../hub/client.ts';
 import { resolveBearer } from '../credentials/resolve.ts';
 import { loadSettings } from '../settings/settings.ts';
 import { createHoldLoop, type HoldOutcome } from '../hold/loop.ts';
 import type { StopOptions } from '../lease/loop.ts';
 import { createHoldMcp, HOLD_MCP_TOOL_NAMES, type HoldMcpToolName } from '../hold/mcp.ts';
-import { createDefaultHostedOrderAdapter, type HostedOrderResult } from '../hosted/order-adapter.ts';
-import { createVerifiedHostedHoldMcp } from '../hosted/verified-hold-mcp.ts';
 import { createTrustedInputV2Admission } from '../hosted/trusted-input-admission.ts';
 import { createTrustedReferenceV2Reader, type TrustedReferenceV2Reader } from '../hosted/trusted-reference-v2.ts';
 import { createNativeReviewerFeedback } from '../hosted/reviewer-feedback.ts';
-import { buildSubmitProof } from '../submit-proof.ts';
+import { createHubBundleRecoveryHandler } from '../bundle/pull.ts';
 import { createConsumedVerifier } from '../consumed-verifier.ts';
 import { createDefaultStoreInstructionResolver, type InstructionResolver } from '../exec/instructions.ts';
 import { validModelOrderFields } from '../order-definition-binding.ts';
@@ -71,9 +71,20 @@ import type { ContactHolder } from '../hub/types.ts';
 import { installSignalHandlers, watchStdinEof, type SignalHost, type StdinHost } from './signals.ts';
 
 const DEFAULT_INTERVAL_MS = 60_000;
-// Deliberate duplicate of main.ts's VERSION (also '0.0.0'): the roles must not
-// import the CLI entry module, and the MCP serverInfo version is cosmetic.
-const VERSION = '0.0.0';
+
+function nonEmpty(value: string | undefined): string | undefined {
+  return value !== undefined && value.trim() !== '' ? value.trim() : undefined;
+}
+
+function isHostedHttpsOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return url.protocol === 'https:' && !url.username && !url.password
+      && url.pathname === '/' && !url.search && !url.hash;
+  } catch {
+    return false;
+  }
+}
 
 interface ParsedArgs {
   order?: string;
@@ -86,7 +97,6 @@ interface ParsedArgs {
   jumpToleranceMs?: number;
   ignoreStdin: boolean;
   mcp: boolean;
-  verifiedHosted?: boolean;
   mcpTools?: HoldMcpToolName[];
   /** Never hand the claim back — another process is the holder of record. */
   neverRelease?: boolean;
@@ -132,9 +142,6 @@ export function parseArgs(args: string[]): ParsedArgs {
       case '--mcp':
         parsed.mcp = true;
         break;
-      case '--verified-hosted':
-	parsed.verifiedHosted = true;
-	break;
       case '--never-release':
         parsed.neverRelease = true;
         break;
@@ -215,7 +222,6 @@ function usage(): void {
     'usage: owenloop work hold --order <workflow>/<run> [--origin <url>] [--as <account>] [--session <id>]\n' +
       '                     [--shift <id>] [--heartbeat-interval <ms>] [--jump-tolerance <ms>] [--ignore-stdin] [--mcp]\n' +
       '                     [--mcp-tools <get_order,submit,reject>]\n' +
-      '                     [--verified-hosted  (read-only by default; submit requires --mcp-tools get_order,submit)]\n' +
       '   or: owenloop work hold --order <run> --workflow <wf> [...]\n' +
       '  --mcp requires the order definition in the local workflow store (project cwd or global store).\n',
   );
@@ -288,12 +294,6 @@ export interface RunDeps {
   err?: (line: string) => void;
   /** Environment used for settings and local trust-root resolution. */
   env?: Record<string, string | undefined>;
-  /** Injected verifier for role wiring tests; production uses the local store. */
-  hostedAdapter?: {
-    readonly referenceProtocol?: 'trusted-reference-read-v2';
-    open(preflight: unknown): Promise<HostedOrderResult>;
-    submitConditional?: ReturnType<typeof createDefaultHostedOrderAdapter>['submitConditional'];
-  };
   /** Injected local resolver for model-field binding tests. */
   modelInstructionResolver?: InstructionResolver;
   /** Hermetic read seam; production uses the independent HTTPS reader. */
@@ -327,23 +327,6 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     usage();
     return 2;
   }
-  if (parsed.verifiedHosted && !parsed.mcp) {
-    err('owenloop work hold: --verified-hosted requires --mcp');
-    usage();
-    return 2;
-  }
-  if (parsed.verifiedHosted && parsed.neverRelease) {
-    err('owenloop work hold: --verified-hosted requires this process to be the holder of record; --never-release is unsupported');
-    usage();
-    return 2;
-  }
-  if (parsed.verifiedHosted && parsed.mcpTools !== undefined
-    && !(parsed.mcpTools.length === 1 && parsed.mcpTools[0] === 'get_order')
-    && !(parsed.mcpTools.length === 2 && parsed.mcpTools.includes('get_order') && parsed.mcpTools.includes('submit'))) {
-    err('owenloop work hold: --verified-hosted exposes only get_order and opt-in submit');
-    usage();
-    return 2;
-  }
 
   const target = resolveTarget(parsed.order, parsed.workflow);
   if ('error' in target) {
@@ -366,22 +349,12 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     err('owenloop work hold: no hub origin — pass --origin <url> or set hubOrigin in settings');
     return 2;
   }
-  if (parsed.verifiedHosted) {
-    try {
-      const url = new URL(origin);
-      if (url.protocol !== 'https:' || url.username !== '' || url.password !== ''
-	|| url.pathname !== '/' || url.search !== '' || url.hash !== '') throw new Error();
-    } catch {
-      err('owenloop work hold: --verified-hosted requires a configured HTTPS origin without path or credentials');
-      return 2;
-    }
-  }
 
   if (parsed.as !== undefined && parsed.as.trim() === '') {
     err('owenloop work hold: --as requires a non-empty account name');
     return 2;
   }
-  const account = parsed.as ?? 'default';
+  const account = parsed.as ?? nonEmpty(env['OWENLOOP_ACCOUNT']) ?? nonEmpty(settings.defaultAccount) ?? 'default';
   const bearer = await resolveBearer({ origin, account, env });
   if (!bearer.ok) {
     err(`owenloop work hold: ${bearer.message}`);
@@ -420,35 +393,57 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   // `agent-run` child is not and does not.
   if (parsed.mcp) {
     let modelResolver = deps.modelInstructionResolver;
-    const consumedVerifier = createConsumedVerifier({ env, now: () => Date.now() });
-    const signedRework = !parsed.verifiedHosted && env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] === 'signed-v1';
-    const nativeRework = !parsed.verifiedHosted && (signedRework || env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] === 'omit-v1');
-    const reviewerFeedback = signedRework ? createNativeReviewerFeedback({
-      origin, workflow: target.workflow, run: target.run, getToken: async () => token, env,
-    }) : undefined;
-    // Build the Service reader lazily for all declared input paths, whether
-    // supplied or absent, and unsupported feedback. Empty zero-input static
-    // orders retain their compatibility; producer proofs are not actor grants.
+    const instructionCwd = parsed.neverRelease ? env['OWENLOOP_INSTRUCTION_CWD'] ?? process.cwd() : process.cwd();
+    const home = [env.HOME, env.USERPROFILE].find((value) => value !== undefined && value.trim() !== '');
+    const getModelResolver = (): InstructionResolver => {
+      modelResolver ??= createDefaultStoreInstructionResolver({
+        cwd: instructionCwd,
+        env,
+        warn: (line) => err(`owenloop work hold: ${line}`),
+        ...(deps.hub === undefined && home !== undefined
+          ? {
+              onMissing: createHubBundleRecoveryHandler({
+                origin,
+                token,
+                home,
+                projectRoot: join(instructionCwd, 'workflows'),
+                env,
+                warn: (line) => err(`owenloop work hold: ${line}`),
+              }),
+            }
+          : {}),
+      });
+      return modelResolver;
+    };
+    const consumedVerifier = createConsumedVerifier({
+      env,
+      now: () => Date.now(),
+      warn: (line) => err(`owenloop work hold: ${line}`),
+    });
+    const reviewerFeedback = nonEmpty(env['OWENLOOP_REVIEWER_WITNESS_SOCKET']) !== undefined
+      ? createNativeReviewerFeedback({
+          origin, workflow: target.workflow, run: target.run, getToken: async () => token, env,
+        })
+      : undefined;
+    const hostedV2 = deps.trustedInputV2Reader !== undefined
+      || (deps.hub === undefined && isHostedHttpsOrigin(origin));
     let admission: ReturnType<typeof createTrustedInputV2Admission> | undefined;
     const trustedInputV2 = { async observe(order: Parameters<InstructionResolver['resolveStep']>[0], signal?: AbortSignal) {
-      modelResolver ??= createDefaultStoreInstructionResolver({
-	cwd: parsed.neverRelease ? env['OWENLOOP_INSTRUCTION_CWD'] ?? process.cwd() : process.cwd(), env,
-      });
       admission ??= createTrustedInputV2Admission({
 	reader: deps.trustedInputV2Reader ?? createTrustedReferenceV2Reader({
 	  origin, getToken: async () => token, expected: target,
-	}), instructions: modelResolver, consumedVerifier, expected: target,
-	omitUnsupportedFeedback: nativeRework,
+	}),
+	instructions: getModelResolver(),
+	consumedVerifier,
+	expected: target,
+	hardRule: false,
+	onWarning: (line) => err(`owenloop work hold: ${line}`),
       });
       return admission.observe(order, signal);
     } };
     const modelOrderVerifier: NonNullable<Parameters<typeof createHoldMcp>[0]['modelOrderVerifier']> = async (order) => {
       try {
-	modelResolver ??= createDefaultStoreInstructionResolver({
-	  cwd: parsed.neverRelease ? env['OWENLOOP_INSTRUCTION_CWD'] ?? process.cwd() : process.cwd(), env,
-	  warn: (line) => err(`owenloop work hold: ${line}`),
-	});
-	const resolved = await modelResolver.resolveStep(order);
+	const resolved = await getModelResolver().resolveStep(order);
 	if (!resolved.ok) return { ok: false, reason: 'model order refusal: local definition unavailable' };
 	if (!validModelOrderFields(resolved.step, order, resolved.inputNames)) {
 	  return { ok: false, reason: 'model order refusal: fields differ from local definition' };
@@ -462,22 +457,19 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
 	return { ok: false, reason: 'model order refusal: local definition binding failed' };
       }
     };
-    const baseMount = createHoldMcp({
+    const mount = createHoldMcp({
       hub,
       workflow: target.workflow,
       run: target.run,
       workdir: process.cwd(),
-      ...(parsed.verifiedHosted ? { tools: ['get_order' as const] }
-	: parsed.mcpTools !== undefined ? { tools: parsed.mcpTools } : {}),
+      ...(parsed.mcpTools !== undefined ? { tools: parsed.mcpTools } : {}),
       origin,
       env,
       consumedVerifier,
-      requireTrustedInputV2: nativeRework,
+      requireTrustedInputV2: hostedV2,
       ...(reviewerFeedback ? { reviewerFeedback } : {}),
-      retryTrustedInputReads: nativeRework && parsed.neverRelease === true,
-      ...(parsed.verifiedHosted ? { owedVersionMode: 'conditional-v1' as const } : {}),
-      ...(!parsed.verifiedHosted || deps.hostedAdapter === undefined
-	|| deps.hostedAdapter.referenceProtocol === 'trusted-reference-read-v2' ? { trustedInputV2 } : {}),
+      retryTrustedInputReads: parsed.neverRelease === true,
+      ...(hostedV2 ? { trustedInputV2 } : {}),
       modelOrderVerifier,
       sleep: (ms, signal) => sleepFor(ms, undefined, { signal }),
       now: () => Date.now(),
@@ -486,33 +478,9 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
       ...(parsed.heartbeatIntervalMs !== undefined ? { heartbeatIntervalMs: parsed.heartbeatIntervalMs } : {}),
       ...(parsed.jumpToleranceMs !== undefined ? { jumpToleranceMs: parsed.jumpToleranceMs } : {}),
     });
-    let mount = baseMount;
-    if (parsed.verifiedHosted) {
-      let adapter;
-      try {
-	adapter = deps.hostedAdapter ?? createDefaultHostedOrderAdapter({
-	  hub: { origin, getToken: async () => token },
-	  referenceV2: true,
-	  expected: { workflowId: target.workflow, runId: target.run },
-	  cwd: process.cwd(), env, now: () => Date.now(),
-	});
-	const enableSubmit = parsed.mcpTools?.includes('submit') ?? false;
-	mount = createVerifiedHostedHoldMcp(baseMount, adapter, target, enableSubmit ? {
-	  enableSubmit: true,
-	  holder,
-	  signProof: (order, path, value, version, signal) => buildSubmitProof({
-	    origin, order, path, value, version, now: () => Date.now(), warn: err, env,
-	    ...(signal === undefined ? {} : { signal }),
-	  }),
-	} : {});
-      } catch (error) {
-	err(`owenloop work hold: verified hosted order boundary unavailable: ${errMsg(error)}`);
-	return 1;
-      }
-    }
     const server = createMcpServer({
       name: 'owenloop-hold',
-      version: VERSION,
+      version: packageVersion(),
       tools: mount.tools,
       write: (msg) => void process.stdout.write(`${JSON.stringify(msg)}\n`),
       err,

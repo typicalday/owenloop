@@ -94,3 +94,21 @@ export function writeOwenloopHubOrigin(env: Record<string, string | undefined>, 
   writeFileAtomic(path, `${JSON.stringify(merged, null, 2)}\n`);
   return { path, previous };
 }
+
+/**
+ * Set ONLY the `defaultAccount` key in the execution settings file to `account`,
+ * preserving every other key. Used by `owenloop setup` when a non-default
+ * Scoped Identity name is chosen so `owenloop shift start` works with zero
+ * extra flags.
+ */
+export function writeOwenloopDefaultAccount(env: Record<string, string | undefined>, account: string): OwenloopWriteResult {
+  const path = owenloopSettingsPath(env);
+  const existing = readOwenloopSettingsRaw(path);
+  const previous = existing !== undefined && existing !== null && typeof existing.defaultAccount === 'string'
+    ? existing.defaultAccount
+    : undefined;
+  const merged = { ...(existing ?? {}), defaultAccount: account };
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileAtomic(path, `${JSON.stringify(merged, null, 2)}\n`);
+  return { path, previous };
+}

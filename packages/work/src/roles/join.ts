@@ -211,7 +211,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     return 1;
   }
 
-  const recorded = recordHubOrigin(env, origin);
+  const recorded = recordHubOrigin(env, origin, account);
   if (recorded.outcome === 'conflict') {
     err(
       `owenloop work join: warning: settings hubOrigin is ${recorded.existing} (differs from ${origin}) — ` +

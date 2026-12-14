@@ -443,3 +443,23 @@ test('KNOWN_SETTINGS_KEYS carries defPolicy and absent defPolicy remains undefin
     rmSync(xdg, { recursive: true, force: true });
   }
 });
+
+test('loadSettings: defaultAccount accepts a non-empty string and rejects non-strings or blanks', () => {
+  assert.ok(KNOWN_SETTINGS_KEYS.includes('defaultAccount'));
+  const ok = withSettingsFile(JSON.stringify({ defaultAccount: 'mac-studio' }));
+  try {
+    const i = inspectSettings({ HOME: ok });
+    assert.equal(i.settings.defaultAccount, 'mac-studio');
+    assert.deepEqual(i.unrecognized, []);
+  } finally {
+    rmSync(ok, { recursive: true, force: true });
+  }
+  for (const bad of ['', '   ', 42, null]) {
+    const xdg = withSettingsFile(JSON.stringify({ defaultAccount: bad }));
+    try {
+      assert.throws(() => loadSettings({ HOME: xdg }), /'defaultAccount' must be/);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  }
+});

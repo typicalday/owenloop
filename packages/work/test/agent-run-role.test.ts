@@ -471,7 +471,7 @@ beforeEach(() => {
   delete process.env['OWENLOOP_ACCOUNT'];
   delete process.env['OWENLOOP_SHIFT_ID'];
   delete process.env['OWENLOOP_HARNESS_MODULE'];
-  delete process.env['OWENLOOP_NATIVE_REWORK_FEEDBACK'];
+  delete process.env['OWENLOOP_WORK_ROOT'];
   process.env['OWENLOOP_NO_KEYCHAIN'] = '1';
 });
 afterEach(() => {
@@ -1286,44 +1286,6 @@ test('default agent wiring preserves no-template when recovery fails verificatio
   }
 });
 
-test('an unsupported native reference origin releases only the assigned order', async () => {
-  const contacts: string[] = [];
-  const releases: unknown[] = [];
-  const server = createServer(async (req, res) => {
-    contacts.push(req.url ?? '');
-    res.setHeader('content-type', 'application/json');
-    if (req.url === '/api/get_order') {
-      res.end(JSON.stringify(agentOrder()));
-    } else if (req.url === '/api/release') {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk as Buffer);
-      releases.push(JSON.parse(Buffer.concat(chunks).toString()));
-      res.end(JSON.stringify({ text: '' }));
-    } else {
-      res.writeHead(404).end('{}');
-    }
-  });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  seedAgentCredential(home, origin, 'fixture-agent-token');
-  process.env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] = 'omit-v1';
-  const adapter = createFakeAdapter({ id: 'fake' });
-  useAdapter(adapter);
-  const errors: string[] = [];
-  try {
-    assert.equal(await roleRun(['wf1/run1', '--origin', origin], {
-      signalHost: fakeSignalHost().host, holderId: 'reference-test',
-      cwd: home, out: () => {}, err: (message) => errors.push(message),
-    }), 1);
-    assert.deepEqual(contacts, ['/api/get_order', '/api/release']);
-    assert.deepEqual(releases, [{ workflow: 'wf1', run: 'run1', reason: 'unverified-consumed' }]);
-    assert.deepEqual(adapter.calls, []);
-    assert.match(errors.join('\n'), /trusted order refusal \(reference-v2-unavailable\)/);
-  } finally {
-    await new Promise<void>(resolve => server.close(() => resolve()));
-  }
-});
-
 test('native agent starts only after a declared optional input absence is witnessed', async () => {
   const adapter = createFakeAdapter({ id: 'fake' });
   useAdapter(adapter);
@@ -1347,7 +1309,6 @@ test('native agent starts only after a declared optional input absence is witnes
   for (const [mode, reason] of [
     ['unwitnessed', 'no-template'], ['wrong-version', 'unverified-consumed'], ['verified', undefined],
   ] as const) {
-    if (mode !== 'unwitnessed') process.env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] = 'omit-v1';
     const probe = probeHub({ responses: [response, noHold('ok')] });
     const witness: TrustedReferenceV2 = {
       protocol: 'trusted-reference-read-v2', state: 'available', workflow: order.workflow, run: order.run,
@@ -1356,7 +1317,7 @@ test('native agent starts only after a declared optional input absence is witnes
     };
     const code = await roleRun(WIRE, {
       hub: probe.hub, instructions, cwd: home, signalHost: fakeSignalHost().host, out: () => {}, err: () => {},
-      trustedInputV2Reader: { async read() { return witness; } },
+      ...(mode === 'unwitnessed' ? {} : { trustedInputV2Reader: { async read() { return witness; } } }),
     });
     assert.equal(code, reason === undefined ? 0 : 1, mode);
     assert.deepEqual(probe.releases, reason === undefined ? [] : [{ workflow: 'wf1', run: 'run1', reason }]);
@@ -1430,18 +1391,34 @@ test('run() signal wiring: agent-run message line, SIGINT mid-turn stops the ses
   assert.deepEqual(releases, [{ workflow: 'wf1', run: 'run1', reason: 'signal' }]);
 });
 
-test('run() refuses rework orders before starting the harness when OWENLOOP_NATIVE_REWORK_FEEDBACK is unset and hub returns unsupported-feedback', async () => {
-  delete process.env['OWENLOOP_NATIVE_REWORK_FEEDBACK'];
+test('run() runs native v2 admission cleanly for rework orders with real reasons and refuses stale v2 responses', async () => {
   const adapter = createFakeAdapter({ id: 'fake' });
   useAdapter(adapter);
-  seedBundle();
-  const res = agentOrder();
+  const definition = buildDef({
+    name: DEF,
+    inputs: [],
+    steps: [{ name: 'builder', consumes: [], produces: ['out'], capabilities: ['build'], body: TEMPLATE }],
+  });
+  const local = { ok: true as const, step: definition.steps[0]!, inputNames: [],
+    declaredInputs: [], callsProducers: {} };
+  const instructions: InstructionResolver = {
+    async resolveStep() { return local; },
+    async resolveHostedStep() { return local; },
+    async resolveCommand() { throw new Error('not a command'); },
+  };
+  const reworkReason = { action: 'reject', kind: 'judgment', by: 'reviewer', text: 'fix defect on empty input', at: 1 };
+  const res = agentOrder({ defDigest: 'a'.repeat(64) });
+  res.order!.consumedFingerprint = {};
+  res.order!.owes[0]!.version = 2;
   res.order!.owes[0]!.judgmentRejects = 1;
-  res.order!.owes[0]!.reasons = [{ action: 'reject', kind: 'judgment', by: 'reviewer', text: 'fix defect', at: 1 }];
-  const { hub, releases } = probeHub({ responses: [res, noHold('ok')], def: DEF });
+  res.order!.owes[0]!.reasons = [reworkReason];
+
+  // Stale v2 response refuses before launching harness.
+  const staleProbe = probeHub({ responses: [res, noHold('ok')], def: DEF });
   const err: string[] = [];
-  const code = await run(WIRE, {
-    hub,
+  const staleCode = await run(WIRE, {
+    hub: staleProbe.hub,
+    instructions,
     signalHost: fakeSignalHost().host,
     holderId: 'h:1',
     cwd: '/w',
@@ -1451,15 +1428,45 @@ test('run() refuses rework orders before starting the harness when OWENLOOP_NATI
       async read() {
         return {
           protocol: 'trusted-reference-read-v2',
-          state: 'unsupported-feedback',
+          state: 'stale',
           workflow: 'wf1',
           run: 'run1',
         };
       },
     },
   });
-  assert.equal(code, 1);
-  assert.deepEqual(adapter.calls, [], 'harness must not launch when rework feedback mode is unset');
-  assert.deepEqual(releases, [{ workflow: 'wf1', run: 'run1', reason: 'unverified-consumed' }]);
-  assert.match(err.join('\n'), /requires OWENLOOP_NATIVE_REWORK_FEEDBACK=omit-v1 or signed-v1/);
+  assert.equal(staleCode, 1);
+  assert.equal(adapter.calls.length, 0, 'harness must not launch when v2 returns stale');
+  assert.deepEqual(staleProbe.releases, [{ workflow: 'wf1', run: 'run1', reason: 'unverified-consumed' }]);
+  assert.match(err.join('\n'), /trusted order refusal \(service-stale\)/);
+
+  // Available v2 response with matching real rework reasons starts harness with real reasons intact.
+  const okProbe = probeHub({ responses: [res, noHold('ok')], def: DEF });
+  const okCode = await run(WIRE, {
+    hub: okProbe.hub,
+    instructions,
+    signalHost: fakeSignalHost().host,
+    holderId: 'h:1',
+    cwd: '/w',
+    out: () => {},
+    err: () => {},
+    trustedInputV2Reader: {
+      async read() {
+        return {
+          protocol: 'trusted-reference-read-v2',
+          state: 'available',
+          workflow: 'wf1',
+          run: 'run1',
+          order: res.order!,
+          inputs: [],
+          lease: { claimed: true },
+        };
+      },
+    },
+  });
+  assert.equal(okCode, 0);
+  const startCall = adapter.calls.find((call) => call.kind === 'start');
+  assert.ok(startCall && startCall.kind === 'start');
+  assert.match(startCall.args.brief, /fix defect on empty input/);
+  assert.match(startCall.args.brief, /1 rejected on judgment/);
 });

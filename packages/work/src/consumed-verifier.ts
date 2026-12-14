@@ -293,7 +293,7 @@ export function createConsumedVerifier(args: CreateConsumedVerifierArgs): Consum
   ).artifactPolicy;
 
   return async (order: OrderPacket, opts: ConsumedVerifierOptions): Promise<ConsumedGateResult | ConsumedGateRefusal> => {
-    if (Object.keys(order.consumes).length === 0 && order.owes.every((owed) => owed.reasons.length === 0 && owed.proof === undefined)) {
+    if (Object.keys(order.consumes).length === 0 && order.owes.every((owed) => owed.proof === undefined)) {
       return { ok: true, order, warnings: [] };
     }
 
@@ -404,7 +404,7 @@ export function createConsumedVerifier(args: CreateConsumedVerifierArgs): Consum
     }
 
     for (const owed of order.owes) {
-      if (owed.reasons.length === 0 && owed.proof === undefined) continue;
+      if (owed.proof === undefined) continue;
       let verdict: ConsumedVerdict;
       if (prerequisite !== undefined) {
         verdict = { kind: 'unverifiable', reason: prerequisite };
@@ -415,7 +415,7 @@ export function createConsumedVerifier(args: CreateConsumedVerifierArgs): Consum
           path: owed.path,
           expectedWorkflow: order.workflow,
           value: owed.reasons,
-          ...(owed.proof === undefined ? {} : { proof: owed.proof }),
+          proof: owed.proof,
           ...(owed.version === undefined ? {} : { expectedVersion: owed.version }),
           orgRootPublicKey: rootPublicKey,
           grants,

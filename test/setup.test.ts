@@ -185,9 +185,10 @@ test('setup: fresh machine, scripted --new-agent runs steps 2-8 in order and con
   assert.equal(human.accessToken, 'mcpat_access');
   assert.ok(t.store.get(kcKey(ORIGIN, { principal: 'agent', account: 'buildbox' })), 'agent:buildbox stored');
 
-  // owenloop settings written with hubOrigin = the hub.
+  // owenloop settings written with hubOrigin = the hub and defaultAccount = the chosen non-default agent name.
   const settings = JSON.parse(readFileSync(owenloopSettingsPath(t.io.env), 'utf8'));
   assert.equal(settings.hubOrigin, ORIGIN);
+  assert.equal(settings.defaultAccount, 'buildbox');
   const rosterFile = crewRosterPath(t.io.env, 'personal-alex');
   assert.equal(existsSync(rosterFile), true, 'setup materializes an empty strongest-layer roster for the agent crew');
   assert.deepEqual(JSON.parse(readFileSync(rosterFile, 'utf8')).roster, {});

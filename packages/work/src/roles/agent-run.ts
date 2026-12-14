@@ -121,6 +121,20 @@ import { installSignalHandlers, type SignalHost } from './signals.ts';
 
 const DEFAULT_INTERVAL_MS = 60_000;
 
+function nonEmpty(value: string | undefined): string | undefined {
+  return value !== undefined && value.trim() !== '' ? value.trim() : undefined;
+}
+
+function isHostedHttpsOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return url.protocol === 'https:' && !url.username && !url.password
+      && url.pathname === '/' && !url.search && !url.hash;
+  } catch {
+    return false;
+  }
+}
+
 interface ParsedArgs {
   orderId?: string;
   workflow?: string;
@@ -335,6 +349,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   const consumedVerifier = deps.consumedVerifier ?? createConsumedVerifier({
     env,
     now: () => Date.now(),
+    warn: (line) => err(`owenloop work agent-run: ${line}`),
   });
 
   const instructionCwd = deps.cwd ?? process.cwd();
@@ -376,7 +391,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     );
   }
 
-  const account = workerEnv['OWENLOOP_ACCOUNT'] ?? 'default';
+  const account = nonEmpty(workerEnv['OWENLOOP_ACCOUNT']) ?? nonEmpty(settings.defaultAccount) ?? 'default';
   // The crews the HUB STAMPED on the order decide which rosters apply, so this
   // runs per order inside the loop — the stamp does not exist at process start.
   const resolveCrewRosters = (crews: readonly string[]): CrewRosterResolution => {
@@ -414,6 +429,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
 	cwd: instructionCwd,
 	env: workerEnv,
 	consumedVerifier,
+	warn: (line) => err(`owenloop work agent-run: ${line}`),
 	...(token === undefined
 	  ? {}
 	  : {
@@ -436,35 +452,22 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     hub = createHubClient({ origin, getToken: async () => token! });
   }
   const client = hub;
-  const reworkEnabled = ['omit-v1', 'signed-v1'].includes(env['OWENLOOP_NATIVE_REWORK_FEEDBACK'] ?? '');
+  const useNativeV2 = deps.trustedInputV2Reader !== undefined
+    || (token !== undefined && isHostedHttpsOrigin(origin));
   let nativeAdmission: ReturnType<typeof createTrustedInputV2Admission> | undefined;
-  const observeNativeOrder = reworkEnabled ? async (order: OrderPacket, signal: AbortSignal) => {
-    if (token === undefined && deps.trustedInputV2Reader === undefined) {
-      return { ok: false as const, reason: 'reference-v2-unavailable' };
-    }
+  const observeNativeOrder = useNativeV2 ? async (order: OrderPacket, signal: AbortSignal) => {
     nativeAdmission ??= createTrustedInputV2Admission({
       reader: deps.trustedInputV2Reader ?? createTrustedReferenceV2Reader({
 	origin, getToken: async () => token!, expected: target,
       }),
-      instructions, consumedVerifier, expected: target, omitUnsupportedFeedback: true,
+      instructions,
+      consumedVerifier,
+      expected: target,
+      hardRule: false,
+      onWarning: (line) => err(`owenloop work agent-run: ${line}`),
     });
     return nativeAdmission.observe(order, signal);
   } : undefined;
-  const probeUnsupportedRework = !reworkEnabled
-    && env['OWENLOOP_CONSUME_VERIFY'] !== 'off'
-    && (token !== undefined || deps.trustedInputV2Reader !== undefined)
-    ? async (signal: AbortSignal) => {
-      try {
-        const reader = deps.trustedInputV2Reader ?? createTrustedReferenceV2Reader({
-          origin, getToken: async () => token!, expected: target,
-        });
-        const res = await reader.read(signal);
-        return res.state === 'unsupported-feedback';
-      } catch {
-        return false;
-      }
-    }
-    : undefined;
 
   await loadHarnessModule(env['OWENLOOP_HARNESS_MODULE'], err);
 
@@ -664,7 +667,6 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     },
     consumedVerifier,
     ...(observeNativeOrder !== undefined ? { observeNativeOrder } : {}),
-    ...(probeUnsupportedRework !== undefined ? { probeUnsupportedRework } : {}),
     appendSession: writeSession,
     // Both readers key on the engine TASK — `(workflow, step, key)` — and not on
     // `(workflow, run, step)`. The hub mints a fresh run id every time it claims

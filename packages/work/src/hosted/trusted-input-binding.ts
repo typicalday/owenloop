@@ -113,7 +113,13 @@ export async function bindTrustedReferenceV2(args: {
   declaredInputs: readonly InputDef[];
   consumedVerifier: ConsumedVerifier;
   callsProducers: Readonly<Record<string, VerifiedCallsProducer>>;
+  /**
+   * When true (default), refuse unproven/unverifiable producer artifacts even
+   * under `artifactPolicy=warn`. Always forced true for command steps.
+   */
+  hardRule?: boolean;
   onRefusalDetail?: (detail: string) => void;
+  onWarning?: (warning: string) => void;
   signal?: AbortSignal;
 }): Promise<TrustedBinding> {
   const { response, expected, step } = args;
@@ -187,10 +193,13 @@ export async function bindTrustedReferenceV2(args: {
       .filter(([path]) => producerPaths.has(path))),
     consumesProof: JSON.stringify(proofs),
     consumesProofRelay: order.consumesProofRelay,
+    // Strip owes[].reasons ONLY for consumedVerifier (which checks producer
+    // submission.v1 proofs); return the intact order.owes below.
     owes: order.owes.map(owed => ({ ...owed, reasons: [], judgmentRejects: 0, schemaRejects: 0 })),
   };
+  const hardRule = step.executor === 'command' ? true : (args.hardRule ?? true);
   let verdict: Awaited<ReturnType<ConsumedVerifier>>;
-  try { verdict = await args.consumedVerifier(verifiedOrder, { hardRule: true, callsProducers: args.callsProducers }); }
+  try { verdict = await args.consumedVerifier(verifiedOrder, { hardRule, callsProducers: args.callsProducers }); }
   catch { return refuse('producer-verifier-unavailable'); }
   if (!verdict.ok) {
     if (!args.signal?.aborted && args.onRefusalDetail !== undefined) {
@@ -202,7 +211,15 @@ export async function bindTrustedReferenceV2(args: {
     }
     return refuse('producer-proof-refused');
   }
-  return { ok: true, order: { ...order,
-    owes: verifiedOrder.owes,
-  }, witnessDigest: valueDigestHex({ inputs: response.inputs, workdirInput: response.workdirInput ?? null }) };
+  if (!args.signal?.aborted && args.onWarning !== undefined) {
+    for (const warning of verdict.warnings) {
+      try { args.onWarning(warning); }
+      catch { /* Diagnostic logging must never mask or alter admission semantics. */ }
+    }
+  }
+  return {
+    ok: true,
+    order,
+    witnessDigest: valueDigestHex({ inputs: response.inputs, workdirInput: response.workdirInput ?? null }),
+  };
 }

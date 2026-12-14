@@ -14,9 +14,8 @@
  * worker or harness modules, and leaves the model SDK behind the adapter's own
  * dynamic import boundary.
  */
+import { packageVersion } from '../../../src/package-version.ts';
 import { USAGE } from './usage.ts';
-
-const VERSION = '0.0.0';
 
 type Role = (args: string[]) => Promise<number>;
 type RoleModule = { run: Role };
@@ -45,7 +44,7 @@ export async function mainAsync(argv: string[]): Promise<number> {
   }
 
   if (first === '--version') {
-    process.stdout.write(`${VERSION}\n`);
+    process.stdout.write(`${packageVersion()}\n`);
     return 0;
   }
 

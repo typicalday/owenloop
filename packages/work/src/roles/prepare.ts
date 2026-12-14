@@ -102,7 +102,9 @@ export async function run(args: string[]): Promise<number> {
     return 2;
   }
 
-  const account = env['OWENLOOP_ACCOUNT'] ?? 'default';
+  const envAccount = env['OWENLOOP_ACCOUNT']?.trim();
+  const settingsAccount = settings.defaultAccount?.trim();
+  const account = (envAccount ? envAccount : undefined) ?? (settingsAccount ? settingsAccount : undefined) ?? 'default';
   const bearer = await resolveBearer({ origin, account, env });
   if (!bearer.ok) {
     process.stderr.write(`owenloop work prepare: ${bearer.message}\n`);

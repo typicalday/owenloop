@@ -32,14 +32,26 @@ export type RecordHubOriginResult =
  *   - present, normalizes equal → `unchanged`, no write (file byte-identical).
  *   - present, differs (or does not itself normalize) → `conflict`, no write.
  */
-export function recordHubOrigin(env: Record<string, string | undefined>, origin: string): RecordHubOriginResult {
+export function recordHubOrigin(
+  env: Record<string, string | undefined>,
+  origin: string,
+  defaultAccount?: string,
+): RecordHubOriginResult {
   const path = settingsPath(env);
   const { settings } = inspectSettings(env);
   const existing = settings.hubOrigin;
 
   if (existing === undefined || existing.trim() === '') {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `${JSON.stringify({ ...settings, hubOrigin: origin }, null, 2)}\n`);
+    const next = {
+      ...settings,
+      hubOrigin: origin,
+      ...(defaultAccount !== undefined && defaultAccount.trim() !== '' && defaultAccount !== 'default'
+        && settings.defaultAccount === undefined
+        ? { defaultAccount }
+        : {}),
+    };
+    writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`);
     return { outcome: 'written', path };
   }
 

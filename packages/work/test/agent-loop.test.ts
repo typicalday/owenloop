@@ -2342,34 +2342,36 @@ test('unverified consumed values and complete rejection threads are refused befo
   assert.ok(h.errs.some((line) => line.includes('rejection proof did not verify')));
 });
 
-test('native rework requires independent admission before rendering the assignment', async () => {
+test('native rework requires independent admission and preserves real reasons in the replay brief', async () => {
   for (const accepted of [false, true]) {
     const adapter = createFakeAdapter({ start: { events: [{ kind: 'turn_ended' }] } });
     const response = agentOrder();
     const packet = response.order!;
+    const reason = { at: 1, action: 'reject', kind: 'judgment', by: 'reviewer', text: 'FIX_NULL_CHECK_DEFECT' };
     packet.owes = [{ path: 'out', version: 2, judgmentRejects: 1, schemaRejects: 0,
-      previousValue: 'UNVERIFIED_PRIOR', proof: 'UNVERIFIED_PROOF',
-      reasons: [{ at: 1, action: 'reject', kind: 'judgment', by: 'remote', text: 'UNVERIFIED_REASON' }] }];
+      previousValue: 'PRIVATE_PRIOR_VALUE',
+      reasons: [reason] }];
     const { hub } = mockHub({ getOrder: [response, agentOrder({ claimed: false, outcome: 'green' })] });
     const h = buildOpts({ hub, adapter });
     h.opts.observeNativeOrder = async original => {
-      assert.equal(original.owes[0]!.previousValue, 'UNVERIFIED_PRIOR');
+      assert.equal(original.owes[0]!.previousValue, 'PRIVATE_PRIOR_VALUE');
       if (!accepted) return { ok: false, reason: 'private-order-v2-mismatch' };
       return { ok: true, step: {} as never, packetDigest: 'packet', witnessDigest: 'witness',
-	inputs: [], observedAt: 0, expiresAt: 5_000, feedbackOmitted: true,
-	order: { ...packet, owes: [{ path: 'out', version: 2, reasons: [], judgmentRejects: 0, schemaRejects: 0 }] } };
+	inputs: [], observedAt: 0, expiresAt: 5_000,
+	order: original };
     };
     assert.equal(await createAgentRunLoop(h.opts).run(), accepted ? 'submitted' : 'unverified-consumed');
     const starts = adapter.calls.filter(call => call.kind === 'start');
     assert.equal(starts.length, accepted ? 1 : 0);
     if (accepted) {
-      assert.match(JSON.stringify(starts), /assignment was reoffered/);
-      assert.doesNotMatch(JSON.stringify(starts), /UNVERIFIED_/);
+      assert.match(JSON.stringify(starts), /FIX_NULL_CHECK_DEFECT/);
+      assert.match(JSON.stringify(starts), /1 rejected on judgment/);
+      assert.doesNotMatch(JSON.stringify(starts), /PRIVATE_PRIOR_VALUE/);
     }
   }
 });
 
-test('opted-in clean zero-input packets still require the independent observation before starting', async () => {
+test('hosted clean zero-input packets still require the independent observation before starting', async () => {
   const adapter = createFakeAdapter();
   const packet = agentOrder();
   assert.deepEqual(packet.order!.inputs, []);
@@ -2378,7 +2380,7 @@ test('opted-in clean zero-input packets still require the independent observatio
   let observations = 0;
   h.opts.observeNativeOrder = async () => {
     observations++;
-    return { ok: false, reason: 'service-unsupported-feedback' };
+    return { ok: false, reason: 'service-stale' };
   };
   assert.equal(await createAgentRunLoop(h.opts).run(), 'unverified-consumed');
   assert.equal(observations, 1);

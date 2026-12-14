@@ -259,7 +259,7 @@ import type { GetRostersResponse, WhoamiResponse } from '../packages/work/src/hu
 import { adapterFor } from '../packages/work/src/harness/registry.ts';
 import '../packages/work/src/harnesses.ts';
 import { owenloopConfigDir } from './config-dir.ts';
-import { owenloopSettingsPath, readOwenloopSettingsRaw, writeOwenloopHubOrigin } from './work-settings.ts';
+import { owenloopSettingsPath, readOwenloopSettingsRaw, writeOwenloopDefaultAccount, writeOwenloopHubOrigin } from './work-settings.ts';
 import { globalConfigPath, writeGlobalConfig } from './global-config.ts';
 import { canonicalJsonBytes, defaultRecoveryMarkerDir, ensureDirectoryPathNoSymlink, guardStateFile } from './install.ts';
 import { summarizeIssues, validateValue } from './schema.ts';
@@ -9795,16 +9795,26 @@ async function dispatchSetup(io: CliIO, args: Args): Promise<number> {
   const settingsPath = owenloopSettingsPath(io.env);
   const existingSettings = readOwenloopSettingsRaw(settingsPath); // corrupt file → hard CliError (never clobber)
   const currentHub = existingSettings && typeof existingSettings.hubOrigin === 'string' ? existingSettings.hubOrigin : undefined;
-  if (existingSettings !== null && currentHub === origin) {
-    io.err(`✓ owenloop settings: hubOrigin already ${origin}`);
+  const currentAccount = existingSettings && typeof existingSettings.defaultAccount === 'string' ? existingSettings.defaultAccount : undefined;
+  const targetAccount = agentAccount !== undefined && agentAccount !== 'default' ? agentAccount : undefined;
+  const hubNeedsUpdate = existingSettings === null || currentHub !== origin;
+  const accountNeedsUpdate = targetAccount !== undefined && currentAccount !== targetAccount;
+  if (!hubNeedsUpdate && !accountNeedsUpdate) {
+    const accountNote = currentAccount !== undefined ? `, defaultAccount already ${currentAccount}` : '';
+    io.err(`✓ owenloop settings: hubOrigin already ${origin}${accountNote}`);
     steps.push({ step: 'owenloop settings', action: 'skipped', detail: settingsPath });
   } else {
-    const written = writeOwenloopHubOrigin(io.env, origin);
-    io.err(`✓ owenloop settings: hubOrigin ${written.previous ?? '(unset)'} → ${origin}`);
-    steps.push({ step: 'owenloop settings', action: 'done', detail: `${written.previous ?? '(unset)'} → ${origin}` });
-  }
-  if (agentAccount !== undefined && agentAccount !== 'default') {
-    io.err(`non-default agent account — run owenloop work with OWENLOOP_ACCOUNT=${agentAccount}`);
+    const changes: string[] = [];
+    if (hubNeedsUpdate) {
+      const written = writeOwenloopHubOrigin(io.env, origin);
+      changes.push(`hubOrigin ${written.previous ?? '(unset)'} → ${origin}`);
+    }
+    if (accountNeedsUpdate && targetAccount !== undefined) {
+      const written = writeOwenloopDefaultAccount(io.env, targetAccount);
+      changes.push(`defaultAccount ${written.previous ?? '(unset)'} → ${targetAccount}`);
+    }
+    io.err(`✓ owenloop settings: ${changes.join(', ')}`);
+    steps.push({ step: 'owenloop settings', action: 'done', detail: changes.join(', ') });
   }
 
   // --- [6/8] crew rosters ---

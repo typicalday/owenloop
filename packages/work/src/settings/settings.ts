@@ -41,6 +41,8 @@ import { type Roster, validateRoster } from '../agent/capability-model.ts';
 export interface Settings {
   /** Default hub origin when `--origin` is omitted. */
   hubOrigin?: string;
+  /** Default Scoped Identity account when `--as` and `OWENLOOP_ACCOUNT` are omitted. */
+  defaultAccount?: string;
   /** Bundle cache root; overrides the XDG default (see bundle/cache.ts). */
   cacheDir?: string;
   /** Shift in-flight state dir; fallback below `--state-dir`/env. */
@@ -171,6 +173,7 @@ export interface Settings {
 /** The known settings keys, in the order `owenloop work settings` prints them. */
 export const KNOWN_SETTINGS_KEYS = [
   'hubOrigin',
+  'defaultAccount',
   'cacheDir',
   'stateDir',
   'dispatchCap',
@@ -265,8 +268,11 @@ export function validateSettings(raw: unknown, path: string): ValidatedSettings 
       `invalid settings file at ${path}: '${key}' must be ${expected}, got ${JSON.stringify(value)}`,
     );
 
-  for (const key of ['hubOrigin', 'cacheDir', 'stateDir', 'shiftLogDir', 'workRoot', 'workRepo'] as const) {
+  for (const key of ['hubOrigin', 'defaultAccount', 'cacheDir', 'stateDir', 'shiftLogDir', 'workRoot', 'workRepo'] as const) {
     if (key in obj && typeof obj[key] !== 'string') throw bad(key, 'a string', obj[key]);
+  }
+  if ('defaultAccount' in obj && (obj['defaultAccount'] as string).trim() === '') {
+    throw bad('defaultAccount', 'a non-empty string', obj['defaultAccount']);
   }
   if ('shiftLogMaxAgeMs' in obj) {
     // NON-NEGATIVE, not positive: 0 means "reap every completed run's log at the
