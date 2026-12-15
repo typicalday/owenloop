@@ -21,6 +21,7 @@ import {
   isAntigravityResumeMiss,
 } from '../src/harness/antigravity.ts';
 import {
+  HarnessIdleTimeoutError,
   isResumeUnavailable,
   type AgentEvent,
   type ApprovalRequest,
@@ -55,6 +56,8 @@ type FakeMode =
   | 'bad-param'
   | 'bad-config-on-load'
   | 'slow-prompt'
+  | 'slow-tool-prompt'
+  | 'chatty-prompt'
   | 'max-tokens';
 
 function makeFakeAcpBinary(dir: string, logFile: string, mode: FakeMode): string {
@@ -197,6 +200,53 @@ rl.on('line', async (line) => {
         method: 'session/update',
         params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working...' } } },
       });
+      return;
+    }
+
+    if (mode === 'slow-tool-prompt') {
+      pendingPromptId = frame.id;
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: 'tool_call', toolCallId: 'tc-long-1', name: 'run_command', kind: 'execute', status: 'in_progress' },
+        },
+      });
+      setTimeout(() => {
+        if (pendingPromptId !== frame.id) return;
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-long-1', name: 'run_command', status: 'completed' },
+          },
+        });
+        pendingPromptId = null;
+        send({ jsonrpc: '2.0', id: frame.id, result: { stopReason: 'end_turn' } });
+      }, 220);
+      return;
+    }
+
+    if (mode === 'chatty-prompt') {
+      pendingPromptId = frame.id;
+      let ticks = 0;
+      const iv = setInterval(() => {
+        ticks += 1;
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'tick ' + ticks } } },
+        });
+        if (ticks >= 4) {
+          clearInterval(iv);
+          if (pendingPromptId === frame.id) {
+            pendingPromptId = null;
+            send({ jsonrpc: '2.0', id: frame.id, result: { stopReason: 'end_turn' } });
+          }
+        }
+      }, 60);
       return;
     }
 
@@ -1096,4 +1146,84 @@ test('acpPreflight helper directly validates neutral and native mode sets', () =
     'step1',
   );
   assert.deepEqual(lint, []);
+});
+
+test('ACP inactivity watchdog aborts silent hung session/prompt with HarnessIdleTimeoutError', async () => {
+  await withTempDir(async (dir) => {
+    const prevBin = process.env['OWENLOOP_ANTIGRAVITY_BIN'];
+    const prevIdle = process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'];
+    const logFile = join(dir, 'hung.log');
+    process.env['OWENLOOP_ANTIGRAVITY_BIN'] = makeFakeAcpBinary(dir, logFile, 'slow-prompt');
+    process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'] = '120';
+    const events: AgentEvent[] = [];
+    try {
+      await assert.rejects(
+        () => antigravityAdapter.start(
+          {
+            cwd: dir,
+            brief: 'do work',
+            owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+            permissions: normalizeStepPermissions({ permissionMode: 'full-access' }),
+          },
+          (e) => events.push(e),
+        ),
+        (err) => err instanceof HarnessIdleTimeoutError,
+      );
+      assert.ok(events.some((e) => e.kind === 'exited' && typeof e.error === 'string' && e.error.includes('120ms')));
+    } finally {
+      if (prevBin === undefined) delete process.env['OWENLOOP_ANTIGRAVITY_BIN'];
+      else process.env['OWENLOOP_ANTIGRAVITY_BIN'] = prevBin;
+      if (prevIdle === undefined) delete process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'];
+      else process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'] = prevIdle;
+    }
+  });
+});
+
+test('ACP watchdog resets on live updates and uses longer tool timeout while a tool call is in flight', async () => {
+  await withTempDir(async (dir) => {
+    const prevBin = process.env['OWENLOOP_ANTIGRAVITY_BIN'];
+    const prevIdle = process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'];
+    const prevToolIdle = process.env['OWENLOOP_ACP_TOOL_IDLE_TIMEOUT_MS'];
+    try {
+      process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'] = '130';
+      process.env['OWENLOOP_ACP_TOOL_IDLE_TIMEOUT_MS'] = '500';
+
+      // Chatty stream exceeds 130ms total duration (4 * 60ms = 240ms) but resets on each update.
+      process.env['OWENLOOP_ANTIGRAVITY_BIN'] = makeFakeAcpBinary(dir, join(dir, 'chatty.log'), 'chatty-prompt');
+      const chattyEvents: AgentEvent[] = [];
+      const ref1 = await antigravityAdapter.start(
+        {
+          cwd: dir,
+          brief: 'chatty',
+          owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+          permissions: normalizeStepPermissions({ permissionMode: 'full-access' }),
+        },
+        (e) => chattyEvents.push(e),
+      );
+      await antigravityAdapter.stop(ref1);
+      assert.ok(chattyEvents.some((e) => e.kind === 'turn_ended'));
+
+      // In-flight tool_call runs silently for 220ms (> 130ms idle, < 500ms tool idle) and completes cleanly.
+      process.env['OWENLOOP_ANTIGRAVITY_BIN'] = makeFakeAcpBinary(dir, join(dir, 'tool.log'), 'slow-tool-prompt');
+      const toolEvents: AgentEvent[] = [];
+      const ref2 = await antigravityAdapter.start(
+        {
+          cwd: dir,
+          brief: 'run tool',
+          owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+          permissions: normalizeStepPermissions({ permissionMode: 'full-access' }),
+        },
+        (e) => toolEvents.push(e),
+      );
+      await antigravityAdapter.stop(ref2);
+      assert.ok(toolEvents.some((e) => e.kind === 'turn_ended'));
+    } finally {
+      if (prevBin === undefined) delete process.env['OWENLOOP_ANTIGRAVITY_BIN'];
+      else process.env['OWENLOOP_ANTIGRAVITY_BIN'] = prevBin;
+      if (prevIdle === undefined) delete process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'];
+      else process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'] = prevIdle;
+      if (prevToolIdle === undefined) delete process.env['OWENLOOP_ACP_TOOL_IDLE_TIMEOUT_MS'];
+      else process.env['OWENLOOP_ACP_TOOL_IDLE_TIMEOUT_MS'] = prevToolIdle;
+    }
+  });
 });
