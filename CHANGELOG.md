@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.68](https://github.com/typicalday/owenloop/compare/v0.5.67...v0.5.68) (2026-12-15)
+
+
+### Bug Fixes
+
+* **work,shift,mcp:** harden auth-error gating, rework resume, step-braked visibility, batch reject & doctor timeouts ([#457](https://github.com/typicalday/owenloop/issues/457)) ([aea77ae](https://github.com/typicalday/owenloop/commit/aea77ae09a21ac7c630144dbc3ca3be933c47792))
+* **work,shift,mcp:** harden auth-error gating, rework session resume, step-braked visibility, batch reject, and CLI timeouts ([aea77ae](https://github.com/typicalday/owenloop/commit/aea77ae09a21ac7c630144dbc3ca3be933c47792))
+
 ## [0.5.67](https://github.com/typicalday/owenloop/compare/v0.5.66...v0.5.67) (2026-12-15)
 
 
