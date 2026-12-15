@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.67](https://github.com/typicalday/owenloop/compare/v0.5.66...v0.5.67) (2026-12-15)
+
+
+### Features
+
+* **work:** opt-in quota-aware routing, per-pool reserves/priorities, and shift efficiency fixes ([#455](https://github.com/typicalday/owenloop/issues/455)) ([d06dab2](https://github.com/typicalday/owenloop/commit/d06dab2cc8a9c774045ee16b68a622b4429bdecc))
+
 ## [0.5.66](https://github.com/typicalday/owenloop/compare/v0.5.65...v0.5.66) (2026-12-14)
 
 
