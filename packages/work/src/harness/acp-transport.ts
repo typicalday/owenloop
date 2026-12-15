@@ -20,6 +20,7 @@
  */
 import { existsSync } from 'node:fs';
 import {
+  HarnessIdleTimeoutError,
   isNeutralPermissionMode,
   NEUTRAL_PERMISSION_MODES,
   ResumeUnavailableError,
@@ -49,6 +50,19 @@ const OWENLOOP_MCP_NAME = 'owenloop';
 const CLIENT_INFO = { name: 'owenloop', version: '0.1.0' } as const;
 const SETUP_TIMEOUT_MS = 30_000;
 const PROMPT_TIMEOUT_MS = 60 * 60_000;
+/**
+ * Default inactivity ceiling during an active `session/prompt` turn when no
+ * tool call is currently in progress. Catches deadlocked ACP servers (e.g. an
+ * async subagent wait that never resolves) instead of letting the worker
+ * heartbeat its Hub lease forever at 0% CPU.
+ */
+export const DEFAULT_ACP_IDLE_TIMEOUT_MS = 3 * 60_000;
+/**
+ * Longer silence ceiling while at least one ACP tool call is in progress
+ * (e.g. a long test suite or build command whose stdio is buffered until exit).
+ */
+export const DEFAULT_ACP_TOOL_IDLE_TIMEOUT_MS = 10 * 60_000;
+const TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error', 'denied']);
 const CANCEL_SETTLE_MS = 2_000;
 const PROGRESS_TEXT_CAP = 2_000;
 const MAX_CACHED_TOOL_CALLS = 256;
@@ -187,6 +201,10 @@ export interface AcpAdapterConfig {
   resumeCommand(ref: HarnessSessionRef): { command: string; args: string[] };
   /** Extra adapter-specific bag keys recognized by `lintStep`. */
   extraKnownFields?: readonly string[];
+  /** Optional default silence timeout (ms) when no tool call is in progress. */
+  idleTimeoutMs?: number;
+  /** Optional silence timeout (ms) while at least one tool call is in progress. */
+  toolIdleTimeoutMs?: number;
 }
 
 function isPlainMap(v: unknown): v is Record<string, unknown> {
@@ -629,7 +647,7 @@ function extractTextFromContent(content: unknown): string | undefined {
 export function mapAcpNotification(
   method: string,
   params: unknown,
-): { event?: AgentEvent; assistantChunk?: string; toolCall?: AcpToolCallInfo } {
+): { event?: AgentEvent; assistantChunk?: string; toolCall?: AcpToolCallInfo; toolStatus?: string } {
   if (method !== 'session/update') return {};
   const update = asMap(asMap(params)['update']);
   const kind = str(update['sessionUpdate']);
@@ -662,6 +680,7 @@ export function mapAcpNotification(
       return {
         event: { kind: 'progress', text: cap(parts.join(' ')) },
         toolCall: parsed,
+        ...(status !== undefined ? { toolStatus: status } : {}),
       };
     }
 
@@ -750,12 +769,40 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
     return session.teardownPromise;
   }
 
+  interface AcpActivityTracker {
+    onActivity(): void;
+    onToolUpdate(toolCallId: string, status: string | undefined): void;
+    pause(): void;
+    resume(): void;
+  }
+
+  function resolveIdleTimeouts(args: DeliverArgs): { idleTimeoutMs: number; toolIdleTimeoutMs: number } {
+    const parsePositiveMs = (raw: string | undefined): number | undefined => {
+      if (raw === undefined || raw.trim() === '') return undefined;
+      const n = Number(raw);
+      return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+    };
+    const envIdle = parsePositiveMs(process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS']);
+    const envToolIdle = parsePositiveMs(process.env['OWENLOOP_ACP_TOOL_IDLE_TIMEOUT_MS']);
+    const idleTimeoutMs =
+      args.recoveryPolicy?.idleTimeoutMs ??
+      envIdle ??
+      config.idleTimeoutMs ??
+      DEFAULT_ACP_IDLE_TIMEOUT_MS;
+    const toolIdleTimeoutMs =
+      envToolIdle ??
+      config.toolIdleTimeoutMs ??
+      Math.max(idleTimeoutMs, DEFAULT_ACP_TOOL_IDLE_TIMEOUT_MS);
+    return { idleTimeoutMs, toolIdleTimeoutMs };
+  }
+
   async function openClient(
     args: DeliverArgs,
     onEvent: (e: AgentEvent) => void,
     shouldEmitPromptUpdates: () => boolean,
     onAssistantChunk: (chunk: string) => void,
     allowedOwnTools: ReadonlySet<string>,
+    getActivityTracker: () => AcpActivityTracker | undefined,
   ): Promise<{
     client: StdioRpcClient;
     sessionAbort: AbortController;
@@ -800,12 +847,19 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
         const mapped = mapAcpNotification(method, params);
         if (mapped.toolCall !== undefined) {
           recordToolCall(seenToolCalls, mapped.toolCall);
+          if (shouldEmitPromptUpdates()) {
+            getActivityTracker()?.onToolUpdate(mapped.toolCall.toolCallId, mapped.toolStatus);
+          }
+        }
+        if (shouldEmitPromptUpdates()) {
+          getActivityTracker()?.onActivity();
         }
         if (!shouldEmitPromptUpdates()) return;
         if (mapped.assistantChunk !== undefined) onAssistantChunk(mapped.assistantChunk);
         if (mapped.event !== undefined) onEvent(mapped.event);
       },
       onServerRequest: async (method, params) => {
+        if (shouldEmitPromptUpdates()) getActivityTracker()?.onActivity();
         if (method === 'session/request_permission') {
           const { toolCall: rawCall, options } = parseAcpPermissionParams(params);
           if (signal?.aborted || sessionAbort.signal.aborted) {
@@ -828,6 +882,7 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
           }
           if (args.approvals !== undefined) {
             let denial = 'the approval channel produced no answer';
+            getActivityTracker()?.pause();
             try {
               const outcome = await args.approvals({
                 toolUseId: toolCall.toolCallId,
@@ -846,6 +901,8 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
                 : (outcome.reason ?? 'denied');
             } catch (err) {
               denial = `the approval channel failed: ${describe(err)}`;
+            } finally {
+              getActivityTracker()?.resume();
             }
             onEvent({ kind: 'progress', text: `denied '${toolCall.name}': ${cap(denial)}` });
             return pickPermissionResponse(options, false);
@@ -861,6 +918,7 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
         throw new Error(`'${method}' is not supported by this host`);
       },
       onStderr: (line) => {
+        if (shouldEmitPromptUpdates()) getActivityTracker()?.onActivity();
         const text = cap(line);
         onEvent({ kind: 'progress', text, failure: text });
       },
@@ -976,8 +1034,63 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
     onEvent: (e: AgentEvent) => void,
     reportExit: (exitCode: number | null, error: string | undefined) => void,
     clearAbortListener: () => void,
+    bindActivityTracker: (tracker: AcpActivityTracker | undefined) => void,
+    timeouts: { idleTimeoutMs: number; toolIdleTimeoutMs: number },
     signal?: AbortSignal,
   ): Promise<void> {
+    const inFlightToolCalls = new Set<string>();
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let pauseDepth = 0;
+    let settled = false;
+    let rejectIdle!: (err: Error) => void;
+    const idlePromise = new Promise<never>((_resolve, reject) => {
+      rejectIdle = reject;
+    });
+    // Prevent unhandled rejection if promptPromise settles before idlePromise.
+    idlePromise.catch(noop);
+
+    const clearIdleTimer = (): void => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+    };
+    const armIdleTimer = (): void => {
+      clearIdleTimer();
+      if (settled || pauseDepth > 0) return;
+      const limitMs = inFlightToolCalls.size > 0 ? timeouts.toolIdleTimeoutMs : timeouts.idleTimeoutMs;
+      idleTimer = setTimeout(() => {
+        idleTimer = undefined;
+        if (settled) return;
+        settled = true;
+        rejectIdle(new HarnessIdleTimeoutError(limitMs));
+      }, limitMs);
+      idleTimer.unref();
+    };
+
+    bindActivityTracker({
+      onActivity: () => armIdleTimer(),
+      onToolUpdate: (toolCallId, status) => {
+        if (toolCallId !== 'unknown') {
+          if (status !== undefined && TERMINAL_TOOL_STATUSES.has(status.toLowerCase())) {
+            inFlightToolCalls.delete(toolCallId);
+          } else {
+            inFlightToolCalls.add(toolCallId);
+          }
+        }
+        armIdleTimer();
+      },
+      pause: () => {
+        pauseDepth += 1;
+        clearIdleTimer();
+      },
+      resume: () => {
+        pauseDepth = Math.max(0, pauseDepth - 1);
+        if (pauseDepth === 0) armIdleTimer();
+      },
+    });
+    armIdleTimer();
+
     try {
       signal?.throwIfAborted();
       const promptPromise = session.client.request<Record<string, unknown>>(
@@ -988,8 +1101,11 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
         },
         PROMPT_TIMEOUT_MS,
       );
+      promptPromise.catch(noop);
       session.activePrompt = promptPromise;
-      const result = asMap(await promptPromise);
+      const result = asMap(await Promise.race([promptPromise, idlePromise]));
+      settled = true;
+      clearIdleTimer();
       const stopReason = str(result['stopReason']);
       if (stopReason !== undefined && stopReason !== 'end_turn') {
         onEvent({ kind: 'progress', text: `session/prompt stopped with reason '${stopReason}'` });
@@ -998,11 +1114,16 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
       if (reply !== '') onEvent({ kind: 'assistant_response', text: reply });
       onEvent({ kind: 'turn_ended' });
     } catch (err) {
+      settled = true;
+      clearIdleTimer();
       reportExit(null, describe(err));
       if (sessions.get(session.sessionId) === session) sessions.delete(session.sessionId);
       await teardownSession(session);
       throw err;
     } finally {
+      settled = true;
+      clearIdleTimer();
+      bindActivityTracker(undefined);
       delete session.activePrompt;
       clearAbortListener();
     }
@@ -1023,12 +1144,14 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
 
       let assistantText = '';
       let collectingPromptUpdates = false;
+      let activityTracker: AcpActivityTracker | undefined;
       const { client, sessionAbort, isExited, bindSession, reportExit, clearAbortListener } = await openClient(
         args,
         onEvent,
         () => collectingPromptUpdates,
         (chunk) => { assistantText += chunk; },
         allowedOwnTools,
+        () => activityTracker,
       );
 
       let sessionId: string;
@@ -1081,6 +1204,8 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
         onEvent,
         reportExit,
         clearAbortListener,
+        (tracker) => { activityTracker = tracker; },
+        resolveIdleTimeouts(args),
         args.streamRecoverySignal,
       );
       return ref;
@@ -1109,12 +1234,14 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
       let assistantText = '';
       // Suppress replayed history chunks & progress telemetry during `session/load`.
       let collectingPromptUpdates = false;
+      let activityTracker: AcpActivityTracker | undefined;
       const { client, sessionAbort, isExited, bindSession, reportExit, clearAbortListener } = await openClient(
         args,
         onEvent,
         () => collectingPromptUpdates,
         (chunk) => { assistantText += chunk; },
         allowedOwnTools,
+        () => activityTracker,
       );
 
       let loadRes: Record<string, unknown>;
@@ -1166,6 +1293,8 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
         onEvent,
         reportExit,
         clearAbortListener,
+        (tracker) => { activityTracker = tracker; },
+        resolveIdleTimeouts(args),
         args.streamRecoverySignal,
       );
     },
