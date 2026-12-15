@@ -682,7 +682,7 @@ const ALL_EVENT_TYPES = [
   'parked', 'capacity', 'event-queue-overflow',
   'dispatched', 'reaped', 'failed', 'gate', 'ended',
   'hub-error', 'bundle-miss', 'order-dropped', 'wedged',
-  'low-disk', 'stalled', 'heartbeat',
+  'low-disk', 'stalled', 'heartbeat', 'step-braked',
 ] as const;
 
 /** Fails to compile if the list above names a type that is not a variant. */

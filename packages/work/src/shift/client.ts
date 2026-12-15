@@ -123,6 +123,7 @@ export interface ParsedNextArgs {
   waitMs: number;
   shift?: string;
   stateDir?: string;
+  workflow?: string;
   error?: string;
 }
 
@@ -130,6 +131,7 @@ export function parseNextArgs(args: string[]): ParsedNextArgs {
   let waitMs = DEFAULT_NEXT_WAIT_MS;
   let shift: string | undefined;
   let stateDir: string | undefined;
+  let workflow: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const raw = args[i]!;
     const name = raw.startsWith('--') && raw.includes('=') ? raw.slice(0, raw.indexOf('=')) : raw;
@@ -158,6 +160,13 @@ export function parseNextArgs(args: string[]): ParsedNextArgs {
         return { waitMs, error: 'missing value for --state-dir' };
       }
       stateDir = value;
+    } else if (name === '--workflow') {
+      const value = readValue();
+      if (value === undefined || value.trim() === '' || (!raw.includes('=') && value.startsWith('--'))) {
+        return { waitMs, error: 'missing value for --workflow' };
+      }
+      if (workflow !== undefined) return { waitMs, error: '--workflow may only be supplied once' };
+      workflow = value.trim();
     } else {
       return { waitMs, error: `unknown option '${raw}'` };
     }
@@ -169,6 +178,7 @@ export function parseNextArgs(args: string[]): ParsedNextArgs {
     waitMs,
     ...(shift !== undefined ? { shift } : {}),
     ...(stateDir !== undefined ? { stateDir } : {}),
+    ...(workflow !== undefined ? { workflow } : {}),
   };
 }
 

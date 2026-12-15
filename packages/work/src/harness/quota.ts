@@ -325,9 +325,14 @@ function mergeTwoSnapshots(
 
   // Preserve an active inference cooldown (`cooldownUntil > now`) across probes
   // so a background usage poll showing weekly headroom cannot wipe an active
-  // 429 / overloaded cooldown before it expires.
+  // 429 / overloaded cooldown before it expires. Clear an older `auth-error`
+  // cooldown immediately when a healthy live event or probe arrives.
+  const clearAuthCooldown =
+    existing.status === 'auth-error' && incoming.source !== 'cooldown' && incoming.status !== 'auth-error';
   const activeExistingCooldown =
-    existing.cooldownUntil !== undefined && existing.cooldownUntil > now ? existing.cooldownUntil : undefined;
+    !clearAuthCooldown && existing.cooldownUntil !== undefined && existing.cooldownUntil > now
+      ? existing.cooldownUntil
+      : undefined;
   const incomingCooldown =
     incoming.cooldownUntil !== undefined && incoming.cooldownUntil > now ? incoming.cooldownUntil : undefined;
   const cooldownUntil =
@@ -378,10 +383,10 @@ export function mergeQuotaSnapshots(
     for (const snap of snapshots) {
       const key = quotaPoolKey(snap.harness, snap.pool);
       merged[key] = mergeTwoSnapshots(merged[key], snap, now);
-      // When a healthy probe succeeds for any concrete pool on a harness, clear
-      // any older harness-level `default` auth-error so re-authentication takes
-      // effect immediately instead of poisoning concrete pools until staleAfterMs.
-      if (snap.source === 'probe' && snap.status !== 'auth-error' && snap.pool !== 'default') {
+      // When a healthy probe or live event succeeds for any pool on a harness,
+      // clear any older harness-level `default` auth-error so re-authentication
+      // takes effect immediately instead of poisoning pools until cooldown expires.
+      if (snap.source !== 'cooldown' && snap.status !== 'auth-error' && snap.pool !== 'default') {
         const defaultKey = quotaPoolKey(snap.harness, 'default');
         const defaultEntry = merged[defaultKey];
         if (defaultEntry?.status === 'auth-error' && defaultEntry.observedAt <= snap.observedAt) {
@@ -422,6 +427,47 @@ export function recordPoolCooldown(
 export function isQuotaOrRateLimitError(message: string): boolean {
   return /\b429\b|rate[ _-]?limit|too many requests|quota exceeded|usage limit|(?:quota|credit|usage|limit|capacity|token)[ _-]?exhausted|resource_exhausted|overloaded/i.test(
     message,
+  );
+}
+
+/**
+ * Detect provider authentication errors from adapter failure text so an
+ * unauthenticated harness is immediately hard-gated in the local quota cache
+ * instead of looping retries.
+ */
+export function isAuthError(message: string): boolean {
+  return /authentication_failed|oauth_org_not_allowed|authentication\s+fail|not\s+logged\s+in|please\s+run\s+\/login|invalid[_\s-]?api[_\s-]?key|\bunauthorized\b|re-?authenticate/i.test(
+    message,
+  );
+}
+
+export const DEFAULT_AUTH_ERROR_COOLDOWN_MS = 30 * 60_000;
+
+/**
+ * Record a harness-wide `auth-error` snapshot in the local quota cache so
+ * subsequent candidate selections hard-gate this harness until re-authenticated.
+ */
+export function recordPoolAuthError(
+  path: string,
+  harness: string,
+  detail: string,
+  now = Date.now(),
+  cooldownMs = DEFAULT_AUTH_ERROR_COOLDOWN_MS,
+): QuotaCacheFile {
+  return mergeQuotaSnapshots(
+    path,
+    [
+      {
+        harness,
+        pool: 'default',
+        status: 'auth-error',
+        observedAt: now,
+        source: 'cooldown',
+        cooldownUntil: now + Math.max(60_000, cooldownMs),
+        detail: detail.slice(0, 200),
+      },
+    ],
+    now,
   );
 }
 
@@ -648,7 +694,13 @@ export function computeBalancedScore(
         });
   const weight = effectivePolicy.weight;
 
-  if (snap === undefined || stale) {
+  if (snap === undefined) {
+    // An unobserved pool with zero quota history scores conservatively so it
+    // does not blindly outrank healthy probed pools while they still have
+    // spendable headroom above their reserve floors.
+    return 0.15 * weight + orderBonus;
+  }
+  if (stale) {
     return 0.5 * weight + orderBonus;
   }
 

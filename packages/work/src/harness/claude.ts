@@ -1346,7 +1346,9 @@ export async function consumeTurn(
 		if (strictModelIdentity && !sawInit) {
 			throw new HarnessTurnError('model-unavailable', true, 'provider did not confirm the configured literal model');
 		}
-		if ((recoveryEnabled || strictModelIdentity) && terminalFailure !== undefined) throw terminalFailure;
+		if ((recoveryEnabled || strictModelIdentity || terminalFailure?.category === 'authentication') && terminalFailure !== undefined) {
+			throw terminalFailure;
+		}
 		return { sessionId, sawResult: false };
 	  }
       const message = item.value;
@@ -1388,7 +1390,12 @@ export async function consumeTurn(
 	  if (strictModelIdentity && !sawInit) {
 		throw new HarnessTurnError('model-unavailable', true, 'provider did not confirm the configured literal model');
 	  }
-	  const classified = recoveryEnabled || strictModelIdentity ? terminalFailure ?? classifyResult(message) : undefined;
+	  const classified =
+	    recoveryEnabled || strictModelIdentity
+	      ? terminalFailure ?? classifyResult(message)
+	      : terminalFailure?.category === 'authentication'
+		? terminalFailure
+		: undefined;
 	  if (!sanitizeProviderTelemetry && finalResponse !== undefined) {
 		onEvent({ kind: 'assistant_response', text: finalResponse });
 	  }
@@ -1405,15 +1412,22 @@ export async function consumeTurn(
         });
       }
       onEvent({ kind: 'turn_ended' });
-	  if ((recoveryEnabled || strictModelIdentity) && classified !== undefined) throw classified;
+	  if (classified !== undefined) throw classified;
       return { sessionId, sawResult: true };
     } else if (message.type === 'assistant') {
 	  if (!sanitizeProviderTelemetry) {
 		emitAssistant(message, onEvent);
 		finalResponse = assistantResponse(message) ?? finalResponse;
 	  }
-	  if (recoveryEnabled || strictModelIdentity) terminalFailure ??= classifyAssistantError(message.error);
-		} else if ((recoveryEnabled || strictModelIdentity) && message.type === 'auth_status' && message.error !== undefined) {
+	  if (
+	    recoveryEnabled ||
+	    strictModelIdentity ||
+	    message.error === 'authentication_failed' ||
+	    message.error === 'oauth_org_not_allowed'
+	  ) {
+	    terminalFailure ??= classifyAssistantError(message.error);
+	  }
+		} else if (message.type === 'auth_status' && message.error !== undefined) {
 			// `error` is a structured SDK field. Its prose is deliberately neither
 			// logged nor parsed for recovery decisions.
 			throw new HarnessTurnError('authentication', true, 'provider authentication status failed');

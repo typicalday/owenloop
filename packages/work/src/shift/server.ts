@@ -85,6 +85,7 @@ export interface ShiftDaemon {
 interface ParkedNext {
   socket: Socket;
   timer: NodeJS.Timeout | undefined;
+  workflow?: string;
 }
 
 interface FileIdentity {
@@ -306,7 +307,11 @@ function validateRequest(value: unknown): ShiftRequest | ShiftError {
     if (typeof wait !== 'number' || !Number.isFinite(wait) || wait < 0) {
       return errorResponse('next wait_ms must be a finite non-negative number');
     }
-    return { op: 'next', wait_ms: wait };
+    const wf = obj['workflow'];
+    if (wf !== undefined && (typeof wf !== 'string' || wf.trim() === '')) {
+      return errorResponse('next workflow must be a non-empty string when provided');
+    }
+    return { op: 'next', wait_ms: wait, ...(wf !== undefined ? { workflow: wf.trim() } : {}) };
   }
   if (op === 'clock_in') {
     const name = obj['name'];
@@ -386,6 +391,8 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
   const status = (): ShiftStatus => {
     const shift = opts.loop.getShift();
     const snapshot = opts.loop.getStatusSnapshot?.();
+    const braked = opts.loop.getBrakedSteps?.();
+    const brakedField = braked !== undefined && braked.length > 0 ? { braked_steps: braked } : {};
     if (snapshot !== undefined) {
       return {
         name: shift.name,
@@ -402,6 +409,7 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
         last_poll_at: opts.loop.getLastPollAt() ?? null,
         cycles_completed: opts.loop.getCyclesCompleted(),
         in_flight: snapshot.inFlight,
+        ...brakedField,
       };
     }
     const inFlight = opts.loop.getInFlight?.();
@@ -418,6 +426,7 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       last_poll_at: opts.loop.getLastPollAt() ?? null,
       cycles_completed: opts.loop.getCyclesCompleted(),
       ...(inFlight !== undefined ? { in_flight: inFlight } : {}),
+      ...brakedField,
     };
   };
 
@@ -439,14 +448,26 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
     respond(current.socket, response);
   };
 
-  const capacityResponse = (): ShiftCapacity => {
+  const matchesWorkflowFilter = (event: ShiftEvent, workflowFilter: string | undefined): boolean => {
+    if (workflowFilter === undefined) return true;
+    const evWf = (event as { workflow?: unknown }).workflow;
+    // Shift-level lifecycle events (`ended`, `wedged`, `stalled`, etc.) carry no
+    // `workflow` field and always wake any parked waiter.
+    if (typeof evWf !== 'string' || evWf === '') return true;
+    return evWf === workflowFilter;
+  };
+
+  const capacityResponse = (workflowFilter?: string): ShiftCapacity => {
     const envelope = capacity();
     const selected: ShiftEvent[] = [];
-    while (selected.length < events.length) {
-      const next = events[selected.length]!;
+    const consumedIndices: number[] = [];
+    for (let i = 0; i < events.length; i++) {
+      const next = events[i]!;
+      if (!matchesWorkflowFilter(next, workflowFilter)) continue;
       const candidate = { ...envelope, events: [...selected, next] };
       if (serializedResponseBytes(candidate) <= MAX_RESPONSE_LINE_BYTES) {
         selected.push(next);
+        consumedIndices.push(i);
         continue;
       }
       if (selected.length > 0) break;
@@ -455,8 +476,11 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       // original event is consumed once as a marked, size-safe representation.
       const shortened = truncateEventForResponse(next, envelope);
       selected.push(shortened);
+      consumedIndices.push(i);
     }
-    events.splice(0, selected.length);
+    for (let i = consumedIndices.length - 1; i >= 0; i--) {
+      events.splice(consumedIndices[i]!, 1);
+    }
     return { ...envelope, events: selected };
   };
 
@@ -479,7 +503,9 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       }
     }
     events.push(event);
-    if (parked !== undefined) sendParked(capacityResponse());
+    if (parked !== undefined && matchesWorkflowFilter(event, parked.workflow)) {
+      sendParked(capacityResponse(parked.workflow));
+    }
   };
 
   const onEvent = (event: ShiftEvent): void => enqueue(event);
@@ -736,16 +762,17 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       return;
     }
     opts.loop.noteAttended(opts.now());
-    const current = capacityResponse();
+    const current = capacityResponse(parsed.workflow);
     if (current.events.length > 0 || parsed.wait_ms === 0 || shutdownStarted) {
       respond(socket, current);
       return;
     }
+    const wfFilter = parsed.workflow;
     const timer = setTimeout(() => {
       if (parked?.socket !== socket) return;
-      sendParked(capacityResponse());
+      sendParked(capacityResponse(wfFilter));
     }, parsed.wait_ms);
-    parked = { socket, timer };
+    parked = { socket, timer, ...(wfFilter !== undefined ? { workflow: wfFilter } : {}) };
   };
 
   const handleConnection = (socket: Socket): void => {

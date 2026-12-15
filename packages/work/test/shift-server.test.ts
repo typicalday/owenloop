@@ -762,3 +762,21 @@ test('concurrent add_crews requests serialize atomically without overwriting eac
   ]);
   await stop(f);
 });
+
+test('next with workflow filter only returns matching workflow events and leaves unrelated events queued', async () => {
+  const f = fixture();
+  await waitForPath(f.socketPath);
+
+  f.daemon.onEvent(ev({ type: 'dispatched', workflow: 'wf_other', run: 'r1', step: 's1', kind: 'agent-run', pid: 10 }));
+  f.daemon.onEvent(ev({ type: 'dispatched', workflow: 'wf_target', run: 'r2', step: 's2', kind: 'agent-run', pid: 11 }));
+  f.daemon.onEvent(ev({ type: 'step-braked', workflow: 'wf_target', run: 'r3', step: 's3', failures: 6, circuitBreaker: true, waitMs: 1_800_000, nextAllowedAt: 2_000_000 }));
+
+  const filtered = await requestShift(f.socketPath, { op: 'next', wait_ms: 0, workflow: 'wf_target' });
+  assert.ok('events' in filtered);
+  assert.deepEqual(filtered.events.map((e) => (e as { run?: string }).run), ['r2', 'r3']);
+
+  const remaining = await requestShift(f.socketPath, { op: 'next', wait_ms: 0 });
+  assert.ok('events' in remaining);
+  assert.deepEqual(remaining.events.map((e) => (e as { run?: string }).run), ['r1']);
+  await stop(f);
+});

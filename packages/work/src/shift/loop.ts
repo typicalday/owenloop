@@ -95,6 +95,7 @@ import type { Spawner, WorkerFailure } from './spawn.ts';
 import {
   stampShiftEvent,
   type OrderDroppedEvent,
+  type ShiftBrakedStep,
   type ShiftEvent,
   type ShiftEventBody,
   type ShiftInFlightItem,
@@ -260,6 +261,13 @@ export interface ShiftLoopOptions {
    * treated as permission to dispatch — see `disk-floor.ts`.
    */
   diskSpace?: () => DiskSpace;
+  /**
+   * Optional hook returning true whenever local settings or crew roster files
+   * changed since the last check; when true, active step brakes are cleared so
+   * fixing a broken roster/config takes effect immediately instead of waiting
+   * out a 30-minute circuit-breaker pause.
+   */
+  checkConfigChanged?: () => boolean;
 }
 
 export interface LockedRemovalOptions {
@@ -485,6 +493,10 @@ export interface ShiftLoop {
    */
   getCyclesCompleted(): number;
   getLastPollAt(): number | undefined;
+  /** Steps currently paused by the per-step failure brake / circuit breaker. */
+  getBrakedSteps?(): ShiftBrakedStep[];
+  /** Clear all active step brakes (for example after a local roster/config fix). */
+  clearStepBrakes?(): number;
 }
 
 /** A dispatch candidate carried through classify → spawn. */
@@ -1440,13 +1452,25 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       : 0;
     const count = priorCount + 1;
     const delayMs = stepBrakeDelayMs(count);
-    stepBrake.set(brakeKey, { count, failedAt: at, nextAllowedAt: at + delayMs });
+    const nextAllowedAt = at + delayMs;
+    stepBrake.set(brakeKey, { count, failedAt: at, nextAllowedAt });
     if (count >= STEP_BRAKE_BREAKER_THRESHOLD) {
-      const [wf, st] = brakeKey.split('\u0000');
+      const [wf, st, key] = brakeKey.split('\u0000');
+      const wallNextAllowedAt = opts.now() + delayMs;
       opts.err(
 	`[${wf ?? ''}] step '${st ?? ''}' tripped circuit breaker after ${count} consecutive failure(s) — ` +
 	`pausing dispatches for ${delayMs}ms`,
       );
+      emit({
+	type: 'step-braked',
+	workflow: wf ?? '',
+	step: st ?? '',
+	...(key !== undefined && key !== '' ? { key } : {}),
+	failures: count,
+	circuitBreaker: true,
+	waitMs: delayMs,
+	nextAllowedAt: wallNextAllowedAt,
+      });
     }
   };
 
@@ -1528,12 +1552,24 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     const brake = stepBrake.get(brakeKey);
     if (brake !== undefined && monotonicNow() < brake.nextAllowedAt) {
       const waitMs = Math.round(brake.nextAllowedAt - monotonicNow());
-      const breakerTag = brake.count >= STEP_BRAKE_BREAKER_THRESHOLD ? 'circuit breaker tripped, ' : '';
+      const circuitBreaker = brake.count >= STEP_BRAKE_BREAKER_THRESHOLD;
+      const breakerTag = circuitBreaker ? 'circuit breaker tripped, ' : '';
       opts.err(
 	`[${c.workflow}/${c.order.run}] step '${c.order.step}' has failed ` +
 	`${brake.count} time(s) in a row — ${breakerTag}braking for ${waitMs}ms and ` +
 	`leaving this claim to lapse`,
       );
+      emit({
+	type: 'step-braked',
+	workflow: c.workflow,
+	run: c.order.run,
+	step: c.order.step,
+	...(c.order.key !== undefined && c.order.key !== '' ? { key: c.order.key } : {}),
+	failures: brake.count,
+	circuitBreaker,
+	waitMs,
+	nextAllowedAt: opts.now() + waitMs,
+      });
       brakeSweepDueAt = brakeSweepDueAt === undefined
 	? brake.nextAllowedAt
 	: Math.min(brakeSweepDueAt, brake.nextAllowedAt);
@@ -1811,7 +1847,9 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     // A child or reservation that is reaped frees the slot on the next reconcile.
     const { ceiling, requested, reserve } = agentLane();
     const agentCapLabel = reserve > 0 && ceiling < requested
-      ? `${ceiling}, ${requested} requested minus a ${reserve}-slot exec reserve`
+      ? requested > cap
+        ? `${ceiling}, cap ${cap} minus a ${reserve}-slot exec reserve (${requested} requested)`
+        : `${ceiling}, ${requested} requested minus a ${reserve}-slot exec reserve`
       : `${ceiling}`;
     let agentRoom = ceiling -
       live.filter((r) => r.kind === 'agent-run').length -
@@ -2429,6 +2467,18 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     // Reconcile in-flight first. A child exit is local state, not a hub event,
     // so use the freed slot to dispatch claims retained from an earlier sweep
     // before consulting the wake cursor.
+    const configChanged = opts.checkConfigChanged?.() === true;
+    if (configChanged) {
+      refreshServeCapabilities();
+      if (stepBrake.size > 0) {
+        const cleared = stepBrake.size;
+        stepBrake.clear();
+        brakeSweepDueAt = undefined;
+        sweepOwed = true;
+        opts.err(`shift: cleared ${cleared} step brake(s) after local settings/roster change`);
+        resetIdlePolling();
+      }
+    }
     let inFlight = reconcile();
     let dispatched = drainPending(inFlight.live, inFlight.reserved);
     if (dispatched > 0) inFlight = reconcile();
@@ -2775,6 +2825,32 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       runBrakeKey.delete(failure.run);
       releaseClaim(failure.workflow, failure.run, describeWorkerFailure(failure));
       chargeStepBrake(brakeKey);
+    },
+    getBrakedSteps: (): ShiftBrakedStep[] => {
+      const nowMono = monotonicNow();
+      const nowWall = opts.now();
+      const active: ShiftBrakedStep[] = [];
+      for (const [brakeKey, entry] of stepBrake) {
+	if (nowMono >= entry.nextAllowedAt) continue;
+	const [workflow, step, key] = brakeKey.split('\u0000');
+	const remainingMs = Math.max(0, Math.round(entry.nextAllowedAt - nowMono));
+	active.push({
+	  workflow: workflow ?? '',
+	  step: step ?? '',
+	  ...(key !== undefined && key !== '' ? { key } : {}),
+	  failures: entry.count,
+	  circuit_breaker: entry.count >= STEP_BRAKE_BREAKER_THRESHOLD,
+	  remaining_ms: remainingMs,
+	  next_allowed_at: nowWall + remainingMs,
+	});
+      }
+      return active;
+    },
+    clearStepBrakes: (): number => {
+      const n = stepBrake.size;
+      stepBrake.clear();
+      brakeSweepDueAt = undefined;
+      return n;
     },
   };
 }

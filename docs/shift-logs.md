@@ -223,6 +223,7 @@ Two properties an uploader can rely on:
 | `ended` | — | an operator ran `owenloop shift end` |
 | `wedged` | `faults[]` (`kind`, `role`, `path`, `message`), `streak` | the shift stopped because the **machine** it runs on is broken, and the process exited non-zero — see below |
 | `stalled` | `lastPollAt`, `sinceMs` | the poll loop has made no progress — no hub call settled, no cycle completed — for longer than the stall threshold; written by a watchdog timer the loop cannot block. **Edge-triggered** (one record per stall episode, re-armed on the next completed cycle) — see below |
+| `step-braked` | `workflow`, `step`, `failures`, `circuitBreaker`, `waitMs`, `nextAllowedAt`, optional `run`, `key` | the per-step failure brake paused dispatch for a step (short backoff or 30-minute circuit breaker); also reported in `shift status` under `braked_steps` and cleared automatically on local settings/roster edits |
 | `heartbeat` | `cyclesCompleted`, `lastPollAt`, `hubFailureStreak`, `stalled` | periodic proof of life (every five minutes by default) carrying the loop's counters, so a silent file can be told apart from a silent daemon. **File-only** — see below |
 | `gate` | optional `workflow`, `run`, `name`, `question` | reserved; not emitted today |
 

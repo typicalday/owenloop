@@ -635,7 +635,14 @@ function buildBaselineTools(deps: McpDeps): ToolRegistration[] {
     }
     return toolResultFromRest(result);
   };
-  const ordinaryWhatsNext = passthrough(deps, args => ({ method: 'POST', path: '/api/whats_next', body: args }));
+  const ordinaryWhatsNext = passthrough(deps, args => ({
+    method: 'POST',
+    path: '/api/whats_next',
+    body:
+      args['workflow'] === undefined && args['serve_capabilities'] === undefined
+        ? { serve_capabilities: [], ...args }
+        : args,
+  }));
   return [
     {
       name: 'whats_next',

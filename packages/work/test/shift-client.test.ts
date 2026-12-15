@@ -94,6 +94,10 @@ test('parseTargetArgs, parseCrewEditArgs, and parseNextArgs validate --shift and
   assert.match(parseCrewEditArgs(['qa', '--shift', 'main', '--state-dir', '/tmp/s'], 'add').error!, /cannot be combined/);
 
   assert.deepEqual(parseNextArgs(['--wait', '5', '--shift', 'logistics']), { waitMs: 5_000, shift: 'logistics' });
+  assert.deepEqual(parseNextArgs(['--workflow', 'wf_abc', '--wait', '0']), { waitMs: 0, workflow: 'wf_abc' });
+  assert.deepEqual(parseNextArgs(['--workflow=wf_xyz']), { waitMs: 90_000, workflow: 'wf_xyz' });
+  assert.match(parseNextArgs(['--workflow']).error!, /missing value for --workflow/);
+  assert.match(parseNextArgs(['--workflow', 'wf_1', '--workflow', 'wf_2']).error!, /only be supplied once/);
   assert.match(parseNextArgs(['--shift', 'logistics', '--state-dir', '/tmp/s']).error!, /cannot be combined/);
   assert.match(parseNextArgs(['--shift', 'a', '--shift', 'b']).error!, /only be supplied once/);
   assert.match(parseNextArgs(['--state-dir', '--bogus']).error!, /missing value for --state-dir/);

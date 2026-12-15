@@ -6,10 +6,12 @@ import { test } from 'node:test';
 
 import {
   computeBalancedScore,
+  isAuthError,
   mergeQuotaSnapshots,
   probeInstalledQuotas,
   quotaPoolKey,
   readQuotaCache,
+  recordPoolAuthError,
   recordPoolCooldown,
   resolveCandidateSelectionConfig,
   selectCandidateWithQuota,
@@ -1295,6 +1297,308 @@ test('probeInstalledQuotas short-circuits when signal is already aborted and pro
     assert.equal(snaps[0]!.pool, 'gemini');
     assert.equal(snaps[0]!.status, 'ok');
     assert.equal(snaps[0]!.longWindow?.remainingFraction, 0.5);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('unobserved pools score below healthy probed pools, auth errors hard-gate immediately and suppress submit nudges', async () => {
+  const dir = tempDir('owenloop-auth-gate-');
+  try {
+    const cachePath = join(dir, 'quota-cache.json');
+    const now = Date.parse('2026-12-15T15:00:00Z');
+    const candidates = [
+      { harness: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' },
+      { harness: 'claude-code', model: 'claude-opus-5', effort: 'xhigh' },
+    ];
+    const poolForCandidate = (c: { harness: string; model: string }) =>
+      c.harness === 'antigravity' ? antigravityQuotaPoolForModel(c.model) : claudeQuotaPoolForModel(c.model);
+
+    // 1) Healthy antigravity/gemini (24% vs 20% floor -> score ~0.20) beats unobserved claude-code (0.15).
+    mergeQuotaSnapshots(
+      cachePath,
+      [
+        {
+          harness: 'antigravity',
+          pool: 'gemini',
+          status: 'ok',
+          shortWindow: { remainingFraction: 0.93, resetsAt: now + 4 * 3_600_000 },
+          longWindow: { remainingFraction: 0.24, resetsAt: now + 2 * 86_400_000 },
+          observedAt: now,
+          source: 'probe',
+        },
+      ],
+      now,
+    );
+    const pickHealthy = selectCandidateWithQuota({
+      candidates,
+      stepHarness: undefined,
+      isAvailable: () => true,
+      poolForCandidate,
+      cache: readQuotaCache(cachePath),
+      config: {
+        policy: 'quota-balanced',
+        pools: { 'antigravity/gemini': { minWeeklyRemaining: 0.20 } },
+      },
+      now,
+    });
+    assert.equal(pickHealthy.outcome.kind, 'selected');
+    assert.equal(pickHealthy.outcome.candidate.harness, 'antigravity');
+
+    // 2) recordPoolAuthError hard-gates claude-code across all sub-pools immediately.
+    assert.equal(isAuthError('assistant error: authentication_failed'), true);
+    assert.equal(isAuthError('Not logged in · Please run /login'), true);
+    recordPoolAuthError(cachePath, 'claude-code', 'authentication_failed', now);
+    const pickAfterAuthErr = selectCandidateWithQuota({
+      candidates: [candidates[1]!, candidates[0]!],
+      stepHarness: undefined,
+      isAvailable: () => true,
+      poolForCandidate,
+      cache: readQuotaCache(cachePath),
+      config: { policy: 'quota-balanced' },
+      now,
+    });
+    assert.equal(pickAfterAuthErr.outcome.kind, 'selected');
+    assert.equal(pickAfterAuthErr.outcome.candidate.harness, 'antigravity');
+    assert.match(pickAfterAuthErr.reason, /skipped claude-code/);
+
+    // 3) In agent loop, an assistant authentication_failed error records auth-error and does NOT send a submit nudge.
+    const authErrors: Array<{ harness: string; detail: string }> = [];
+    const adapter = createFakeAdapter({
+      start: {
+        events: [
+          { kind: 'progress', text: 'assistant error: authentication_failed', failure: 'authentication_failed' },
+          { kind: 'turn_ended' },
+        ],
+      },
+      deliver: { events: [{ kind: 'turn_ended' }] },
+    });
+    const packet: OrderPacket = {
+      workflow: 'wf_auth',
+      run: 'run_auth',
+      step: 'panel-a',
+      key: '',
+      defDigest: 'sha256:test',
+      worker: 'agent',
+      owes: [{ path: 'architectureA', reasons: [], judgmentRejects: 0, schemaRejects: 0 }],
+      outputs: ['architectureA'],
+      inputs: [],
+      consumes: {},
+      capabilities: [],
+    };
+    const hub: HubClient = {
+      async getOrder() { return { order: packet, lease: { claimed: true } }; },
+      async heartbeat() { return { ok: true }; },
+      async release() { return { ok: true, released: true }; },
+      async reportResolution() { return { ok: true }; },
+      async wake() { return { cursor: 0, changed: false }; },
+      async whatsNext() { return { orders: [] }; },
+      async presencePing() { return { ok: true }; },
+      async getRosters() { return { global: {}, crews: [] }; },
+      async ask() { return { ok: true, closed: false }; },
+    } as unknown as HubClient;
+    const loop = createAgentRunLoop({
+      hub,
+      workflow: 'wf_auth',
+      run: 'run_auth',
+      holder: { kind: 'exec', id: 'test-host:1' },
+      origin: 'https://hub.example',
+      account: 'default',
+      cwd: dir,
+      loadStep: async () => ({ step: 'panel-a', brief: 'do work', permissions: { extensions: {} } }),
+      resolveAdapter: () => ({ id: adapter.id, adapter, registered: [adapter.id] }),
+      resolveCrewRosters: () => ({ ok: true, rosters: [] }),
+      harnessAvailable: () => true,
+      appendSession: () => {},
+      nextAttempt: () => 1,
+      sleep: async () => {},
+      now: () => now,
+      out: () => {},
+      err: () => {},
+      submitGraceMs: 0,
+      confirmIntervalMs: 0,
+      noSubmitNudges: 1,
+      recordQuotaAuthError: (harness, detail) => authErrors.push({ harness, detail }),
+    });
+    assert.equal(await loop.run(), 'no-submit');
+    assert.equal(adapter.calls.filter((c) => c.kind === 'deliver').length, 0, 'no submit nudge sent after auth error');
+    assert.equal(authErrors.length, 1);
+    assert.equal(authErrors[0]!.harness, adapter.id);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('rework reuses prior auto-provisioned workflow workdir so sessions resume natively instead of cold-replaying', async () => {
+  const dir = tempDir('owenloop-rework-cwd-');
+  try {
+    const prevRunDir = join(dir, 'run_1');
+    const nextRunDir = join(dir, 'run_2');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(prevRunDir, { recursive: true });
+    mkdirSync(nextRunDir, { recursive: true });
+
+    const adapter = createFakeAdapter({
+      deliver: { events: [{ kind: 'turn_ended' }] },
+      start: { events: [{ kind: 'turn_ended' }] },
+    });
+    const packet: OrderPacket = {
+      workflow: 'wf_rework',
+      run: 'run_2',
+      step: 'pstack-work-plan',
+      key: '',
+      defDigest: 'sha256:test',
+      worker: 'agent',
+      owes: [{ path: 'executionPackage', reasons: [{ by: 'audit', text: 'fix ledger', at: 200, action: 'reject', kind: 'judgment' }], judgmentRejects: 1, schemaRejects: 0 }],
+      outputs: ['executionPackage'],
+      inputs: [],
+      consumes: {},
+      capabilities: [],
+    };
+    let getOrderCalls = 0;
+    const hub: HubClient = {
+      async getOrder() {
+        getOrderCalls += 1;
+        return getOrderCalls >= 2
+          ? { order: packet, lease: { claimed: true, outcome: 'ok' } }
+          : { order: packet, lease: { claimed: true } };
+      },
+      async heartbeat() { return { ok: true }; },
+      async release() { return { ok: true, released: true }; },
+      async reportResolution() { return { ok: true }; },
+      async wake() { return { cursor: 0, changed: false }; },
+      async whatsNext() { return { orders: [] }; },
+      async presencePing() { return { ok: true }; },
+      async getRosters() { return { global: {}, crews: [] }; },
+      async ask() { return { ok: true, closed: false }; },
+    } as unknown as HubClient;
+
+    const loop = createAgentRunLoop({
+      hub,
+      workflow: 'wf_rework',
+      run: 'run_2',
+      holder: { kind: 'exec', id: 'test-host:1' },
+      origin: 'https://hub.example',
+      account: 'default',
+      cwd: nextRunDir,
+      isReusableAutoWorkdir: (d) => d.startsWith(dir),
+      loadStep: async () => ({ step: 'pstack-work-plan', brief: 'plan', permissions: { extensions: {} } }),
+      resolveAdapter: () => ({ id: adapter.id, adapter, registered: [adapter.id] }),
+      resolveCrewRosters: () => ({ ok: true, rosters: [] }),
+      harnessAvailable: () => true,
+      appendSession: () => {},
+      nextAttempt: () => 2,
+      latestSession: () => ({
+        workflow: 'wf_rework',
+        run: 'run_1',
+        step: 'pstack-work-plan',
+        key: '',
+        order: 'wf_rework/run_1',
+        attempt: 1,
+        harness: adapter.id,
+        pid: 123,
+        token: 'sess-prev-token',
+        cwd: prevRunDir,
+        status: 'turn-ended',
+        createdAt: 100,
+        updatedAt: 150,
+      }),
+      sleep: async () => {},
+      now: () => 300,
+      out: () => {},
+      err: () => {},
+      submitGraceMs: 0,
+      confirmIntervalMs: 0,
+    });
+
+    assert.equal(await loop.run(), 'submitted');
+    assert.equal(adapter.calls.filter((c) => c.kind === 'deliver').length, 1, 'resumed prior session via deliver');
+    assert.equal(adapter.calls.filter((c) => c.kind === 'start').length, 0, 'did not cold-replay');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('healthy live-event on pool default clears an earlier auth-error cooldown immediately', () => {
+  const dir = tempDir('owenloop-auth-clear-default-');
+  try {
+    const cacheFile = join(dir, 'quota-cache.json');
+    const now = 1_000_000;
+    recordPoolAuthError(cacheFile, 'fake-cli', 'authentication_failed', now);
+    const before = readQuotaCache(cacheFile);
+    const beforeSnap = before.pools['fake-cli::default'];
+    assert.equal(beforeSnap?.status, 'auth-error');
+    assert.ok((beforeSnap?.cooldownUntil ?? 0) > now);
+
+    // Re-authenticated live event arrives on the same `default` pool.
+    mergeQuotaSnapshots(cacheFile, [{
+      harness: 'fake-cli',
+      pool: 'default',
+      status: 'ok',
+      shortWindow: { remainingFraction: 0.95, resetsAt: now + 3_600_000, windowMs: 18_000_000 },
+      observedAt: now + 5_000,
+      source: 'live-event',
+    }], now + 5_000);
+    const after = readQuotaCache(cacheFile);
+    const afterSnap = after.pools['fake-cli::default'];
+    assert.equal(afterSnap?.status, 'ok');
+    assert.equal(afterSnap?.cooldownUntil, undefined, 'healthy live-event must clear auth-error cooldown');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sweepWorkDirs protects reused prior run directory while a rework run is live and isSafeReusableAutoWorkdir refuses symlinks', async () => {
+  const { mkdirSync, symlinkSync, utimesSync, existsSync } = await import('node:fs');
+  const { isSafeReusableAutoWorkdir, sweepWorkDirs } = await import('../src/agent/workdir.ts');
+  const { appendSession } = await import('../src/harness/session-store.ts');
+  const dir = tempDir('owenloop-reused-workdir-safe-');
+  try {
+    const workRoot = join(dir, 'work');
+    const wfRoot = join(workRoot, 'wf_1');
+    const run1Dir = join(wfRoot, 'run_1');
+    const outsideDir = join(dir, 'outside');
+    const symlinkEscape = join(wfRoot, 'run_link');
+    mkdirSync(run1Dir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    symlinkSync(outsideDir, symlinkEscape);
+
+    assert.equal(isSafeReusableAutoWorkdir(run1Dir, wfRoot), true);
+    assert.equal(isSafeReusableAutoWorkdir(symlinkEscape, wfRoot), false);
+
+    // Make run_1 directory appear older than TTL (2 hours ago).
+    const oldTime = new Date(Date.now() - 2 * 3_600_000);
+    utimesSync(run1Dir, oldTime, oldTime);
+
+    // Record live rework run `run_2` using `run_1`'s directory.
+    const sessionsFile = join(dir, 'sessions.jsonl');
+    appendSession(sessionsFile, {
+      workflow: 'wf_1',
+      run: 'run_2',
+      step: 'plan',
+      key: '',
+      order: 'wf_1/run_2',
+      attempt: 2,
+      harness: 'fake-cli',
+      pid: process.pid,
+      token: 'tok-2',
+      cwd: run1Dir,
+      status: 'active',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const removed = sweepWorkDirs({
+      workRoot,
+      workflows: new Set(['wf_1']),
+      openRunIds: new Set(['run_2']),
+      liveRunIds: new Set(['run_2']),
+      now: Date.now(),
+      ttlMs: 3_600_000,
+      sessionsFile,
+    });
+    assert.deepEqual(removed, []);
+    assert.equal(existsSync(run1Dir), true, 'reused workdir must not be reaped while rework run_2 is live');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
