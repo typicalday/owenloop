@@ -4680,3 +4680,84 @@ test('consecutive 429 responses back off exponentially with positive jitter and 
   // Attempt 5: 429 again -> back to attempt 1 (5_500)
   assert.deepEqual(sleeps, [5_500, 11_000, 22_000, 5_000, 5_500]);
 });
+
+test('step-braked event surfaces braked steps in status and clears immediately on config change', async () => {
+  cacheMixedBundle();
+  const { hub } = mockHub({
+    wake: [{ changed: true, cursor: 1 }],
+    perWf: cmdWf([wo('run_fail', 'builder')]),
+  });
+  let nowMs = 1_000;
+  let configChanged = false;
+  const events: Array<{ type: string; workflow?: string; step?: string; failures?: number }> = [];
+  const { spawner } = fakeSpawner();
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    workflow: 'wf1',
+    monotonicNow: () => nowMs,
+    checkConfigChanged: () => {
+      if (!configChanged) return false;
+      configChanged = false;
+      return true;
+    },
+    onEvent: (event) => events.push(event as { type: string; workflow?: string; step?: string; failures?: number }),
+  }));
+
+  // Trigger a worker failure so the step brake arms.
+  await loop.iterate();
+  loop.noteWorkerFailure({
+    workflow: 'wf1',
+    run: 'run_fail',
+    step: 'builder',
+    kind: 'agent-run',
+    executable: 'node',
+    exitStatus: 1,
+    signal: null,
+    message: 'exited 1',
+  });
+  assert.equal(loop.getBrakedSteps!().length, 1);
+  assert.equal(loop.getBrakedSteps!()[0]!.step, 'builder');
+
+  // Next poll while still within the brake window emits a visible step-braked event.
+  nowMs += 500;
+  hub.wake = async () => ({ text: '', cursor: 2, changed: true });
+  hub.whatsNext = async () => ({ text: '', ...cmdWf([wo('run_fail_2', 'builder')]).wf1! });
+  await loop.iterate();
+  assert.ok(events.some((e) => e.type === 'step-braked' && e.step === 'builder'));
+
+  // Editing local settings/crew rosters clears active step brakes AND triggers
+  // an immediate sweep even when wake reports `changed: false`.
+  configChanged = true;
+  let sweptAfterConfigChange = false;
+  hub.wake = async () => ({ text: '', cursor: 2, changed: false });
+  hub.whatsNext = async () => {
+    sweptAfterConfigChange = true;
+    return { text: '', ...cmdWf([wo('run_fail_3', 'builder')]).wf1! };
+  };
+  await loop.iterate();
+  assert.equal(loop.getBrakedSteps!().length, 0);
+  assert.equal(sweptAfterConfigChange, true, 'clearing brakes on config change must force a sweep');
+});
+
+test('agentCapLabel formats requested > cap without contradictory arithmetic', async () => {
+  cacheMixedBundle();
+  const orders = [
+    wo('run_agent_1', 'builder'),
+    wo('run_agent_2', 'builder'),
+    wo('run_agent_3', 'builder'),
+    wo('run_command', 'cmd'),
+  ];
+  const { hub } = mockHub({ wake: [{ changed: true, cursor: 1 }], perWf: cmdWf(orders) });
+  const { spawner } = fakeSpawner();
+  const out: string[] = [];
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    workflow: 'wf1',
+    maxConcurrentAgents: 4,
+    cap: 3,
+    localQueueHoldMs: MAX_PENDING_CANDIDATE_AGE_MS,
+    out: (line) => out.push(line),
+  }));
+
+  assert.equal(loop.agentCeiling(), 2);
+  await loop.iterate();
+  assert.match(out.join('\n'), /agent-run cap \(2, cap 3 minus a 1-slot exec reserve \(4 requested\)\)/);
+});

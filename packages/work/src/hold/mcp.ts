@@ -625,14 +625,28 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
   const rejectTool: ToolRegistration = {
     name: 'reject',
     description:
-      'Reject a consumed artifact path with a reason and optional requested modifier. The hub derives the rejecting step from this held run; the client cannot supply `by`.',
+      'Reject one or more consumed artifact paths with reasons and optional requested modifiers. Pass `path` + `text` for a single rejection, or `rejections: [{ path, text, requested? }, ...]` to reject multiple consumed artifacts atomically in one pass before closing this run. The hub derives the rejecting step from this held run; the client cannot supply `by`.',
     inputSchema: {
       type: 'object',
-      required: ['path', 'text'],
       properties: {
-        path: { type: 'string', description: 'The consumed artifact path to reject.' },
-        text: { type: 'string', description: 'The reason for rejecting the artifact.' },
+        path: { type: 'string', description: 'The consumed artifact path to reject (single-rejection form).' },
+        text: { type: 'string', description: 'The reason for rejecting the artifact (single-rejection form).' },
         requested: { type: 'string', description: 'Optional declared modifier to request from the producer.' },
+        rejections: {
+          type: 'array',
+          minItems: 1,
+          description: 'Batch of consumed artifact rejections applied atomically before closing this run.',
+          items: {
+            type: 'object',
+            required: ['path', 'text'],
+            properties: {
+              path: { type: 'string' },
+              text: { type: 'string' },
+              requested: { type: 'string' },
+            },
+            additionalProperties: false,
+          },
+        },
       },
       additionalProperties: false,
     },
@@ -640,17 +654,51 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
       const requestRevision = refusalRevision;
       const gone = terminalGuard(requestRevision, ctx);
       if (gone !== undefined) return gone;
+      const rawBatch = args['rejections'];
       const path = args['path'];
       const text = args['text'];
       const requested = args['requested'];
-      if (typeof path !== 'string' || path.trim() === '') {
-        return textResult({ error: 'reject requires a non-empty string "path"' }, true);
-      }
-      if (typeof text !== 'string' || text.trim() === '') {
-        return textResult({ error: 'reject requires a non-empty string "text"' }, true);
-      }
-      if (requested !== undefined && (typeof requested !== 'string' || requested.trim() === '')) {
-        return textResult({ error: 'reject "requested" must be a non-empty string when provided' }, true);
+
+      let batch: Array<{ path: string; text: string; requested?: string }> | undefined;
+      if (rawBatch !== undefined) {
+        if (path !== undefined || text !== undefined || requested !== undefined) {
+          return textResult({ error: 'reject accepts either (path, text) or "rejections", not both' }, true);
+        }
+        if (!Array.isArray(rawBatch) || rawBatch.length === 0) {
+          return textResult({ error: 'reject "rejections" must be a non-empty array' }, true);
+        }
+        batch = [];
+        for (let i = 0; i < rawBatch.length; i++) {
+          const item = rawBatch[i];
+          if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+            return textResult({ error: `reject "rejections[${i}]" must be an object` }, true);
+          }
+          const rec = item as Record<string, unknown>;
+          if (typeof rec['path'] !== 'string' || rec['path'].trim() === '') {
+            return textResult({ error: `reject "rejections[${i}].path" must be a non-empty string` }, true);
+          }
+          if (typeof rec['text'] !== 'string' || rec['text'].trim() === '') {
+            return textResult({ error: `reject "rejections[${i}].text" must be a non-empty string` }, true);
+          }
+          if (rec['requested'] !== undefined && (typeof rec['requested'] !== 'string' || rec['requested'].trim() === '')) {
+            return textResult({ error: `reject "rejections[${i}].requested" must be a non-empty string when provided` }, true);
+          }
+          batch.push({
+            path: rec['path'],
+            text: rec['text'],
+            ...(rec['requested'] === undefined ? {} : { requested: rec['requested'] as string }),
+          });
+        }
+      } else {
+        if (typeof path !== 'string' || path.trim() === '') {
+          return textResult({ error: 'reject requires a non-empty string "path"' }, true);
+        }
+        if (typeof text !== 'string' || text.trim() === '') {
+          return textResult({ error: 'reject requires a non-empty string "text"' }, true);
+        }
+        if (requested !== undefined && (typeof requested !== 'string' || requested.trim() === '')) {
+          return textResult({ error: 'reject "requested" must be a non-empty string when provided' }, true);
+        }
       }
       const cancellation = new AbortController();
       let active = true;
@@ -664,7 +712,26 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
 	  const afterGate = terminalGuard(requestRevision, ctx);
 	  if (afterGate !== undefined) return afterGate;
 	}
-        const request = { workflow, run, path, text, ...(requested === undefined ? {} : { requested }) };
+        if (batch !== undefined) {
+          if (deps.reviewerFeedback) {
+            return textResult({ error: 'Signed reviewer rejection does not support batch "rejections" yet; reject one path at a time' }, true);
+          }
+          const res = await hub.reject({ workflow, run, rejections: batch });
+          if (res.closed === true) loop.stop('submitted', { release: false });
+          return textResult({
+            ok: res.ok,
+            closed: res.closed ?? false,
+            ...(res.rejected !== undefined ? { rejected: res.rejected } : {}),
+            ...(res.text !== undefined ? { text: res.text } : {}),
+          });
+        }
+        const request = {
+          workflow,
+          run,
+          path: path as string,
+          text: text as string,
+          ...(requested === undefined ? {} : { requested: requested as string }),
+        };
         if (deps.reviewerFeedback && (!current?.order || !v2Pin)) {
 	  return textResult({ error: 'Signed rejection requires a verified held order' }, true);
 	}

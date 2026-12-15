@@ -191,11 +191,25 @@ test('the mount exposes exactly ask, get_order, put_file_artifact, reject, and s
   const reject = tool(mount.tools, 'reject');
   assert.deepEqual(reject.inputSchema, {
     type: 'object',
-    required: ['path', 'text'],
     properties: {
-      path: { type: 'string', description: 'The consumed artifact path to reject.' },
-      text: { type: 'string', description: 'The reason for rejecting the artifact.' },
+      path: { type: 'string', description: 'The consumed artifact path to reject (single-rejection form).' },
+      text: { type: 'string', description: 'The reason for rejecting the artifact (single-rejection form).' },
       requested: { type: 'string', description: 'Optional declared modifier to request from the producer.' },
+      rejections: {
+        type: 'array',
+        minItems: 1,
+        description: 'Batch of consumed artifact rejections applied atomically before closing this run.',
+        items: {
+          type: 'object',
+          required: ['path', 'text'],
+          properties: {
+            path: { type: 'string' },
+            text: { type: 'string' },
+            requested: { type: 'string' },
+          },
+          additionalProperties: false,
+        },
+      },
     },
     additionalProperties: false,
   });
@@ -2023,4 +2037,43 @@ test('cancelling an older pending model read preserves a newer verified request'
   assert.match(parse(result).error, /call-cancelled/);
   assert.equal(f.mount.readGatedOrder(), newest);
   assert.equal((await tool(f.mount.tools, 'get_order').handler({}, ctx)).isError, undefined);
+});
+
+test('batch reject forwards rejections array atomically and stops the lease loop on closed: true', async () => {
+  const { hub, calls } = mockHub({
+    reject: { ok: true, closed: true },
+  });
+  const mount = createHoldMcp(deps(hub));
+
+  const rejectTool = tool(mount.tools, 'reject');
+  const res = await rejectTool.handler({
+    rejections: [
+      { path: 'architectureA', text: 'fix verificationLever' },
+      { path: 'executionPackage', text: 'fix read ledger', requested: 'deep' },
+    ],
+  }, ctx);
+  assert.equal(res.isError, undefined);
+  assert.equal(parse(res).closed, true);
+  assert.deepEqual(calls.filter((c) => c.verb === 'reject').map((c) => c.arg), [{
+    workflow: 'wf1',
+    run: 'run1',
+    rejections: [
+      { path: 'architectureA', text: 'fix verificationLever' },
+      { path: 'executionPackage', text: 'fix read ledger', requested: 'deep' },
+    ],
+  }]);
+
+  // Validation errors for malformed single/batch combinations (fresh mount because the closed batch stopped the prior hold)
+  const freshRejectTool = tool(createHoldMcp(deps(mockHub({}).hub)).tools, 'reject');
+  const badBoth = await freshRejectTool.handler({
+    path: 'architectureA',
+    text: 'both',
+    rejections: [{ path: 'executionPackage', text: 'also' }],
+  }, ctx);
+  assert.equal(badBoth.isError, true);
+  assert.match(parse(badBoth).error, /either/);
+
+  const badEmpty = await freshRejectTool.handler({ rejections: [] }, ctx);
+  assert.equal(badEmpty.isError, true);
+  assert.match(parse(badEmpty).error, /non-empty array/);
 });

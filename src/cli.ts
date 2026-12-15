@@ -397,9 +397,22 @@ async function defaultPrompt(question: string): Promise<string> {
  * passed as a vector, never interpolated into a shell) and captured, not
  * inherited, stdio. Plugin probes and convergers use it.
  */
+function runSpawnSync(
+  cmd: string,
+  args: string[],
+  timeoutMs: number,
+): { status: number | null; stdout: string; stderr: string } {
+  const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: timeoutMs });
+  const stderr = r.stderr || (r.error?.message ?? '');
+  return { status: r.status, stdout: r.stdout ?? '', stderr };
+}
+
 function defaultRunCommand(cmd: string, args: string[]): { status: number | null; stdout: string; stderr: string } {
-  const r = spawnSync(cmd, args, { encoding: 'utf8' });
-  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+  return runSpawnSync(cmd, args, 60_000);
+}
+
+function defaultProbeCommand(cmd: string, args: string[]): { status: number | null; stdout: string; stderr: string } {
+  return runSpawnSync(cmd, args, 5_000);
 }
 
 /** Fire-and-forget browser open — never blocks the login flow on the child. */
@@ -9274,7 +9287,7 @@ function probeCliVersion(
 
 /** Probe both harnesses using their structured installed-plugin JSON channels. */
 function probePlugin(io: CliIO): HarnessPluginState[] {
-  const run = io.runCommand ?? defaultRunCommand;
+  const run = io.runCommand ?? defaultProbeCommand;
   return HARNESS_IDS.map((id) => {
     const config = HARNESS_CONFIGS[id];
     const cliFound = commandOnPath(io.env, config.cliName);

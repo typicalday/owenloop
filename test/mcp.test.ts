@@ -1606,3 +1606,24 @@ test('mcp: retries short transient 429 bursts with exponential backoff and fails
   });
   assert.deepEqual(sleeps, [1_100, 1_100], 'long Retry-After > 15s fails fast without sleeping');
 });
+
+test('mcp: whats_next inbox mode defaults missing serve_capabilities to []', async () => {
+  let seenBody: Record<string, unknown> | undefined;
+  const { fetch } = routedFetch({
+    'POST /api/stage_enrollment': () => ({ status: 404, json: {} }),
+    'POST /api/whats_next': (req) => {
+      seenBody = JSON.parse(req.body ?? '{}') as Record<string, unknown>;
+      return { status: 200, json: { instances: [] } };
+    },
+  });
+  const t = makeIo({ fetch });
+  seedHuman(t);
+  const { code, frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [
+    INIT,
+    call(3, 'whats_next', {}),
+  ]);
+  assert.equal(code, 0, t.err.join('\n'));
+  const reply = frames.find((f) => f.id === 3)!;
+  assert.equal(reply.result!.isError, undefined);
+  assert.deepEqual(seenBody?.serve_capabilities, []);
+});

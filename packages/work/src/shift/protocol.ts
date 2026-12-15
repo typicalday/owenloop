@@ -24,7 +24,7 @@ export const OVERLAP_ERROR = 'whats_next is already parked — one park at a tim
 export const NO_DAEMON_SUFFIX = ' — start one with: owenloop shift start <crew…>';
 
 export type ShiftRequest =
-  | { op: 'next'; wait_ms: number }
+  | { op: 'next'; wait_ms: number; workflow?: string }
   | { op: 'status' }
   | { op: 'clock_in'; serve_crews: string[]; name: string }
   | { op: 'add_crews'; crews: string[] }
@@ -286,6 +286,24 @@ export interface EventQueueOverflowEvent {
 }
 
 /**
+ * The per-step failure brake paused dispatch for a step (either short backoff
+ * or the 30-minute circuit breaker after repeated consecutive failures).
+ * Reaches both `shift.log` and `shift next` so an operator can immediately see
+ * why a step stopped dispatching instead of discovering a silent 30m pause.
+ */
+export interface StepBrakedEvent {
+  type: 'step-braked';
+  workflow: string;
+  run?: string;
+  step: string;
+  key?: string;
+  failures: number;
+  circuitBreaker: boolean;
+  waitMs: number;
+  nextAllowedAt: number;
+}
+
+/**
  * What a construction site builds: the event's own payload, with no identity
  * and no timestamp. Every consumer receives the stamped `ShiftEvent` instead.
  */
@@ -304,7 +322,8 @@ export type ShiftEventBody =
   | WedgedEvent
   | LowDiskEvent
   | StalledEvent
-  | HeartbeatEvent;
+  | HeartbeatEvent
+  | StepBrakedEvent;
 
 /**
  * The identity every event carries, added once on a shared envelope rather than
@@ -370,6 +389,16 @@ export interface ShiftInFlightItem {
   crews?: string[];
 }
 
+export interface ShiftBrakedStep {
+  workflow: string;
+  step: string;
+  key?: string;
+  failures: number;
+  circuit_breaker: boolean;
+  remaining_ms: number;
+  next_allowed_at: number;
+}
+
 export interface ShiftStatus {
   name: string;
   shift_id?: string;
@@ -393,6 +422,8 @@ export interface ShiftStatus {
   cycles_completed: number;
   /** Live and reserved in-flight children, when supplied by the runtime. */
   in_flight?: ShiftInFlightItem[];
+  /** Steps currently paused by the per-step failure brake / circuit breaker. */
+  braked_steps?: ShiftBrakedStep[];
 }
 
 export interface ShiftError {

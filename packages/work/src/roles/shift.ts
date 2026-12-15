@@ -48,7 +48,7 @@ function usage(): void {
       '       owenloop shift status [<name|id>] [--shift <name|id>] [--state-dir <p>]\n' +
       '       owenloop shift add <crew...> [--shift <name|id>] [--state-dir <p>]\n' +
       '       owenloop shift remove <crew...> [--shift <name|id>] [--state-dir <p>]\n' +
-      '       owenloop shift next [--wait <seconds>] [--shift <name|id>] [--state-dir <p>]\n' +
+      '       owenloop shift next [--wait <seconds>] [--workflow <id>] [--shift <name|id>] [--state-dir <p>]\n' +
       '       owenloop shift end [<name|id>] [--shift <name|id>] [--state-dir <p>]\n',
   );
 }
@@ -260,7 +260,11 @@ async function runNext(args: string[]): Promise<number> {
   }
   const socketPath = target.kind === 'direct' ? target.socketPath : target.shift.socketPath;
   try {
-    const response = await requestShift(socketPath, { op: 'next', wait_ms: parsed.waitMs });
+    const response = await requestShift(socketPath, {
+      op: 'next',
+      wait_ms: parsed.waitMs,
+      ...(parsed.workflow !== undefined ? { workflow: parsed.workflow } : {}),
+    });
     if (isShiftError(response)) {
       process.stderr.write(`${response.error}\n`);
       return 1;

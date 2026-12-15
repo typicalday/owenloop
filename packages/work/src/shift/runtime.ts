@@ -8,6 +8,7 @@
  */
 import '../harnesses.ts';
 import { randomUUID } from 'node:crypto';
+import { readdirSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -16,7 +17,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createHubClient } from '../hub/client.ts';
 import { HubError } from '../hub/types.ts';
 import { resolveBearer } from '../credentials/resolve.ts';
-import { loadSettings } from '../settings/settings.ts';
+import { loadSettings, settingsPath } from '../settings/settings.ts';
+import { owenloopConfigDir } from '../../../../src/config-dir.ts';
 import { DEFAULT_HUB_ROSTER_SYNC_TIMEOUT_MS, syncHubRosterCache, withHubRosterSyncTimeout } from '../settings/hub-roster-cache.ts';
 import { computeServeCapabilities } from '../settings/serving.ts';
 import { resolveCacheDir } from '../bundle/cache.ts';
@@ -833,6 +835,42 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
             },
           });
         },
+      };
+    })(),
+    checkConfigChanged: (() => {
+      const fingerprint = (): string => {
+        const parts: string[] = [];
+        const addStat = (label: string, path: string): void => {
+          try {
+            const st = statSync(path);
+            parts.push(`${label}:${st.ino}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+          } catch {
+            parts.push(`${label}:absent`);
+          }
+        };
+        try {
+          addStat('settings', settingsPath(env));
+          const crewsDir = join(owenloopConfigDir(env), 'crews');
+          let entries: string[] = [];
+          try {
+            entries = readdirSync(crewsDir).sort();
+          } catch {
+            entries = [];
+          }
+          for (const file of entries) {
+            addStat(`crew/${file}`, join(crewsDir, file));
+          }
+        } catch {
+          return '';
+        }
+        return parts.join('|');
+      };
+      let lastFingerprint = fingerprint();
+      return (): boolean => {
+        const current = fingerprint();
+        if (current === '' || current === lastFingerprint) return false;
+        lastFingerprint = current;
+        return true;
       };
     })(),
     hubCallTimeoutMs: DEFAULT_HUB_CALL_TIMEOUT_MS,

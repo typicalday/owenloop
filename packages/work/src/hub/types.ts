@@ -529,7 +529,14 @@ export interface PutFileArtifactResponse extends HubResponse, FileArtifactPointe
  * `by` is deliberately absent: the hub derives the actor from the claiming
  * run's step, so a worker cannot impersonate another step.
  */
-export interface RejectRequest {
+export interface RejectItem {
+  path: string;
+  text: string;
+  /** Optional declared modifier requested from the input artifact's producer. */
+  requested?: string;
+}
+
+export interface SingleRejectRequest {
   workflow: string;
   run: string;
   path: string;
@@ -538,10 +545,23 @@ export interface RejectRequest {
   requested?: string;
 }
 
+export interface BatchRejectRequest {
+  workflow: string;
+  run: string;
+  /**
+   * Batch of consumed artifact rejections applied atomically in one
+   * transaction before closing the rejecting run once.
+   */
+  rejections: RejectItem[];
+}
+
+export type RejectRequest = SingleRejectRequest | BatchRejectRequest;
+
 /** The reject verb's flattened response envelope. */
 export interface RejectResponse extends HubResponse {
   ok: boolean;
   closed?: boolean;
+  rejected?: Array<{ path: string; ok: boolean; text?: string }>;
 }
 
 // ---- retry artifact ---------------------------------------------------------

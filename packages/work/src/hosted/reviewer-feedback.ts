@@ -8,7 +8,7 @@ import { PrincipalKeyManager } from '../../../../src/crypto/keys.ts';
 import { loadGrants, loadRevocations, resolveOrgRoot } from '../../../../src/crypto/org-root.ts';
 import { createSshSigner } from '../../../../src/crypto/ssh.ts';
 import { verifyPriorSubmissionDigest } from '../../../../src/crypto/verify-consumed.ts';
-import type { OrderPacket, RejectRequest, RejectResponse } from '../hub/types.ts';
+import type { OrderPacket, RejectResponse, SingleRejectRequest } from '../hub/types.ts';
 import { assertLegacyReviewerAssignment, assertReviewerHistoryHead, assertReviewerPendingJudgment, reviewerWitnessPublicKey,
   type ReviewerHistoryCorrection } from './reviewer-history-witness.ts';
 
@@ -93,7 +93,7 @@ export interface VerifiedReviewerCorrection {
 
 export interface NativeReviewerFeedback {
   read(order: OrderPacket, signal?: AbortSignal): Promise<VerifiedReviewerCorrection[]>;
-  reject(request: RejectRequest, order: OrderPacket, signal?: AbortSignal): Promise<RejectResponse | undefined>;
+  reject(request: SingleRejectRequest, order: OrderPacket, signal?: AbortSignal): Promise<RejectResponse | undefined>;
   close(): Promise<void>;
 }
 

@@ -35,11 +35,11 @@
  * work should say so); REMOVAL is best-effort and never throws, because it runs
  * inside the shift sweep and a sweep must not die over a directory.
  */
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 
-import { markRunSessionsDead } from '../harness/session-store.ts';
+import { markRunSessionsDead, readSessions } from '../harness/session-store.ts';
 
 /**
  * `<workRoot>/<workflow>/<run>` — the one place the layout is spelled out.
@@ -88,6 +88,33 @@ export function resolveWorkRepo(
 export function isUnderWorkRoot(dir: string, workRoot: string): boolean {
   const rel = relative(resolve(workRoot), resolve(dir));
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/**
+ * Symlink-safe check that `dir` is an actual directory strictly inside
+ * `workflowWorkRoot` (never a symlink escaping the root). Used when deciding
+ * whether a rework attempt may reuse a prior auto-provisioned run directory.
+ */
+export function isSafeReusableAutoWorkdir(dir: string, workflowWorkRoot: string): boolean {
+  try {
+    const lstat = lstatSync(dir);
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) return false;
+    const realDir = realpathSync(dir);
+    const realRoot = realpathSync(workflowWorkRoot);
+    return isUnderWorkRoot(realDir, realRoot);
+  } catch {
+    return false;
+  }
+}
+
+/** Best-effort mtime refresh so a reused auto-provisioned directory stays fresh. */
+export function touchWorkDir(dir: string, nowMs = Date.now()): void {
+  try {
+    const t = new Date(nowMs);
+    utimesSync(dir, t, t);
+  } catch {
+    // Best-effort only.
+  }
 }
 
 /**
@@ -482,7 +509,23 @@ export function sweepWorkDirs(o: SweepWorkDirsOptions): string[] {
     o.err?.(`owenloop work: could not scan work directories under ${o.workRoot}: ${String(e)} (ignored)`);
     return removed;
   }
+  // Protect any work directory currently referenced as `cwd` by a live or open
+  // run's session row (e.g. a rework run `run_2` reusing `run_1`'s directory).
+  const protectedCwds = new Set<string>();
+  if (o.sessionsFile !== undefined && o.sessionsFile !== '') {
+    try {
+      for (const rec of readSessions(o.sessionsFile)) {
+        if (rec.status === 'dead' || !rec.cwd) continue;
+        if (o.liveRunIds.has(rec.run) || o.openRunIds.has(rec.run)) {
+          protectedCwds.add(resolve(rec.cwd));
+        }
+      }
+    } catch {
+      // Best-effort; fall back to run-id protection.
+    }
+  }
   for (const e of entries) {
+    if (protectedCwds.has(resolve(e.dir))) continue;
     const reapable = isWorkDirReapable({
       runId: e.runId,
       openRunIds: o.openRunIds,

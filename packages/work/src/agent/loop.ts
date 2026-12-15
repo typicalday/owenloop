@@ -103,6 +103,7 @@ import {
   type RosterCandidate,
 } from './capability-model.ts';
 import {
+  isAuthError,
   isQuotaOrRateLimitError,
   selectCandidateWithQuota,
   type CandidateSelectionConfig,
@@ -297,6 +298,22 @@ export interface AgentRunLoopOptions {
   recordQuotaEvent?: (snapshot: QuotaPoolSnapshot) => void;
   /** Record a rate-limit / quota exhaustion cooldown for `(harness, pool)`. */
   recordQuotaCooldown?: (harness: string, pool: string, detail: string) => void;
+  /** Record a harness-wide authentication failure so subsequent runs hard-gate it. */
+  recordQuotaAuthError?: (harness: string, detail: string) => void;
+  /**
+   * Predicate identifying whether an existing prior session's cwd is an
+   * owenloop-managed auto-provisioned directory for this workflow that may be
+   * reused across rework attempts when `packet.workdir` is absent.
+   */
+  isReusableAutoWorkdir?: (dir: string) => boolean;
+  /**
+   * Lazy auto-workdir provisioner invoked only when `packet.workdir` is absent
+   * and no prior auto-provisioned directory is reused, avoiding orphaned run
+   * directories/worktrees on rework attempts.
+   */
+  prepareAutoWorkdir?: () => string;
+  /** Best-effort mtime refresh when reusing a prior auto-provisioned workdir. */
+  touchWorkdir?: (dir: string) => void;
   /**
    * Lease construction seam for lifecycle-order tests. Production always uses
    * the shared lease loop; callers need not provide this.
@@ -634,6 +651,9 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     if (previous >= 0) harnessFailures.splice(previous, 1);
     harnessFailures.push(normalized);
     if (harnessFailures.length > HARNESS_FAILURE_TAIL_SIZE) harnessFailures.shift();
+    if (adapterId !== '' && isAuthError(normalized)) {
+      opts.recordQuotaAuthError?.(adapterId, normalized);
+    }
   }
 
   function harnessFailureTail(): string | undefined {
@@ -1047,7 +1067,25 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 
     stepName = packet.step;
     stepKey = packet.key;
-    recordCwd = packet.workdir ?? opts.cwd;
+    const dirExistsCheck = opts.dirExists ?? isExistingDirectory;
+    const prevTaskSession = opts.latestSession?.({ workflow, step: packet.step, key: packet.key }) ?? null;
+    if (
+      packet.workdir === undefined &&
+      prevTaskSession !== null &&
+      prevTaskSession.status !== 'dead' &&
+      prevTaskSession.token !== '' &&
+      opts.isReusableAutoWorkdir?.(prevTaskSession.cwd) === true &&
+      dirExistsCheck(prevTaskSession.cwd)
+    ) {
+      // Reuse the prior session's auto-provisioned directory for this same
+      // workflow task so rework attempts can natively resume instead of cold-replaying.
+      recordCwd = prevTaskSession.cwd;
+      opts.touchWorkdir?.(recordCwd);
+    } else if (packet.workdir !== undefined) {
+      recordCwd = packet.workdir;
+    } else {
+      recordCwd = opts.prepareAutoWorkdir?.() ?? opts.cwd;
+    }
 
     // MACHINE POLICY. The operator who started this shift named the directories
     // work may happen in (`owenloop shift start --work-root`, or
@@ -1959,7 +1997,13 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       if (raced.failure !== undefined) {
 	const failureMessage = errMsg(raced.failure);
 	rememberHarnessFailure(failureMessage);
-	if (adapterId !== '' && isQuotaOrRateLimitError(failureMessage)) {
+	if (
+	  adapterId !== '' &&
+	  ((isHarnessTurnError(raced.failure) && raced.failure.category === 'authentication') ||
+	    isAuthError(failureMessage))
+	) {
+	  opts.recordQuotaAuthError?.(adapterId, failureMessage);
+	} else if (adapterId !== '' && isQuotaOrRateLimitError(failureMessage)) {
 	  opts.recordQuotaCooldown?.(adapterId, selectedPool, failureMessage);
 	}
 	const why = isResumeUnavailable(raced.failure)
@@ -1974,6 +2018,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	confirmed.t === 'confirm' &&
 	confirmed.v === 'no-submit' &&
 	raced.failure === undefined &&
+	harnessFailures.length === 0 &&
 	noSubmitNudgesUsed < maxNoSubmitNudges &&
 	sessionRef !== undefined &&
 	active.resumeTier !== 'replay' &&

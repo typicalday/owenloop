@@ -104,6 +104,7 @@ import {
   mergeQuotaSnapshots,
   quotaCachePath,
   readQuotaCache,
+  recordPoolAuthError,
   recordPoolCooldown,
   resolveCandidateSelectionConfig,
 } from '../harness/quota.ts';
@@ -118,9 +119,11 @@ import {
 } from '../harness/session-store.ts';
 import {
   ensureWorkDir,
+  isSafeReusableAutoWorkdir,
   resolveAllowedWorkdirRoots,
   resolveWorkRepo,
   resolveWorkRoot,
+  touchWorkDir,
 } from '../agent/workdir.ts';
 import type { ContactHolder, OrderPacket } from '../hub/types.ts';
 import { resolveShiftId, resolveTarget } from './hold.ts';
@@ -622,24 +625,30 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
    * empty directory for a run whose packets all carry a hub `workdir`; the
    * reaper removes it on the same terms as any other.
    */
-  let workCwd = deps.cwd ?? process.cwd();
+  const fallbackCwd = deps.cwd ?? process.cwd();
+  let autoWorkWorkflowRoot: string | undefined;
+  let prepareAutoWorkdir: (() => string) | undefined;
   if (deps.cwd === undefined) {
     const workRoot = resolveWorkRoot(env, settings.workRoot, cacheDir);
     const workRepo = resolveWorkRepo(env, settings.workRepo);
-    try {
-      workCwd = ensureWorkDir({
-        workRoot,
-        workflow: target.workflow,
-        run: target.run,
-        ...(workRepo !== undefined ? { workRepo } : {}),
-        err,
-      });
-    } catch (e) {
-      err(
-        `owenloop work agent-run: could not create a work directory under ${workRoot}: ${errMsg(e)} — ` +
-          `falling back to ${workCwd}`,
-      );
-    }
+    autoWorkWorkflowRoot = join(workRoot, target.workflow);
+    prepareAutoWorkdir = () => {
+      try {
+        return ensureWorkDir({
+          workRoot,
+          workflow: target.workflow,
+          run: target.run,
+          ...(workRepo !== undefined ? { workRepo } : {}),
+          err,
+        });
+      } catch (e) {
+        err(
+          `owenloop work agent-run: could not create a work directory under ${workRoot}: ${errMsg(e)} — ` +
+            `falling back to ${fallbackCwd}`,
+        );
+        return fallbackCwd;
+      }
+    };
   }
 
   const qCachePath = (() => {
@@ -662,7 +671,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     ...(shiftId !== undefined ? { shiftId } : {}),
     ...(shiftName !== undefined && shiftName !== '' ? { shiftName } : {}),
     ...(shiftOwner !== undefined && shiftOwner !== '' ? { shiftOwner } : {}),
-    cwd: workCwd,
+    cwd: fallbackCwd,
     // Machine policy, resolved from the SAME two sources the shift resolves it
     // from: `OWENLOOP_ALLOWED_WORKDIR_ROOTS` (which `owenloop shift start`
     // exports when the operator passed `--work-root`) then the settings file.
@@ -706,8 +715,22 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
               // Fail open on cache write failures.
             }
           },
+          recordQuotaAuthError: (harness, detail) => {
+            try {
+              recordPoolAuthError(qCachePath, harness, detail);
+            } catch {
+              // Fail open on cache write failures.
+            }
+          },
         }
       : {}),
+    ...(autoWorkWorkflowRoot !== undefined
+      ? {
+          isReusableAutoWorkdir: (dir: string) => isSafeReusableAutoWorkdir(dir, autoWorkWorkflowRoot!),
+          touchWorkdir: (dir: string) => touchWorkDir(dir),
+        }
+      : {}),
+    ...(prepareAutoWorkdir !== undefined ? { prepareAutoWorkdir } : {}),
     noSubmitNudges: settings.noSubmitNudges ?? 1,
     consumedVerifier,
     ...(observeNativeOrder !== undefined ? { observeNativeOrder } : {}),
