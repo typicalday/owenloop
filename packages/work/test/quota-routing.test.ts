@@ -683,6 +683,94 @@ test('per-pool reserves, priority tiers, weights, and soft-vs-hard reserve fallb
   });
   assert.equal(fiveHourResetPick.outcome.kind, 'selected');
   assert.equal(fiveHourResetPick.outcome.candidate.model, 'claude-opus-4-6');
+
+  // 8) Burn-down before reset: a pool with a 30% weekly reserve sitting at 22%
+  //    is normally gated out, but once within `weeklyBurnDownMs` (default 12h)
+  //    of reset, its reserve floor relaxes to 0 and quota-balanced burns it down.
+  const burnDownPoolConfig = {
+    policy: 'quota-balanced' as const,
+    weeklyBurnDownMs: 12 * 3_600_000,
+    shortBurnDownMs: 30 * 60_000,
+    pools: {
+      'antigravity/gemini': { minWeeklyRemaining: 0.30, min5hRemaining: 0.15 },
+      'antigravity/3p': { minWeeklyRemaining: 0.20 },
+      'codex/codex': { minWeeklyRemaining: 0.05 },
+    },
+  };
+  const burnDownCache = {
+    version: 1 as const,
+    pools: {
+      'antigravity::gemini': {
+        harness: 'antigravity',
+        pool: 'gemini',
+        status: 'ok' as const,
+        shortWindow: { remainingFraction: 0.90, resetsAt: now + 4 * 3_600_000 },
+        longWindow: { remainingFraction: 0.22, resetsAt: now + 6 * 3_600_000 }, // 6h before reset (< 12h)!
+        observedAt: now,
+        source: 'probe' as const,
+      },
+      'antigravity::3p': {
+        harness: 'antigravity',
+        pool: '3p',
+        status: 'ok' as const,
+        shortWindow: { remainingFraction: 0.90, resetsAt: now + 4 * 3_600_000 },
+        longWindow: { remainingFraction: 0.70, resetsAt: now + 5 * 86_400_000 },
+        observedAt: now,
+        source: 'probe' as const,
+      },
+      'codex::codex': {
+        harness: 'codex',
+        pool: 'codex',
+        status: 'ok' as const,
+        shortWindow: { remainingFraction: 0.90, resetsAt: now + 4 * 3_600_000 },
+        longWindow: { remainingFraction: 0.85, resetsAt: now + 5 * 86_400_000 },
+        observedAt: now,
+        source: 'probe' as const,
+      },
+    },
+  };
+  const burnDownPick = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: burnDownCache,
+    config: burnDownPoolConfig,
+    now,
+  });
+  assert.equal(burnDownPick.outcome.kind, 'selected');
+  assert.equal(burnDownPick.outcome.candidate.model, 'gemini-3-pro', 'expiring reserve inside weeklyBurnDownMs is un-gated and burned down');
+
+  // With weeklyBurnDownMs: 0, the 30% reserve stays strictly enforced even 6h before reset.
+  const strictReservePick = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: burnDownCache,
+    config: { ...burnDownPoolConfig, weeklyBurnDownMs: 0 },
+    now,
+  });
+  assert.equal(strictReservePick.outcome.kind, 'selected');
+  assert.notEqual(strictReservePick.outcome.candidate.model, 'gemini-3-pro');
+
+  // Same for shortBurnDownMs: 8% 5h (< 15% floor) is un-gated when 15m from 5h reset.
+  const shortBurnDownCache = structuredClone(burnDownCache);
+  shortBurnDownCache.pools['antigravity::gemini']!.shortWindow = {
+    remainingFraction: 0.08,
+    resetsAt: now + 15 * 60_000,
+  };
+  const shortBurnPick = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: shortBurnDownCache,
+    config: burnDownPoolConfig,
+    now,
+  });
+  assert.equal(shortBurnPick.outcome.kind, 'selected');
+  assert.equal(shortBurnPick.outcome.candidate.model, 'gemini-3-pro');
 });
 
 test('validateSettings accepts valid candidateSelection and noSubmitNudges and rejects invalid values', () => {
@@ -697,8 +785,10 @@ test('validateSettings accepts valid candidateSelection and noSubmitNudges and r
         staleAfterMs: 600_000,
         probeIntervalMs: 300_000,
         cooldownMs: 120_000,
+        weeklyBurnDownMs: 43_200_000,
+        shortBurnDownMs: 1_800_000,
         pools: {
-          'antigravity/gemini': { priority: 1, minWeeklyRemaining: 0.30, min5hRemaining: 0.15, weight: 1.0 },
+          'antigravity/gemini': { priority: 1, minWeeklyRemaining: 0.30, min5hRemaining: 0.15, weeklyBurnDownMs: 21_600_000, weight: 1.0 },
           'antigravity/3p': { priority: 2, minWeeklyRemaining: 0.20, weight: 1.5 },
           codex: { priority: 3, minWeeklyRemaining: 0.05 },
         },

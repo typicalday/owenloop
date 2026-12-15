@@ -383,6 +383,8 @@ export function validateSettings(raw: unknown, path: string): ValidatedSettings 
       'policy',
       'min5hRemaining',
       'minWeeklyRemaining',
+      'weeklyBurnDownMs',
+      'shortBurnDownMs',
       'hysteresis',
       'staleAfterMs',
       'probeIntervalMs',
@@ -416,10 +418,12 @@ export function validateSettings(raw: unknown, path: string): ValidatedSettings 
         }
       }
     }
-    if ('probeIntervalMs' in cs) {
-      const iv = cs['probeIntervalMs'];
-      if (typeof iv !== 'number' || !Number.isInteger(iv) || iv < 0) {
-        throw bad('candidateSelection.probeIntervalMs', 'a non-negative integer', iv);
+    for (const nonNegIntKey of ['probeIntervalMs', 'weeklyBurnDownMs', 'shortBurnDownMs'] as const) {
+      if (nonNegIntKey in cs) {
+        const iv = cs[nonNegIntKey];
+        if (typeof iv !== 'number' || !Number.isInteger(iv) || iv < 0) {
+          throw bad(`candidateSelection.${nonNegIntKey}`, 'a non-negative integer', iv);
+        }
       }
     }
     if ('pools' in cs) {
@@ -427,7 +431,14 @@ export function validateSettings(raw: unknown, path: string): ValidatedSettings 
       if (typeof pools !== 'object' || pools === null || Array.isArray(pools)) {
         throw bad('candidateSelection.pools', 'a JSON object mapping pool keys to override objects', pools);
       }
-      const allowedPoolKeys = new Set(['min5hRemaining', 'minWeeklyRemaining', 'priority', 'weight']);
+      const allowedPoolKeys = new Set([
+        'min5hRemaining',
+        'minWeeklyRemaining',
+        'weeklyBurnDownMs',
+        'shortBurnDownMs',
+        'priority',
+        'weight',
+      ]);
       for (const [poolKey, entry] of Object.entries(pools as Record<string, unknown>)) {
         if (poolKey.trim() === '' || poolKey === '__proto__' || poolKey === 'constructor' || poolKey === 'prototype') {
           throw bad(`candidateSelection.pools[${JSON.stringify(poolKey)}]`, 'a valid pool key', poolKey);
@@ -446,6 +457,14 @@ export function validateSettings(raw: unknown, path: string): ValidatedSettings 
             const fv = entryObj[fracKey];
             if (typeof fv !== 'number' || !Number.isFinite(fv) || fv < 0 || fv > 1) {
               throw bad(`candidateSelection.pools.${poolKey}.${fracKey}`, 'a number between 0 and 1', fv);
+            }
+          }
+        }
+        for (const bdKey of ['weeklyBurnDownMs', 'shortBurnDownMs'] as const) {
+          if (bdKey in entryObj) {
+            const bv = entryObj[bdKey];
+            if (typeof bv !== 'number' || !Number.isInteger(bv) || bv < 0) {
+              throw bad(`candidateSelection.pools.${poolKey}.${bdKey}`, 'a non-negative integer', bv);
             }
           }
         }

@@ -68,6 +68,16 @@ export interface PoolQuotaPolicy {
   /** Override minimum weekly remaining fraction `[0, 1]` for this pool. */
   minWeeklyRemaining?: number;
   /**
+   * Non-negative ms before the weekly reset when `minWeeklyRemaining` relaxes
+   * to `0` so expiring weekly quota can be burned down instead of wasted.
+   */
+  weeklyBurnDownMs?: number;
+  /**
+   * Non-negative ms before the 5-hour reset when `min5hRemaining` relaxes to
+   * `0` so expiring 5-hour headroom can be burned down before reset.
+   */
+  shortBurnDownMs?: number;
+  /**
    * Optional priority tier (lower runs first). Pools sharing the lowest active
    * priority compete by roster order (`quota-fallback`) or score (`quota-balanced`);
    * pools without an explicit priority follow after prioritized pools.
@@ -83,6 +93,8 @@ export interface PoolQuotaPolicy {
 export interface ResolvedPoolQuotaPolicy {
   min5hRemaining: number;
   minWeeklyRemaining: number;
+  weeklyBurnDownMs: number;
+  shortBurnDownMs: number;
   priority?: number;
   weight: number;
   hasOverride: boolean;
@@ -92,6 +104,8 @@ export interface CandidateSelectionConfig {
   policy?: CandidateSelectionPolicy;
   min5hRemaining?: number;
   minWeeklyRemaining?: number;
+  weeklyBurnDownMs?: number;
+  shortBurnDownMs?: number;
   hysteresis?: number;
   staleAfterMs?: number;
   probeIntervalMs?: number;
@@ -103,6 +117,8 @@ export interface ResolvedCandidateSelectionConfig {
   policy: CandidateSelectionPolicy;
   min5hRemaining: number;
   minWeeklyRemaining: number;
+  weeklyBurnDownMs: number;
+  shortBurnDownMs: number;
   hysteresis: number;
   staleAfterMs: number;
   probeIntervalMs: number;
@@ -112,6 +128,8 @@ export interface ResolvedCandidateSelectionConfig {
 
 export const DEFAULT_SHORT_WINDOW_MS = 5 * 60 * 60 * 1_000;
 export const DEFAULT_LONG_WINDOW_MS = 7 * 24 * 60 * 60 * 1_000;
+export const DEFAULT_WEEKLY_BURN_DOWN_MS = 12 * 60 * 60 * 1_000;
+export const DEFAULT_SHORT_BURN_DOWN_MS = 30 * 60 * 1_000;
 
 const EMPTY_POOL_POLICIES: Readonly<Record<string, PoolQuotaPolicy>> = Object.freeze(
   Object.create(null) as Record<string, PoolQuotaPolicy>,
@@ -121,6 +139,8 @@ export const DEFAULT_CANDIDATE_SELECTION: ResolvedCandidateSelectionConfig = Obj
   policy: 'first-available',
   min5hRemaining: 0.10,
   minWeeklyRemaining: 0.05,
+  weeklyBurnDownMs: DEFAULT_WEEKLY_BURN_DOWN_MS,
+  shortBurnDownMs: DEFAULT_SHORT_BURN_DOWN_MS,
   hysteresis: 0.10,
   staleAfterMs: 15 * 60_000,
   probeIntervalMs: 5 * 60_000,
@@ -142,6 +162,8 @@ export function resolveCandidateSelectionConfig(
     policy: raw?.policy ?? DEFAULT_CANDIDATE_SELECTION.policy,
     min5hRemaining: raw?.min5hRemaining ?? DEFAULT_CANDIDATE_SELECTION.min5hRemaining,
     minWeeklyRemaining: raw?.minWeeklyRemaining ?? DEFAULT_CANDIDATE_SELECTION.minWeeklyRemaining,
+    weeklyBurnDownMs: raw?.weeklyBurnDownMs ?? DEFAULT_CANDIDATE_SELECTION.weeklyBurnDownMs,
+    shortBurnDownMs: raw?.shortBurnDownMs ?? DEFAULT_CANDIDATE_SELECTION.shortBurnDownMs,
     hysteresis: raw?.hysteresis ?? DEFAULT_CANDIDATE_SELECTION.hysteresis,
     staleAfterMs: raw?.staleAfterMs ?? DEFAULT_CANDIDATE_SELECTION.staleAfterMs,
     probeIntervalMs: raw?.probeIntervalMs ?? DEFAULT_CANDIDATE_SELECTION.probeIntervalMs,
@@ -151,9 +173,10 @@ export function resolveCandidateSelectionConfig(
 }
 
 /**
- * Resolve effective reserve thresholds, priority tier, and weight for one
- * `(harness, pool)` pair by merging `<harness>/<pool>` (or `<harness>::<pool>`)
- * over `<harness>` over top-level `candidateSelection` defaults.
+ * Resolve effective reserve thresholds, burn-down windows, priority tier, and
+ * weight for one `(harness, pool)` pair by merging `<harness>/<pool>` (or
+ * `<harness>::<pool>`) over `<harness>` over top-level `candidateSelection`
+ * defaults.
  */
 export function resolvePoolQuotaPolicy(
   config: ResolvedCandidateSelectionConfig,
@@ -169,6 +192,8 @@ export function resolvePoolQuotaPolicy(
   return {
     min5hRemaining: specific?.min5hRemaining ?? byHarness?.min5hRemaining ?? config.min5hRemaining,
     minWeeklyRemaining: specific?.minWeeklyRemaining ?? byHarness?.minWeeklyRemaining ?? config.minWeeklyRemaining,
+    weeklyBurnDownMs: specific?.weeklyBurnDownMs ?? byHarness?.weeklyBurnDownMs ?? config.weeklyBurnDownMs,
+    shortBurnDownMs: specific?.shortBurnDownMs ?? byHarness?.shortBurnDownMs ?? config.shortBurnDownMs,
     ...(priority !== undefined ? { priority } : {}),
     weight: specific?.weight ?? byHarness?.weight ?? 1,
     hasOverride,
@@ -502,6 +527,28 @@ function effectiveSnapshot(
   };
 }
 
+function isInBurnDownWindow(
+  win: QuotaWindow | undefined,
+  burnDownMs: number,
+  now: number,
+): boolean {
+  return (
+    burnDownMs > 0 &&
+    win?.resetsAt !== undefined &&
+    win.resetsAt > now &&
+    win.resetsAt - now <= burnDownMs
+  );
+}
+
+function effectiveReserveFloor(
+  configuredFloor: number,
+  win: QuotaWindow | undefined,
+  burnDownMs: number,
+  now: number,
+): number {
+  return isInBurnDownWindow(win, burnDownMs, now) ? 0 : configuredFloor;
+}
+
 function gateForSnapshot(
   snap: QuotaPoolSnapshot,
   now: number,
@@ -537,15 +584,17 @@ function gateForSnapshot(
   if (longWin !== undefined && longWin.remainingFraction <= 0) {
     return { reason: 'weekly remaining 0%', kind: 'hard' };
   }
-  if (shortWin !== undefined && shortWin.remainingFraction < poolPolicy.min5hRemaining) {
+  const effShortFloor = effectiveReserveFloor(poolPolicy.min5hRemaining, shortWin, poolPolicy.shortBurnDownMs, now);
+  const effLongFloor = effectiveReserveFloor(poolPolicy.minWeeklyRemaining, longWin, poolPolicy.weeklyBurnDownMs, now);
+  if (shortWin !== undefined && shortWin.remainingFraction < effShortFloor) {
     return {
-      reason: `5h remaining ${Math.round(shortWin.remainingFraction * 100)}% < floor ${Math.round(poolPolicy.min5hRemaining * 100)}%`,
+      reason: `5h remaining ${Math.round(shortWin.remainingFraction * 100)}% < floor ${Math.round(effShortFloor * 100)}%`,
       kind: 'soft',
     };
   }
-  if (longWin !== undefined && longWin.remainingFraction < poolPolicy.minWeeklyRemaining) {
+  if (longWin !== undefined && longWin.remainingFraction < effLongFloor) {
     return {
-      reason: `weekly remaining ${Math.round(longWin.remainingFraction * 100)}% < floor ${Math.round(poolPolicy.minWeeklyRemaining * 100)}%`,
+      reason: `weekly remaining ${Math.round(longWin.remainingFraction * 100)}% < floor ${Math.round(effLongFloor * 100)}%`,
       kind: 'soft',
     };
   }
@@ -592,6 +641,8 @@ export function computeBalancedScore(
       : {
           min5hRemaining: config.min5hRemaining,
           minWeeklyRemaining: config.minWeeklyRemaining,
+          weeklyBurnDownMs: config.weeklyBurnDownMs,
+          shortBurnDownMs: config.shortBurnDownMs,
           weight: 1,
           hasOverride: false,
         });
@@ -603,10 +654,22 @@ export function computeBalancedScore(
 
   const shortWin = activeWindow(snap.shortWindow, now);
   const longWin = activeWindow(snap.longWindow, now);
+  const effLongFloor = effectiveReserveFloor(
+    effectivePolicy.minWeeklyRemaining,
+    longWin,
+    effectivePolicy.weeklyBurnDownMs,
+    now,
+  );
+  const effShortFloor = effectiveReserveFloor(
+    effectivePolicy.min5hRemaining,
+    shortWin,
+    effectivePolicy.shortBurnDownMs,
+    now,
+  );
 
   let longScore = 0.5;
   if (longWin !== undefined) {
-    const rem = spendableFraction(longWin.remainingFraction, effectivePolicy.minWeeklyRemaining);
+    const rem = spendableFraction(longWin.remainingFraction, effLongFloor);
     const windowMs = longWin.windowMs ?? DEFAULT_LONG_WINDOW_MS;
     if (longWin.resetsAt !== undefined && longWin.resetsAt > now && windowMs > 0) {
       const timeRemainingFraction = clampFraction((longWin.resetsAt - now) / windowMs);
@@ -620,7 +683,7 @@ export function computeBalancedScore(
       longScore = rem;
     }
   } else if (shortWin !== undefined) {
-    longScore = spendableFraction(shortWin.remainingFraction, effectivePolicy.min5hRemaining);
+    longScore = spendableFraction(shortWin.remainingFraction, effShortFloor);
   }
 
   // Smooth 5-hour burst protection that accounts for when the 5h window resets:
@@ -632,7 +695,7 @@ export function computeBalancedScore(
   //   smoothly by spendable 5h headroom directly.
   let shortDamper = 1.0;
   if (shortWin !== undefined) {
-    const spendable5h = spendableFraction(shortWin.remainingFraction, effectivePolicy.min5hRemaining);
+    const spendable5h = spendableFraction(shortWin.remainingFraction, effShortFloor);
     const shortWindowMs = shortWin.windowMs ?? DEFAULT_SHORT_WINDOW_MS;
     if (shortWin.resetsAt !== undefined && shortWin.resetsAt > now && shortWindowMs > 0) {
       const shortTimeRem = clampFraction((shortWin.resetsAt - now) / shortWindowMs);
@@ -862,10 +925,12 @@ export function selectCandidateWithQuota(options: QuotaSelectionOptions): QuotaS
     if (s.cooldownUntil !== undefined && s.cooldownUntil > now) blockers.push(s.cooldownUntil);
     const shortWin = activeWindow(s.shortWindow, now);
     const longWin = activeWindow(s.longWindow, now);
-    if (shortWin !== undefined && shortWin.remainingFraction < poolPolicy.min5hRemaining && shortWin.resetsAt !== undefined) {
+    const effShortFloor = effectiveReserveFloor(poolPolicy.min5hRemaining, shortWin, poolPolicy.shortBurnDownMs, now);
+    const effLongFloor = effectiveReserveFloor(poolPolicy.minWeeklyRemaining, longWin, poolPolicy.weeklyBurnDownMs, now);
+    if (shortWin !== undefined && shortWin.remainingFraction < effShortFloor && shortWin.resetsAt !== undefined) {
       blockers.push(shortWin.resetsAt);
     }
-    if (longWin !== undefined && longWin.remainingFraction < poolPolicy.minWeeklyRemaining && longWin.resetsAt !== undefined) {
+    if (longWin !== undefined && longWin.remainingFraction < effLongFloor && longWin.resetsAt !== undefined) {
       blockers.push(longWin.resetsAt);
     }
     if (blockers.length > 0) return Math.max(...blockers);
