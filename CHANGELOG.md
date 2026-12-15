@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.69](https://github.com/typicalday/owenloop/compare/v0.5.68...v0.5.69) (2026-12-15)
+
+
+### Bug Fixes
+
+* **work:** add ACP inactivity watchdog to abort hung sessions ([#459](https://github.com/typicalday/owenloop/issues/459)) ([b96ca32](https://github.com/typicalday/owenloop/commit/b96ca32e3b4b56cdfc79d07abf6fa0dd3a4205b6))
+* **work:** add ACP inactivity watchdog to abort hung sessions instead of heartbeating forever ([b96ca32](https://github.com/typicalday/owenloop/commit/b96ca32e3b4b56cdfc79d07abf6fa0dd3a4205b6))
+
 ## [0.5.68](https://github.com/typicalday/owenloop/compare/v0.5.67...v0.5.68) (2026-12-15)
 
 
