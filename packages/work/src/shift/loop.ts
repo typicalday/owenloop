@@ -157,6 +157,10 @@ export interface ShiftLoopOptions {
   rosterSyncTimeoutMs?: number;
   /** Daemon-owned cache write, injected so failure cannot kill the loop. */
   syncRosters?: (signal: AbortSignal) => Promise<void>;
+  /** Local harness quota-probe cadence; undefined or 0 disables background probing. */
+  quotaSyncIntervalMs?: number;
+  /** Non-blocking local quota-cache refresh; failures are logged and ignored. */
+  syncQuota?: (signal: AbortSignal) => Promise<void>;
   /**
    * Deadline for each poll-loop hub call (`wake`, `presence_ping`, both
    * `whats_next` forms). Default `DEFAULT_HUB_CALL_TIMEOUT_MS`. Issue #300:
@@ -530,6 +534,7 @@ export const MAX_PENDING_CANDIDATE_AGE_MS = HUB_PICKUP_WINDOW_MS - CHILD_FIRST_C
  * capacity is still unavailable.
  */
 const CAPACITY_RELEASE_COOLDOWN_MS = 30_000;
+const CAPACITY_RELEASE_COOLDOWN_MAX_MS = 300_000;
 type CapacityReleaseReason = 'dispatch-cap-full' | 'agent-cap-full';
 
 /**
@@ -897,8 +902,19 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     reason: CapacityReleaseReason;
     retryAt: number;
   }>();
+  /** Consecutive capacity-release count per step while its capacity class stays full. */
+  const capacityCooldownStreak = new Map<string, {
+    workflow: string;
+    reason: CapacityReleaseReason;
+    streak: number;
+    updatedAt: number;
+  }>();
   /** Earliest fixed cooldown deadline, used to re-admit an unchanged wake. */
   let capacityCooldownDueAt: number | undefined;
+  /** Last monotonic timestamp when local quota probe refresh was launched. */
+  let lastQuotaSync = Number.NEGATIVE_INFINITY;
+  /** Prevents overlapping background quota probes across ticks. */
+  let quotaSyncInFlight = false;
   /**
    * Has the current at-capacity EPISODE already produced a `capacity` event?
    *
@@ -960,6 +976,12 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	changed = true;
       }
     }
+    const streakTtlMs = CAPACITY_RELEASE_COOLDOWN_MAX_MS * 2;
+    for (const [key, entry] of capacityCooldownStreak) {
+      if (!capacityCooldown.has(key) && now - entry.updatedAt >= streakTtlMs) {
+	capacityCooldownStreak.delete(key);
+      }
+    }
     if (changed) refreshCapacityCooldownDueAt();
   }
 
@@ -974,7 +996,14 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     // Do not let cursor activity or duplicate observations slide an active
     // deadline. Only a genuine retry after expiry creates a fresh window.
     if (capacityCooldown.has(key)) return;
-    capacityCooldown.set(key, { workflow, reason, retryAt: now + CAPACITY_RELEASE_COOLDOWN_MS });
+    const prev = capacityCooldownStreak.get(key);
+    const streak = prev !== undefined && prev.reason === reason ? prev.streak + 1 : 1;
+    capacityCooldownStreak.set(key, { workflow, reason, streak, updatedAt: now });
+    const delayMs = Math.min(
+      CAPACITY_RELEASE_COOLDOWN_MAX_MS,
+      CAPACITY_RELEASE_COOLDOWN_MS * (2 ** (streak - 1)),
+    );
+    capacityCooldown.set(key, { workflow, reason, retryAt: now + delayMs });
     refreshCapacityCooldownDueAt();
   }
 
@@ -1007,10 +1036,16 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       const ready = entry.reason === 'dispatch-cap-full' ? remaining > 0 : agentRoom > 0;
       if (ready) {
 	capacityCooldown.delete(key);
+	capacityCooldownStreak.delete(key);
 	changed = true;
       } else {
 	active = true;
       }
+    }
+    for (const [key, entry] of [...capacityCooldownStreak.entries()]) {
+      if (entry.workflow !== workflow) continue;
+      const ready = entry.reason === 'dispatch-cap-full' ? remaining > 0 : agentRoom > 0;
+      if (ready) capacityCooldownStreak.delete(key);
     }
     if (changed) refreshCapacityCooldownDueAt();
     return active;
@@ -2337,6 +2372,26 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	lastRosterSync = monotonicNow();
 	refreshServeCapabilities();
       }
+    }
+
+    // Local harness quota refresh is strictly advisory and fire-and-forget so
+    // slow or failing CLI probes never delay hub polling or dispatch.
+    if (
+      !quotaSyncInFlight &&
+      opts.syncQuota !== undefined &&
+      opts.quotaSyncIntervalMs !== undefined &&
+      opts.quotaSyncIntervalMs > 0 &&
+      monotonicNow() - lastQuotaSync >= opts.quotaSyncIntervalMs
+    ) {
+      quotaSyncInFlight = true;
+      lastQuotaSync = monotonicNow();
+      void Promise.resolve(opts.syncQuota(parkAbort.signal))
+        .catch((e: unknown) => {
+          opts.err(`quota probe sync failed: ${errMsg(e)} (continuing)`);
+        })
+        .finally(() => {
+          quotaSyncInFlight = false;
+        });
     }
 
     // Presence when due (starts immediately — this shift exists to conduct).

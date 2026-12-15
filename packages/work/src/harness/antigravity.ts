@@ -17,9 +17,21 @@
  *  - `session/load` restores sessions across processes; unknown sessions return
  *    JSON-RPC `-32002` (`Session not found: <id>`).
  */
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { filterOwenloopEnv } from './child-env.ts';
 import { isNeutralPermissionMode } from './contract.ts';
 import type { HarnessSessionRef, NeutralPermissionModeMap, StepPermissions } from './contract.ts';
+import {
+  clampFraction,
+  DEFAULT_LONG_WINDOW_MS,
+  DEFAULT_SHORT_WINDOW_MS,
+  type QuotaPoolSnapshot,
+  type QuotaWindow,
+} from './quota.ts';
 import { register } from './registry.ts';
+
+const execFileAsync = promisify(execFile);
 import { JsonRpcError } from './jsonrpc-stdio.ts';
 import {
   createAcpAdapter,
@@ -86,20 +98,155 @@ function resolveGatePolicy(permissions: StepPermissions): AcpGatePolicy {
   return 'classifier';
 }
 
-export const antigravityAdapter = createAcpAdapter({
-  id: HARNESS_ID,
-  resolveBin: resolveAntigravityBin,
-  spawnArgs: ['acp', '--stdio'],
-  nativeModes: NATIVE_MODES,
-  neutralPermissionModes: NEUTRAL_TO_MODE,
-  resolveSessionMode,
-  resolveGatePolicy,
-  effortConfigId: 'thought_level',
-  isOwnMcpToolCall: isAntigravityOwnMcpToolCall,
-  isResumeMiss: isAntigravityResumeMiss,
-  resumeCommand(ref: HarnessSessionRef): { command: string; args: string[] } {
-    return { command: resolveAntigravityBin(), args: ['--resume', ref.token] };
-  },
-});
+/** Map an Antigravity model id to its quota pool (`gemini` vs `3p`). */
+export function antigravityQuotaPoolForModel(model: string): string {
+  return /^(?:claude|gpt)/i.test(model.trim()) ? '3p' : 'gemini';
+}
+
+function poolIdFromAntigravityBucket(groupName: string, bucketId: string): string {
+  if (/^gemini[-_]/i.test(bucketId)) return 'gemini';
+  if (/^3p[-_]/i.test(bucketId)) return '3p';
+  if (/gemini/i.test(groupName)) return 'gemini';
+  if (/claude|gpt|3p/i.test(groupName)) return '3p';
+  return groupName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'default';
+}
+
+const AUTH_ERROR_RE = /401|unauthoriz|not logged in|login required|token.?expired/i;
+
+/** Parse `agy usage --json` stdout into normalized per-pool snapshots. */
+export function parseAntigravityUsageJson(raw: string, now = Date.now()): QuotaPoolSnapshot[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return [];
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return [];
+  const root = parsed as Record<string, unknown>;
+  if (typeof root['status'] === 'string' && root['status'] !== 'SUCCESS') {
+    const errText = [root['error'], root['message'], root['response']]
+      .filter((v): v is string => typeof v === 'string')
+      .join(' ');
+    if (AUTH_ERROR_RE.test(errText)) {
+      return [
+        {
+          harness: HARNESS_ID,
+          pool: 'default',
+          status: 'auth-error',
+          observedAt: now,
+          source: 'probe',
+          detail: 'antigravity authentication required',
+        },
+      ];
+    }
+    return [];
+  }
+  const cmd = root['command'];
+  if (typeof cmd !== 'object' || cmd === null || Array.isArray(cmd)) return [];
+  const data = (cmd as Record<string, unknown>)['data'];
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return [];
+  const groups = (data as Record<string, unknown>)['groups'];
+  if (!Array.isArray(groups)) return [];
+
+  const byPool = new Map<string, QuotaPoolSnapshot>();
+  for (const rawGroup of groups) {
+    if (typeof rawGroup !== 'object' || rawGroup === null || Array.isArray(rawGroup)) continue;
+    const group = rawGroup as Record<string, unknown>;
+    const groupName = typeof group['name'] === 'string' ? group['name'] : '';
+    const buckets = group['buckets'];
+    if (!Array.isArray(buckets)) continue;
+    for (const rawBucket of buckets) {
+      if (typeof rawBucket !== 'object' || rawBucket === null || Array.isArray(rawBucket)) continue;
+      const bucket = rawBucket as Record<string, unknown>;
+      const bucketId = typeof bucket['id'] === 'string' ? bucket['id'] : '';
+      const windowKind = typeof bucket['window'] === 'string' ? bucket['window'] : '';
+      const frac = bucket['remaining_fraction'];
+      if (typeof frac !== 'number' || !Number.isFinite(frac)) continue;
+      const resetRaw = bucket['reset_time'];
+      const resetsAt = typeof resetRaw === 'string' && resetRaw.trim() !== '' ? Date.parse(resetRaw) : Number.NaN;
+      const win: QuotaWindow = {
+        remainingFraction: clampFraction(frac),
+        ...(Number.isFinite(resetsAt) ? { resetsAt } : {}),
+        windowMs: windowKind === '5h' ? DEFAULT_SHORT_WINDOW_MS : DEFAULT_LONG_WINDOW_MS,
+      };
+      const pool = poolIdFromAntigravityBucket(groupName, bucketId);
+      const existing = byPool.get(pool) ?? {
+        harness: HARNESS_ID,
+        pool,
+        status: 'ok' as const,
+        observedAt: now,
+        source: 'probe' as const,
+      };
+      if (windowKind === '5h') existing.shortWindow = win;
+      else existing.longWindow = win;
+      const minRem = Math.min(
+        existing.shortWindow?.remainingFraction ?? 1,
+        existing.longWindow?.remainingFraction ?? 1,
+      );
+      existing.status = minRem <= 0 ? 'exhausted' : minRem < 0.15 ? 'warning' : 'ok';
+      byPool.set(pool, existing);
+    }
+  }
+  return [...byPool.values()];
+}
+
+export async function probeAntigravityQuota(
+  signal?: AbortSignal,
+  env: Record<string, string | undefined> = process.env,
+): Promise<QuotaPoolSnapshot[]> {
+  if (signal?.aborted) return [];
+  const bin = resolveAntigravityBin(env);
+  try {
+    const { stdout } = await execFileAsync(bin, ['usage', '--json'], {
+      env: filterOwenloopEnv(env),
+      timeout: 10_000,
+      maxBuffer: 1_024 * 1_024,
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    return parseAntigravityUsageJson(stdout);
+  } catch (err) {
+    const e = err as { message?: unknown; stdout?: unknown; stderr?: unknown };
+    const combined = [e.message, e.stdout, e.stderr]
+      .filter((v): v is string => typeof v === 'string')
+      .join('\n');
+    if (typeof e.stdout === 'string') {
+      const parsedFromStdout = parseAntigravityUsageJson(e.stdout);
+      if (parsedFromStdout.length > 0) return parsedFromStdout;
+    }
+    if (AUTH_ERROR_RE.test(combined)) {
+      return [
+        {
+          harness: HARNESS_ID,
+          pool: 'default',
+          status: 'auth-error',
+          observedAt: Date.now(),
+          source: 'probe',
+          detail: 'antigravity authentication required',
+        },
+      ];
+    }
+    return [];
+  }
+}
+
+export const antigravityAdapter = {
+  ...createAcpAdapter({
+    id: HARNESS_ID,
+    resolveBin: resolveAntigravityBin,
+    spawnArgs: ['acp', '--stdio'],
+    nativeModes: NATIVE_MODES,
+    neutralPermissionModes: NEUTRAL_TO_MODE,
+    resolveSessionMode,
+    resolveGatePolicy,
+    effortConfigId: 'thought_level',
+    isOwnMcpToolCall: isAntigravityOwnMcpToolCall,
+    isResumeMiss: isAntigravityResumeMiss,
+    resumeCommand(ref: HarnessSessionRef): { command: string; args: string[] } {
+      return { command: resolveAntigravityBin(), args: ['--resume', ref.token] };
+    },
+  }),
+  quotaPoolForModel: antigravityQuotaPoolForModel,
+  probeQuota: probeAntigravityQuota,
+};
 
 register(antigravityAdapter);

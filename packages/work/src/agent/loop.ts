@@ -98,10 +98,17 @@ import {
 } from './brief.ts';
 import {
   resolveCapabilityCandidates,
-  selectCandidate,
   type CapabilityMatch,
   type Roster,
+  type RosterCandidate,
 } from './capability-model.ts';
+import {
+  isQuotaOrRateLimitError,
+  selectCandidateWithQuota,
+  type CandidateSelectionConfig,
+  type QuotaCacheFile,
+  type QuotaPoolSnapshot,
+} from '../harness/quota.ts';
 import type { MergedRoster } from '../settings/roster.ts';
 
 /** Discriminated result of one worker life; the role maps these to exit codes. */
@@ -274,6 +281,23 @@ export interface AgentRunLoopOptions {
   /** Recovery-only adapter cleanup bound. Test seam; production defaults to 5s. */
   recoveryStopGraceMs?: number;
   /**
+   * Maximum same-session nudges when a clean turn ends without submitting to the
+   * hub (`no-submit`). Defaults to 0 in the pure loop so unit tests stay explicit;
+   * `agent-run` defaults to 1 so a worker that produced a final answer but forgot
+   * to invoke `submit` recovers in the same session instead of cold-replaying.
+   */
+  noSubmitNudges?: number;
+  /** Opt-in machine-local candidate selection policy (defaults to `first-available`). */
+  candidateSelection?: CandidateSelectionConfig;
+  /** Read local quota cache for candidate selection; omitted falls back to empty cache. */
+  readQuotaCache?: () => QuotaCacheFile;
+  /** Map a roster candidate to its adapter quota pool id (default `'default'`). */
+  poolForCandidate?: (candidate: RosterCandidate) => string;
+  /** Persist a live `rate_limit` telemetry snapshot into the local quota cache. */
+  recordQuotaEvent?: (snapshot: QuotaPoolSnapshot) => void;
+  /** Record a rate-limit / quota exhaustion cooldown for `(harness, pool)`. */
+  recordQuotaCooldown?: (harness: string, pool: string, detail: string) => void;
+  /**
    * Lease construction seam for lifecycle-order tests. Production always uses
    * the shared lease loop; callers need not provide this.
    */
@@ -382,6 +406,7 @@ export type OrderRouting =
       harness: string;
       model: string;
       effort: string;
+      selectionReason?: string;
     }
   | {
       kind: 'refused';
@@ -402,11 +427,20 @@ export type OrderRouting =
  * abstract rung with no meaning left, and reading it as a model id would put a
  * literal `strong` on the wire to a vendor.
  */
+export interface OrderRoutingSelectionOptions {
+  config?: CandidateSelectionConfig;
+  cache?: QuotaCacheFile;
+  poolForCandidate?: (candidate: RosterCandidate) => string;
+  now?: number;
+  preferredHarness?: string;
+}
+
 export function resolveOrderRouting(
   packet: OrderPacket,
   resolveCrewRosters: CrewRosterResolver,
   stepHarness: string | undefined,
   isAvailable: (harnessId: string) => boolean,
+  selection?: OrderRoutingSelectionOptions,
 ): OrderRouting {
   const capabilities = packet.capabilities ?? [];
   if (capabilities.length === 0) return { kind: 'unrouted' };
@@ -456,7 +490,17 @@ export function resolveOrderRouting(
     }
     const candidates = resolveCapabilityCandidates(candidateRows as Roster, capabilities);
     if (candidates === undefined) continue;
-    const outcome = selectCandidate(candidates.candidates, stepHarness, isAvailable);
+    const decision = selectCandidateWithQuota({
+      candidates: candidates.candidates,
+      stepHarness,
+      isAvailable,
+      ...(selection?.poolForCandidate !== undefined ? { poolForCandidate: selection.poolForCandidate } : {}),
+      ...(selection?.cache !== undefined ? { cache: selection.cache } : {}),
+      ...(selection?.config !== undefined ? { config: selection.config } : {}),
+      ...(selection?.now !== undefined ? { now: selection.now } : {}),
+      ...(selection?.preferredHarness !== undefined ? { preferredHarness: selection.preferredHarness } : {}),
+    });
+    const outcome = decision.outcome;
     if (outcome.kind === 'selected') {
       return {
         kind: 'resolved',
@@ -465,6 +509,7 @@ export function resolveOrderRouting(
         harness: outcome.candidate.harness,
         model: outcome.candidate.model,
         effort: outcome.candidate.effort,
+        ...(decision.policy !== 'first-available' ? { selectionReason: decision.reason } : {}),
       };
     }
     if (outcome.kind === 'harness-policy' && firstHarnessPolicy === undefined) {
@@ -533,6 +578,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
   let adapter: HarnessAdapter | undefined;
   let sessionRef: HarnessSessionRef | undefined;
   let adapterId = '';
+  let selectedPool = 'default';
   let stepName = '';
   /** `OrderPacket.key`, set beside `stepName` when the packet arrives. Typed
    *  `undefined`-until-known rather than defaulted to `''`, because `''` is the
@@ -847,9 +893,27 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       case 'turn_ended':
         opts.err(`owenloop work agent-run: turn ended for ${order} (telemetry — the hub decides the outcome)`);
         return;
+      case 'rate_limit':
+        if (adapterId !== '' && opts.recordQuotaEvent !== undefined) {
+          opts.recordQuotaEvent({
+            harness: adapterId,
+            pool: e.pool,
+            status: e.status,
+            ...(e.shortWindow !== undefined ? { shortWindow: e.shortWindow } : {}),
+            ...(e.longWindow !== undefined ? { longWindow: e.longWindow } : {}),
+            observedAt: opts.now(),
+            source: 'live-event',
+            ...(e.cooldownUntil !== undefined ? { cooldownUntil: e.cooldownUntil } : {}),
+            ...(e.detail !== undefined ? { detail: e.detail } : {}),
+          });
+        }
+        return;
       case 'exited':
 		if (recovery !== undefined) return;
 		rememberHarnessFailure(e.error);
+		if (e.error !== undefined && adapterId !== '' && isQuotaOrRateLimitError(e.error)) {
+		  opts.recordQuotaCooldown?.(adapterId, selectedPool, e.error);
+		}
 	if (e.error === undefined && e.exitCode !== null && e.exitCode !== 0) {
 	  rememberHarnessFailure(`harness exited with code ${String(e.exitCode)}`);
 	}
@@ -1056,7 +1120,40 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     const step: NormalizedStepSpec = material;
 
     // ---- ROUTING: select a roster candidate before resolving an adapter ----
-    const routing = resolveOrderRouting(packet, opts.resolveCrewRosters, step.harness, opts.harnessAvailable);
+    const hasRejectionFeedback = packet.owes.some((owed) => (owed.reasons?.length ?? 0) > 0);
+    const priorCandidate =
+      hasRejectionFeedback && opts.candidateSelection?.policy !== undefined && opts.candidateSelection.policy !== 'first-available'
+        ? opts.latestSession?.({ workflow, step: packet.step, key: packet.key }) ?? null
+        : null;
+    const priorForStickiness =
+      priorCandidate !== null &&
+      priorCandidate.status !== 'dead' &&
+      priorCandidate.token !== '' &&
+      priorCandidate.cwd === recordCwd
+        ? priorCandidate
+        : null;
+    const routing = resolveOrderRouting(
+      packet,
+      opts.resolveCrewRosters,
+      step.harness,
+      opts.harnessAvailable,
+      opts.candidateSelection !== undefined
+        ? {
+            config: opts.candidateSelection,
+            ...(opts.readQuotaCache !== undefined ? { cache: opts.readQuotaCache() } : {}),
+            ...(opts.poolForCandidate !== undefined ? { poolForCandidate: opts.poolForCandidate } : {}),
+            now: opts.now(),
+            ...(priorForStickiness !== null ? { preferredHarness: priorForStickiness.harness } : {}),
+          }
+        : undefined,
+    );
+    if (routing.kind === 'resolved' && routing.selectionReason !== undefined) {
+      opts.err(`owenloop work agent-run: ${routing.selectionReason}`);
+    }
+    selectedPool =
+      routing.kind === 'resolved'
+        ? (opts.poolForCandidate?.({ harness: routing.harness, model: routing.model, effort: routing.effort }) ?? 'default')
+        : 'default';
     await reportResolution(routing);
     if (routing.kind === 'refused') {
       if (routing.reason === 'harness-policy') {
@@ -1796,11 +1893,30 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     const activeLease = leasePromise;
     const signal = nativeAdmissionAbort.signal;
     const resumeMessage = 'The provider connection dropped. Use get_order to confirm the current assignment, then continue in this session. Preserve completed work and avoid repeating any completed action.';
+    const noSubmitNudgeMessage = 'Your previous turn ended without submitting the owed artifact(s) to the hub. Do not repeat completed work; call the `submit` MCP tool now with your final artifact (or call `ask` if you are blocked).';
+    const maxNoSubmitNudges = Math.max(0, Math.floor(opts.noSubmitNudges ?? 0));
+    let noSubmitNudgesUsed = 0;
 
     async function continueSession(resume: PreparedStreamContinuation): Promise<TurnResult> {
       try {
 	signal.throwIfAborted();
 	await resume(resumeMessage, onEvent);
+	markDelivered();
+	return { t: 'turn' };
+      } catch (failure) {
+	return { t: 'turn', failure };
+      }
+    }
+
+    async function nudgeNoSubmit(ref: HarnessSessionRef): Promise<TurnResult> {
+      try {
+	record('active');
+      } catch (persistenceFailure) {
+	return { t: 'turn', persistenceFailure };
+      }
+      try {
+	signal.throwIfAborted();
+	await active.deliver(ref, noSubmitNudgeMessage, deliverArgs, onEvent);
 	markDelivered();
 	return { t: 'turn' };
       } catch (failure) {
@@ -1835,20 +1951,41 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	`owenloop work agent-run: durable active-session persistence failed before provider delivery for ${order}: ` +
 	`${errMsg(raced.persistenceFailure)} — releasing`,
 	);
+	await teardown();
 	return releaseWith('session-store-failed', 'session-store-failed');
       }
 
       // TURN END — NOT task end. Log the failure shape for humans, then confirm.
       if (raced.failure !== undefined) {
-	rememberHarnessFailure(errMsg(raced.failure));
+	const failureMessage = errMsg(raced.failure);
+	rememberHarnessFailure(failureMessage);
+	if (adapterId !== '' && isQuotaOrRateLimitError(failureMessage)) {
+	  opts.recordQuotaCooldown?.(adapterId, selectedPool, failureMessage);
+	}
 	const why = isResumeUnavailable(raced.failure)
-	  ? `the harness could not resume the session (${errMsg(raced.failure)})`
-	  : errMsg(raced.failure);
+	  ? `the harness could not resume the session (${failureMessage})`
+	  : failureMessage;
 	opts.err(`owenloop work agent-run: the turn failed (${why}) — confirming with the hub before deciding anything`);
       }
       record('turn-ended');
 
       confirmed = await confirmWhileHeld(activeLease);
+      if (
+	confirmed.t === 'confirm' &&
+	confirmed.v === 'no-submit' &&
+	raced.failure === undefined &&
+	noSubmitNudgesUsed < maxNoSubmitNudges &&
+	sessionRef !== undefined &&
+	active.resumeTier !== 'replay' &&
+	!signal.aborted
+      ) {
+	noSubmitNudgesUsed += 1;
+	opts.err(
+	  `owenloop work agent-run: turn ended without submitting ${order} — sending same-session submit nudge (${noSubmitNudgesUsed}/${maxNoSubmitNudges})`,
+	);
+	turnDone = nudgeNoSubmit(sessionRef);
+	continue;
+      }
       if (confirmed.t === 'confirm' && confirmed.v === 'no-submit'
 	&& raced.failure instanceof HarnessStreamDisconnectedError
 	&& deliverArgs.streamRecoverySignal !== undefined && sessionRef !== undefined

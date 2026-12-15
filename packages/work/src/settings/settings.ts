@@ -16,6 +16,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { owenloopConfigDir } from '../../../../src/config-dir.ts';
 import { type Roster, validateRoster } from '../agent/capability-model.ts';
+import type { CandidateSelectionConfig } from '../harness/quota.ts';
 
 /**
  * The settings surface — every knob optional, a missing file loading as `{}`.
@@ -168,6 +169,16 @@ export interface Settings {
    * replace individual capability rows above this layer.
    */
   roster?: Roster;
+  /**
+   * Opt-in machine-local candidate selection policy (`first-available` default,
+   * `quota-fallback`, or `quota-balanced`) and quota threshold knobs.
+   */
+  candidateSelection?: CandidateSelectionConfig;
+  /**
+   * Maximum same-session nudges when a clean agent turn finishes without calling
+   * `submit`. Non-negative integer; defaults to 1 in `agent-run` (`0` disables).
+   */
+  noSubmitNudges?: number;
 }
 
 /** The known settings keys, in the order `owenloop work settings` prints them. */
@@ -190,6 +201,8 @@ export const KNOWN_SETTINGS_KEYS = [
   'workRepo',
   'allowedWorkdirRoots',
   'roster',
+  'candidateSelection',
+  'noSubmitNudges',
 ] as const;
 
 /**
@@ -352,6 +365,103 @@ export function validateSettings(raw: unknown, path: string): ValidatedSettings 
       validateRoster(v as Record<string, unknown>, 'roster');
     } catch (e) {
       throw new Error(`invalid settings file at ${path}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  if ('noSubmitNudges' in obj) {
+    const v = obj['noSubmitNudges'];
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+      throw bad('noSubmitNudges', 'a non-negative integer', v);
+    }
+  }
+  if ('candidateSelection' in obj) {
+    const v = obj['candidateSelection'];
+    if (typeof v !== 'object' || v === null || Array.isArray(v)) {
+      throw bad('candidateSelection', 'a JSON object', v);
+    }
+    const cs = v as Record<string, unknown>;
+    const allowedCsKeys = new Set([
+      'policy',
+      'min5hRemaining',
+      'minWeeklyRemaining',
+      'hysteresis',
+      'staleAfterMs',
+      'probeIntervalMs',
+      'cooldownMs',
+      'pools',
+    ]);
+    for (const k of Object.keys(cs)) {
+      if (!allowedCsKeys.has(k)) {
+        throw bad(`candidateSelection.${k}`, 'a recognized candidateSelection key', cs[k]);
+      }
+    }
+    if ('policy' in cs) {
+      const p = cs['policy'];
+      if (p !== 'first-available' && p !== 'quota-fallback' && p !== 'quota-balanced') {
+        throw bad('candidateSelection.policy', "'first-available', 'quota-fallback', or 'quota-balanced'", p);
+      }
+    }
+    for (const fracKey of ['min5hRemaining', 'minWeeklyRemaining', 'hysteresis'] as const) {
+      if (fracKey in cs) {
+        const fv = cs[fracKey];
+        if (typeof fv !== 'number' || !Number.isFinite(fv) || fv < 0 || fv > 1) {
+          throw bad(`candidateSelection.${fracKey}`, 'a number between 0 and 1', fv);
+        }
+      }
+    }
+    for (const posIntKey of ['staleAfterMs', 'cooldownMs'] as const) {
+      if (posIntKey in cs) {
+        const iv = cs[posIntKey];
+        if (typeof iv !== 'number' || !Number.isInteger(iv) || iv <= 0) {
+          throw bad(`candidateSelection.${posIntKey}`, 'a positive integer', iv);
+        }
+      }
+    }
+    if ('probeIntervalMs' in cs) {
+      const iv = cs['probeIntervalMs'];
+      if (typeof iv !== 'number' || !Number.isInteger(iv) || iv < 0) {
+        throw bad('candidateSelection.probeIntervalMs', 'a non-negative integer', iv);
+      }
+    }
+    if ('pools' in cs) {
+      const pools = cs['pools'];
+      if (typeof pools !== 'object' || pools === null || Array.isArray(pools)) {
+        throw bad('candidateSelection.pools', 'a JSON object mapping pool keys to override objects', pools);
+      }
+      const allowedPoolKeys = new Set(['min5hRemaining', 'minWeeklyRemaining', 'priority', 'weight']);
+      for (const [poolKey, entry] of Object.entries(pools as Record<string, unknown>)) {
+        if (poolKey.trim() === '' || poolKey === '__proto__' || poolKey === 'constructor' || poolKey === 'prototype') {
+          throw bad(`candidateSelection.pools[${JSON.stringify(poolKey)}]`, 'a valid pool key', poolKey);
+        }
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+          throw bad(`candidateSelection.pools.${poolKey}`, 'a JSON object', entry);
+        }
+        const entryObj = entry as Record<string, unknown>;
+        for (const ek of Object.keys(entryObj)) {
+          if (!allowedPoolKeys.has(ek)) {
+            throw bad(`candidateSelection.pools.${poolKey}.${ek}`, 'a recognized pool policy key', entryObj[ek]);
+          }
+        }
+        for (const fracKey of ['min5hRemaining', 'minWeeklyRemaining'] as const) {
+          if (fracKey in entryObj) {
+            const fv = entryObj[fracKey];
+            if (typeof fv !== 'number' || !Number.isFinite(fv) || fv < 0 || fv > 1) {
+              throw bad(`candidateSelection.pools.${poolKey}.${fracKey}`, 'a number between 0 and 1', fv);
+            }
+          }
+        }
+        if ('priority' in entryObj) {
+          const pv = entryObj['priority'];
+          if (typeof pv !== 'number' || !Number.isFinite(pv)) {
+            throw bad(`candidateSelection.pools.${poolKey}.priority`, 'a finite number', pv);
+          }
+        }
+        if ('weight' in entryObj) {
+          const wv = entryObj['weight'];
+          if (typeof wv !== 'number' || !Number.isFinite(wv) || wv <= 0) {
+            throw bad(`candidateSelection.pools.${poolKey}.weight`, 'a positive number', wv);
+          }
+        }
+      }
     }
   }
   // RETIRED, BUT ONLY A WARNING. The difference is what happens if the key is

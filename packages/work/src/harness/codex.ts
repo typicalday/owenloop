@@ -76,6 +76,14 @@ import type {
   StepPermissions,
 } from './contract.ts';
 import type { LintFinding } from './types.ts';
+import {
+  clampFraction,
+  DEFAULT_LONG_WINDOW_MS,
+  DEFAULT_SHORT_WINDOW_MS,
+  type QuotaPoolSnapshot,
+  type QuotaPoolStatus,
+  type QuotaWindow,
+} from './quota.ts';
 import { register } from './registry.ts';
 import { isCommandInstalled } from './executable.ts';
 import { normalizeStepPermissions, validateHarnessOptions } from './permissions.ts';
@@ -663,6 +671,164 @@ export function readFinalAssistantResponse(method: string, params: unknown): str
   return text === undefined || text === '' ? undefined : text;
 }
 
+function parseCodexRateLimitWindow(raw: unknown, defaultWindowMs: number): QuotaWindow | undefined {
+  const w = asMap(raw);
+  const used = w['usedPercent'];
+  if (typeof used !== 'number' || !Number.isFinite(used)) return undefined;
+  const resetsRaw = w['resetsAt'];
+  const resetsAt =
+    typeof resetsRaw === 'number' && Number.isFinite(resetsRaw)
+      ? resetsRaw < 1_000_000_000_000
+        ? resetsRaw * 1_000
+        : resetsRaw
+      : undefined;
+  const minsRaw = w['windowDurationMins'];
+  const windowMs =
+    typeof minsRaw === 'number' && Number.isFinite(minsRaw) && minsRaw > 0
+      ? minsRaw * 60_000
+      : defaultWindowMs;
+  return {
+    remainingFraction: clampFraction(1 - used / 100),
+    ...(resetsAt !== undefined ? { resetsAt } : {}),
+    windowMs,
+  };
+}
+
+function codexSnapshotFromBucket(
+  bucketRaw: unknown,
+  fallbackPool: string,
+  ordinaryUsageAllowed: boolean | undefined,
+  source: 'probe' | 'live-event',
+  now: number,
+): QuotaPoolSnapshot | undefined {
+  const b = asMap(bucketRaw);
+  const shortWindow = parseCodexRateLimitWindow(b['primary'], DEFAULT_SHORT_WINDOW_MS);
+  const longWindow = parseCodexRateLimitWindow(b['secondary'], DEFAULT_LONG_WINDOW_MS);
+  if (shortWindow === undefined && longWindow === undefined && ordinaryUsageAllowed === undefined) {
+    return undefined;
+  }
+  const pool = str(b['limitId']) ?? fallbackPool;
+  const reachedType = str(b['rateLimitReachedType']);
+  const spendReached = b['spendControlReached'] === true;
+  const minRem = Math.min(shortWindow?.remainingFraction ?? 1, longWindow?.remainingFraction ?? 1);
+  let status: QuotaPoolStatus = 'ok';
+  if (ordinaryUsageAllowed === false || reachedType !== undefined || spendReached || minRem <= 0) {
+    status = 'exhausted';
+  } else if (minRem < 0.15) {
+    status = 'warning';
+  }
+  let cooldownUntil: number | undefined;
+  if (status === 'exhausted') {
+    const exhaustedResets: number[] = [];
+    if (longWindow !== undefined && longWindow.remainingFraction <= 0 && longWindow.resetsAt !== undefined) {
+      exhaustedResets.push(longWindow.resetsAt);
+    }
+    if (shortWindow !== undefined && shortWindow.remainingFraction <= 0 && shortWindow.resetsAt !== undefined) {
+      exhaustedResets.push(shortWindow.resetsAt);
+    }
+    cooldownUntil =
+      exhaustedResets.length > 0
+        ? Math.max(...exhaustedResets)
+        : (shortWindow?.resetsAt ?? longWindow?.resetsAt);
+  }
+  return {
+    harness: HARNESS_ID,
+    pool,
+    status,
+    ...(shortWindow !== undefined ? { shortWindow } : {}),
+    ...(longWindow !== undefined ? { longWindow } : {}),
+    observedAt: now,
+    source,
+    ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
+    ...(reachedType !== undefined ? { detail: reachedType } : {}),
+  };
+}
+
+/** Parse Codex `account/rateLimits/read` or `account/rateLimits/updated` payloads. */
+export function parseCodexRateLimits(
+  raw: unknown,
+  source: 'probe' | 'live-event',
+  now = Date.now(),
+): QuotaPoolSnapshot[] {
+  const root = asMap(raw);
+  const allowed = typeof root['ordinaryUsageAllowed'] === 'boolean' ? root['ordinaryUsageAllowed'] : undefined;
+  const results: QuotaPoolSnapshot[] = [];
+  const byId = root['rateLimitsByLimitId'];
+  if (isPlainMap(byId)) {
+    for (const [limitId, bucket] of Object.entries(byId)) {
+      const snap = codexSnapshotFromBucket(bucket, limitId, allowed, source, now);
+      if (snap !== undefined) results.push(snap);
+    }
+  }
+  if (results.length === 0 && root['rateLimits'] !== undefined) {
+    const snap = codexSnapshotFromBucket(root['rateLimits'], 'codex', allowed, source, now);
+    if (snap !== undefined) results.push(snap);
+  }
+  return results;
+}
+
+export function codexQuotaPoolForModel(_model: string): string {
+  return 'codex';
+}
+
+export async function probeCodexQuota(
+  signal?: AbortSignal,
+  env: Record<string, string | undefined> = process.env,
+): Promise<QuotaPoolSnapshot[]> {
+  if (signal?.aborted) return [];
+  const bin = env['OWENLOOP_CODEX_BIN'] && env['OWENLOOP_CODEX_BIN'] !== '' ? env['OWENLOOP_CODEX_BIN'] : 'codex';
+  let client: StdioRpcClient | undefined;
+  try {
+    client = startStdioRpc({
+      command: bin,
+      args: [...APP_SERVER_ARGS],
+      cwd: process.cwd(),
+      env: filterOwenloopEnv(env),
+      onNotification: () => {},
+      onServerRequest: async () => ({}),
+      onStderr: () => {},
+      onExit: () => {},
+    });
+    const onAbort = () => {
+      void client?.dispose();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      await client.request(
+        'initialize',
+        { clientInfo: CLIENT_INFO, capabilities: {} },
+        Math.min(SETUP_TIMEOUT_MS, 8_000),
+      );
+      client.notify('initialized', {});
+      const resp = await client.request(
+        'account/rateLimits/read',
+        { excludeResetCreditDetails: true },
+        Math.min(SETUP_TIMEOUT_MS, 8_000),
+      );
+      return parseCodexRateLimits(resp, 'probe');
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+  } catch (err) {
+    const msg = describe(err);
+    if (/401|unauthoriz|token_expired|not logged in|sign in/i.test(msg)) {
+      return [
+        {
+          harness: HARNESS_ID,
+          pool: 'codex',
+          status: 'auth-error',
+          observedAt: Date.now(),
+          source: 'probe',
+          detail: 'codex authentication token expired or unauthorized',
+        },
+      ];
+    }
+    return [];
+  } finally {
+    await client?.dispose();
+  }
+}
+
 /**
  * Map one server→client notification to an `AgentEvent`.
  *
@@ -727,6 +893,21 @@ export function mapNotification(method: string, params: unknown): AgentEvent | u
       return {
         kind: 'progress',
         text: cap(`MCP server '${name}' status ${status}${err === undefined ? '' : `: ${err}`}`),
+      };
+    }
+
+    case 'account/rateLimits/updated': {
+      const snaps = parseCodexRateLimits(p, 'live-event');
+      const snap = snaps.find((s) => s.pool === 'codex') ?? snaps[0];
+      if (snap === undefined) return undefined;
+      return {
+        kind: 'rate_limit',
+        pool: snap.pool,
+        status: snap.status,
+        ...(snap.shortWindow !== undefined ? { shortWindow: snap.shortWindow } : {}),
+        ...(snap.longWindow !== undefined ? { longWindow: snap.longWindow } : {}),
+        ...(snap.cooldownUntil !== undefined ? { cooldownUntil: snap.cooldownUntil } : {}),
+        ...(snap.detail !== undefined ? { detail: snap.detail } : {}),
       };
     }
 
@@ -1704,6 +1885,9 @@ export const codexAdapter: HarnessAdapter = {
     SESSIONS.delete(ref.token);
     await teardownSession(ref.token, session);
   },
+
+  quotaPoolForModel: codexQuotaPoolForModel,
+  probeQuota: probeCodexQuota,
 };
 
 // Adapters self-register at IMPORT time; whoever imports this module is what

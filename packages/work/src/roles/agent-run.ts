@@ -100,6 +100,13 @@ import { resolveBearer } from '../credentials/resolve.ts';
 import { loadSettings } from '../settings/settings.ts';
 import { effectiveRosterLayers, mergeRosterLayers, type MergedRoster } from '../settings/roster.ts';
 import { adapterFor, defaultHarnessId, registeredHarnessIds } from '../harness/registry.ts';
+import {
+  mergeQuotaSnapshots,
+  quotaCachePath,
+  readQuotaCache,
+  recordPoolCooldown,
+  resolveCandidateSelectionConfig,
+} from '../harness/quota.ts';
 import { parseHarnessCarrier } from '../bundle/fetch.ts';
 import { normalizeStepPermissions, validateHarnessOptions } from '../harness/permissions.ts';
 import {
@@ -635,6 +642,16 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     }
   }
 
+  const qCachePath = (() => {
+    try {
+      return quotaCachePath(env);
+    } catch {
+      return undefined;
+    }
+  })();
+  const candidateSelection = settings.candidateSelection;
+  const resolvedCandidateSelection = resolveCandidateSelectionConfig(candidateSelection);
+
   const loop = createAgentRunLoop({
     hub: client,
     workflow: target.workflow,
@@ -664,6 +681,34 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
       const adapter = adapterFor(id);
       return adapter !== undefined && (adapter.installed === undefined || adapter.installed(workerEnv));
     },
+    ...(candidateSelection !== undefined ? { candidateSelection } : {}),
+    ...(qCachePath !== undefined ? { readQuotaCache: () => readQuotaCache(qCachePath) } : {}),
+    poolForCandidate: (candidate) => adapterFor(candidate.harness)?.quotaPoolForModel?.(candidate.model) ?? 'default',
+    ...(qCachePath !== undefined
+      ? {
+          recordQuotaEvent: (snapshot) => {
+            try {
+              mergeQuotaSnapshots(qCachePath, [snapshot]);
+            } catch {
+              // Advisory cache write must never disrupt a running turn.
+            }
+          },
+          recordQuotaCooldown: (harness, pool, detail) => {
+            try {
+              recordPoolCooldown(
+                qCachePath,
+                harness,
+                pool,
+                Date.now() + resolvedCandidateSelection.cooldownMs,
+                detail,
+              );
+            } catch {
+              // Fail open on cache write failures.
+            }
+          },
+        }
+      : {}),
+    noSubmitNudges: settings.noSubmitNudges ?? 1,
     consumedVerifier,
     ...(observeNativeOrder !== undefined ? { observeNativeOrder } : {}),
     appendSession: writeSession,

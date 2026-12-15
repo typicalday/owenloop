@@ -256,7 +256,17 @@ import { discoverCrewRosterFiles, crewRosterPath, effectiveRosterLayers, explain
 import { readHubRosterCache, syncHubRosterCache } from '../packages/work/src/settings/hub-roster-cache.ts';
 import type { HubClient } from '../packages/work/src/hub/client.ts';
 import type { GetRostersResponse, WhoamiResponse } from '../packages/work/src/hub/types.ts';
-import { adapterFor } from '../packages/work/src/harness/registry.ts';
+import { adapterFor, registeredAdapters } from '../packages/work/src/harness/registry.ts';
+import {
+  formatSnapshotSummary,
+  probeInstalledQuotas,
+  quotaCachePath,
+  readQuotaCache,
+  resolveCandidateSelectionConfig,
+  resolvePoolQuotaPolicy,
+  selectCandidateWithQuota,
+  type QuotaCacheFile,
+} from '../packages/work/src/harness/quota.ts';
 import '../packages/work/src/harnesses.ts';
 import { owenloopConfigDir } from './config-dir.ts';
 import { owenloopSettingsPath, readOwenloopSettingsRaw, writeOwenloopDefaultAccount, writeOwenloopHubOrigin } from './work-settings.ts';
@@ -434,6 +444,8 @@ const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   'shallow',
   'now',
   'all',
+  'refresh',
+  'json',
   'open',
   'terminal',
   'recursive',
@@ -2138,6 +2150,7 @@ ${' '.repeat(41)}and escalations. Unrelated to the local \`show\`, which reads r
   setup [--hub <url>] [--new-agent <name> | --replace-agent <name>] [--crews <a,b>] [--scopes <a,b>] [--reuse-ssh-key <path>]   converge this machine's install: human login, agent credential, signing keys, owenloop settings, plugins (idempotent)
   setup --antigravity-only [--hub <url>]   configure the Antigravity plugin with existing Owenloop credentials
   doctor [--hub <url>]                    check this machine's owenloop install and report each piece (read-only)
+  quota [--refresh] [--json]              inspect or refresh local harness quota snapshots and candidateSelection policy
   roster show [crew] [--resolve <capability>]…  print the offline four-layer roster cascade, provenance, and optional resolution preview
     roster org [--hub <url>]              read the live hub org-global and per-crew rosters (human credential)
     roster org put <capability> --candidate <harness>:<model>:<effort> [--crew <name>] [--hub <url>]
@@ -2258,6 +2271,7 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['crew', cmdOpts('hub', 'kind', 'owner')],
   ['setup', cmdOpts('hub', 'new-agent', 'replace-agent', 'crews', 'scopes', 'reuse-ssh-key', 'antigravity-only')],
   ['doctor', cmdOpts('hub')],
+  ['quota', cmdOpts('refresh', 'json')],
   ['roster', cmdOpts('hub', 'crew', 'candidate', 'display-name', 'model', 'as', 'resolve')],
   ['enrollments', cmdOpts('hub')],
   ['mcp', cmdOpts('hub')],
@@ -2581,6 +2595,77 @@ function validateHarnessModelsSuccess(body: unknown): { harnesses: Array<{ harne
   };
 }
 
+/** Inspect or refresh machine-local harness quota snapshots. */
+async function dispatchQuota(io: CliIO, args: Args): Promise<number> {
+  if (args.positionals.length > 1) {
+    throw new CliError('usage: owenloop quota [--refresh] [--json]');
+  }
+  const refresh = flag(args, 'refresh');
+  const asJson = flag(args, 'json');
+  const settings = loadSettings(io.env);
+  const cs = resolveCandidateSelectionConfig(settings.candidateSelection);
+  const path = quotaCachePath(io.env);
+  let cache = readQuotaCache(path);
+  const isEmpty = Object.keys(cache.pools).length === 0;
+  if (refresh || isEmpty) {
+    const probed = await probeInstalledQuotas(registeredAdapters(), {
+      env: io.env,
+      cachePath: path,
+      onError: (harnessId, err) => {
+        if (!asJson) {
+          io.err(`warning: quota probe for '${harnessId}' failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      },
+    });
+    cache = probed.cache;
+  }
+  const now = Date.now();
+
+  const entries = Object.values(cache.pools).sort((a, b) =>
+    `${a.harness}::${a.pool}`.localeCompare(`${b.harness}::${b.pool}`),
+  );
+
+  if (asJson) {
+    io.out(JSON.stringify({
+      ok: true,
+      cachePath: path,
+      candidateSelection: cs,
+      pools: entries,
+    }, null, 2));
+    return 0;
+  }
+
+  io.out(`candidateSelection.policy: ${cs.policy} (min5h=${Math.round(cs.min5hRemaining * 100)}%, minWeekly=${Math.round(cs.minWeeklyRemaining * 100)}%, hysteresis=${cs.hysteresis})`);
+  io.out(`cache: ${path}`);
+  if (entries.length === 0) {
+    io.out('no quota snapshots cached (run with --refresh to probe installed harnesses, or run a turn for passive capture)');
+    return 0;
+  }
+  for (const snap of entries) {
+    const weekly =
+      snap.longWindow !== undefined
+        ? `${Math.round(snap.longWindow.remainingFraction * 100)}%${snap.longWindow.resetsAt !== undefined ? ` (resets ${new Date(snap.longWindow.resetsAt).toISOString()})` : ''}`
+        : '-';
+    const fiveHour =
+      snap.shortWindow !== undefined
+        ? `${Math.round(snap.shortWindow.remainingFraction * 100)}%${snap.shortWindow.resetsAt !== undefined ? ` (resets ${new Date(snap.shortWindow.resetsAt).toISOString()})` : ''}`
+        : '-';
+    const ageSec = Math.max(0, Math.round((now - snap.observedAt) / 1_000));
+    const staleTag = now - snap.observedAt > cs.staleAfterMs ? ' [stale]' : '';
+    const detail = snap.detail !== undefined ? ` — ${snap.detail}` : '';
+    const pp = resolvePoolQuotaPolicy(cs, snap.harness, snap.pool);
+    const ruleParts: string[] = [];
+    if (pp.hasOverride) {
+      if (pp.priority !== undefined) ruleParts.push(`priority=${pp.priority}`);
+      ruleParts.push(`floors=${Math.round(pp.minWeeklyRemaining * 100)}%w/${Math.round(pp.min5hRemaining * 100)}%5h`);
+      if (pp.weight !== 1) ruleParts.push(`weight=${pp.weight}`);
+    }
+    const ruleTag = ruleParts.length > 0 ? ` [${ruleParts.join(', ')}]` : '';
+    io.out(`  ${snap.harness}/${snap.pool}: status=${snap.status} weekly=${weekly} 5h=${fiveHour} source=${snap.source} age=${ageSec}s${staleTag}${ruleTag}${detail}`);
+  }
+  return 0;
+}
+
 /** `roster` uses the same authenticated REST ladders as `routing`; show stays
  * fully offline so it reports exactly what an agent-run child would route. */
 async function dispatchRoster(io: CliIO, args: Args): Promise<number> {
@@ -2648,6 +2733,15 @@ async function dispatchRoster(io: CliIO, args: Args): Promise<number> {
       for (const [capability, entry] of Object.entries(merged)) {
 	rosterView[capability] = entry.candidates;
       }
+      const csConfig = resolveCandidateSelectionConfig(settings.candidateSelection);
+      let quotaCache: QuotaCacheFile | undefined;
+      if (csConfig.policy !== 'first-available') {
+	try {
+	  quotaCache = readQuotaCache(quotaCachePath(io.env));
+	} catch {
+	  quotaCache = undefined;
+	}
+      }
       io.out('resolution:');
       for (const cap of resolveCaps) {
 	const resolved = resolveCapabilityCandidates(rosterView as Roster, [cap]);
@@ -2657,17 +2751,63 @@ async function dispatchRoster(io: CliIO, args: Args): Promise<number> {
 	}
 	const entry = merged[resolved.capability]!;
 	io.out(`  ${cap}: matched '${resolved.capability}' (${resolved.match}) from ${entry.source}`);
-	let selected = false;
-	for (const [index, candidate] of resolved.candidates.entries()) {
-	  const adapter = adapterFor(candidate.harness);
-	  const installed = adapter !== undefined && (adapter.installed === undefined || adapter.installed(io.env));
-	  const status = adapter === undefined ? 'unknown harness' : installed ? 'installed' : 'not installed';
-	  const marker = !selected && installed ? ' ← selected' : '';
-	  if (!selected && installed) selected = true;
-	  io.out(`    [${index}] harness=${candidate.harness} model=${candidate.model} effort=${candidate.effort} (${status})${marker}`);
-	}
-	if (!selected) {
-	  io.out(`    (no installed harness available for '${resolved.capability}')`);
+	if (csConfig.policy === 'first-available') {
+	  let selected = false;
+	  for (const [index, candidate] of resolved.candidates.entries()) {
+	    const adapter = adapterFor(candidate.harness);
+	    const installed = adapter !== undefined && (adapter.installed === undefined || adapter.installed(io.env));
+	    const status = adapter === undefined ? 'unknown harness' : installed ? 'installed' : 'not installed';
+	    const marker = !selected && installed ? ' ← selected' : '';
+	    if (!selected && installed) selected = true;
+	    io.out(`    [${index}] harness=${candidate.harness} model=${candidate.model} effort=${candidate.effort} (${status})${marker}`);
+	  }
+	  if (!selected) {
+	    io.out(`    (no installed harness available for '${resolved.capability}')`);
+	  }
+	} else {
+	  const decision = selectCandidateWithQuota({
+	    candidates: resolved.candidates,
+	    stepHarness: undefined,
+	    isAvailable: (id) => {
+	      const adapter = adapterFor(id);
+	      return adapter !== undefined && (adapter.installed === undefined || adapter.installed(io.env));
+	    },
+	    poolForCandidate: (c) => adapterFor(c.harness)?.quotaPoolForModel?.(c.model) ?? 'default',
+	    ...(quotaCache !== undefined ? { cache: quotaCache } : {}),
+	    config: csConfig,
+	  });
+	  const winner = decision.outcome.kind === 'selected' ? decision.outcome.candidate : undefined;
+	  for (const ev of decision.evaluations) {
+	    const adapter = adapterFor(ev.candidate.harness);
+	    const installStatus = adapter === undefined ? 'unknown harness' : ev.installed ? 'installed' : 'not installed';
+	    const quotaSummary = ev.installed ? formatSnapshotSummary(ev.snapshot, ev.stale) : '';
+	    const gateDetail = ev.gatedReason !== undefined && ev.installed ? `; gated: ${ev.gatedReason}` : '';
+	    const scoreDetail =
+	      csConfig.policy === 'quota-balanced' && ev.installed && ev.eligible
+		? `; score=${ev.score.toFixed(2)}`
+		: '';
+	    const isWinner =
+	      winner !== undefined &&
+	      winner.harness === ev.candidate.harness &&
+	      winner.model === ev.candidate.model &&
+	      winner.effort === ev.candidate.effort &&
+	      ev.index === decision.evaluations.find((x) =>
+		x.candidate.harness === winner.harness &&
+		x.candidate.model === winner.model &&
+		x.candidate.effort === winner.effort &&
+		(decision.allGated || x.eligible),
+	      )?.index;
+	    const marker = isWinner ? ' ← selected' : '';
+	    const prioDetail = ev.priority !== undefined ? `; priority=${ev.priority}` : '';
+	    io.out(
+	      `    [${ev.index}] harness=${ev.candidate.harness} model=${ev.candidate.model} effort=${ev.candidate.effort} ` +
+		`(${installStatus}; pool=${ev.pool}${prioDetail}${quotaSummary ? `; ${quotaSummary}` : ''}${gateDetail}${scoreDetail})${marker}`,
+	    );
+	  }
+	  io.out(`    policy: ${decision.reason}`);
+	  if (winner === undefined) {
+	    io.out(`    (no installed harness available for '${resolved.capability}')`);
+	  }
 	}
       }
     }
@@ -10247,7 +10387,7 @@ async function runDoctor(io: CliIO, origin: string): Promise<DoctorResult> {
  * Async entry point for Hub commands, worker roles and streamed checker output.
  * Embedded callers can continue to use the synchronous `main` entry point.
  */
-export const ASYNC_COMMANDS = new Set(['add', 'login', 'logout', 'connect', 'publish', 'trust', 'push', 'install', 'start', 'pending-gates', 'cancel', 'provide', 'reject', 'retry', 'instance', 'agent', 'capability', 'catalog', 'interface', 'routing', 'crew', 'roster', 'setup', 'doctor', 'enrollments', 'mcp', 'shift']);
+export const ASYNC_COMMANDS = new Set(['add', 'login', 'logout', 'connect', 'publish', 'trust', 'push', 'install', 'start', 'pending-gates', 'cancel', 'provide', 'reject', 'retry', 'instance', 'agent', 'capability', 'catalog', 'interface', 'routing', 'crew', 'roster', 'setup', 'doctor', 'quota', 'enrollments', 'mcp', 'shift']);
 
 export async function mainAsync(argv: string[], customIO?: CliIO): Promise<number> {
   const io = customIO ?? defaultIO();
@@ -10339,6 +10479,8 @@ export async function mainAsync(argv: string[], customIO?: CliIO): Promise<numbe
         return await dispatchSetup(io, args);
       case 'doctor':
         return await dispatchDoctor(io, args);
+      case 'quota':
+        return await dispatchQuota(io, args);
       case 'enrollments':
         return await dispatchEnrollments(io, args);
       case 'mcp':
