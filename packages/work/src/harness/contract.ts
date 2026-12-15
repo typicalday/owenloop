@@ -19,6 +19,7 @@
  * behavior generically instead of naming the vendor.
  */
 import type { LintFinding } from './types.ts';
+import type { QuotaPoolSnapshot, QuotaPoolStatus, QuotaWindow } from './quota.ts';
 
 /**
  * How well a harness can pick a conversation back up.
@@ -86,6 +87,20 @@ export type AgentEvent =
   /** The model turn completed (the SDK result message on an in-process SDK
    *  path; `turn/completed` on an app-server path). */
   | { kind: 'turn_ended' }
+  /**
+   * Optional provider quota / rate-limit telemetry observed during a live turn.
+   * Advisory machine-local state for quota-aware candidate selection; never
+   * affects task outcome or hub confirmation.
+   */
+  | {
+      kind: 'rate_limit';
+      pool: string;
+      status: QuotaPoolStatus;
+      shortWindow?: QuotaWindow;
+      longWindow?: QuotaWindow;
+      cooldownUntil?: number;
+      detail?: string;
+    }
   | { kind: 'exited'; exitCode: number | null; error?: string };
 
 /**
@@ -560,6 +575,21 @@ export interface HarnessAdapter {
    * a row with no command.
    */
   resumeCommand?(ref: HarnessSessionRef): { command: string; args: string[] };
+  /**
+   * OPTIONAL — map a model id configured for this harness to its quota pool key
+   * (default `'default'` when omitted). Allows a single harness that exposes
+   * multiple independent quota buckets to be metered per pool.
+   */
+  quotaPoolForModel?(model: string): string;
+  /**
+   * OPTIONAL — actively probe current account quota pools for this harness.
+   * Must fail gracefully (return snapshots with `status: 'auth-error' | 'unavailable'`
+   * or `[]`) rather than crashing the shift or CLI.
+   */
+  probeQuota?(
+    signal?: AbortSignal,
+    env?: Record<string, string | undefined>,
+  ): Promise<readonly QuotaPoolSnapshot[]>;
 }
 
 /** The `code` every `ResumeUnavailableError` carries. Match on THIS, not on the class. */

@@ -6,6 +6,7 @@
  * that resolves settings, credentials, caches, child spawners, and signal
  * behavior. The retired shift stdio-MCP mount is intentionally absent.
  */
+import '../harnesses.ts';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -45,6 +46,8 @@ import {
 } from './state.ts';
 import { FileLockTimeoutError, type AcquireFileLockOpts } from '../../../../src/lock.ts';
 import { reconcileActiveSessions, sessionsPath } from '../harness/session-store.ts';
+import { registeredAdapters } from '../harness/registry.ts';
+import { probeInstalledQuotas, resolveCandidateSelectionConfig } from '../harness/quota.ts';
 import {
   resolveAllowedWorkdirRoots,
   resolveWorkRepo,
@@ -816,6 +819,22 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     presenceIntervalMs: DEFAULT_PRESENCE_MS,
     rosterSyncIntervalMs: DEFAULT_ROSTER_SYNC_MS,
     rosterSyncTimeoutMs: DEFAULT_HUB_ROSTER_SYNC_TIMEOUT_MS,
+    ...(() => {
+      const cs = resolveCandidateSelectionConfig(settings.candidateSelection);
+      if (cs.policy === 'first-available' || cs.probeIntervalMs <= 0) return {};
+      return {
+        quotaSyncIntervalMs: cs.probeIntervalMs,
+        syncQuota: async (signal: AbortSignal) => {
+          await probeInstalledQuotas(registeredAdapters(), {
+            env,
+            signal,
+            onError: (harnessId, err) => {
+              process.stderr.write(`${roleLabel}: shift: quota probe for '${harnessId}' failed: ${errMsg(err)} (continuing)\n`);
+            },
+          });
+        },
+      };
+    })(),
     hubCallTimeoutMs: DEFAULT_HUB_CALL_TIMEOUT_MS,
     heartbeatIntervalMs: DEFAULT_HEARTBEAT_INTERVAL_MS,
     syncRosters: async (signal) => {

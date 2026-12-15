@@ -3075,3 +3075,120 @@ test('bundle CLI rejects malformed subcommand arguments before side effects', ()
     assert.equal(existsSync(join(home, '.owenloop')), false, argv.join(' '));
   }
 });
+
+test('quota --json and roster show --resolve report cached quota policy and selection', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'owenloop-quota-cli-'));
+  try {
+    const config = join(home, '.owenloop');
+    const binDir = join(home, 'bin');
+    mkdirSync(config, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    const fakeAgy = join(binDir, 'agy');
+    const fakeCodex = join(binDir, 'codex');
+    writeFileSync(fakeAgy, '#!/bin/sh\nexit 0\n', 'utf8');
+    writeFileSync(fakeCodex, '#!/bin/sh\nexit 0\n', 'utf8');
+    chmodSync(fakeAgy, 0o755);
+    chmodSync(fakeCodex, 0o755);
+
+    const now = Date.now();
+    writeFileSync(
+      join(config, 'settings.json'),
+      JSON.stringify({
+        candidateSelection: {
+          policy: 'quota-balanced',
+          hysteresis: 0.1,
+          pools: {
+            'antigravity/gemini': { minWeeklyRemaining: 0.3 },
+          },
+        },
+        roster: {
+          build: [
+            { harness: 'antigravity', model: 'gemini-3-pro', effort: 'high' },
+            { harness: 'antigravity', model: 'claude-opus-4-6', effort: 'high' },
+            { harness: 'codex', model: 'gpt-5.4', effort: 'high' },
+          ],
+        },
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(config, 'quota-cache.json'),
+      JSON.stringify({
+        version: 1,
+        updatedAt: now,
+        pools: {
+          'antigravity::gemini': {
+            harness: 'antigravity',
+            pool: 'gemini',
+            status: 'ok',
+            shortWindow: { remainingFraction: 0.9, resetsAt: now + 3_600_000 },
+            longWindow: { remainingFraction: 0.25, resetsAt: now + 3 * 86_400_000 },
+            observedAt: now,
+            source: 'probe',
+          },
+          'antigravity::3p': {
+            harness: 'antigravity',
+            pool: '3p',
+            status: 'ok',
+            shortWindow: { remainingFraction: 0.95, resetsAt: now + 3_600_000 },
+            longWindow: { remainingFraction: 0.55, resetsAt: now + 5 * 86_400_000 },
+            observedAt: now,
+            source: 'probe',
+          },
+          'codex::codex': {
+            harness: 'codex',
+            pool: 'codex',
+            status: 'ok',
+            shortWindow: { remainingFraction: 0.95, resetsAt: now + 3_600_000 },
+            longWindow: { remainingFraction: 0.9, resetsAt: now + 4 * 86_400_000 },
+            observedAt: now,
+            source: 'probe',
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const env = {
+      HOME: home,
+      PATH: `${binDir}:${process.env['PATH'] ?? '/usr/bin:/bin'}`,
+      OWENLOOP_ANTIGRAVITY_BIN: fakeAgy,
+      OWENLOOP_CODEX_BIN: fakeCodex,
+    };
+
+    const quotaOut: string[] = [];
+    const quotaErr: string[] = [];
+    assert.equal(
+      await mainAsync(['quota', '--json'], {
+        cwd: home,
+        env,
+        out: (l) => quotaOut.push(l),
+        err: (l) => quotaErr.push(l),
+      }),
+      0,
+      quotaErr.join('\n'),
+    );
+    const parsedQuota = JSON.parse(quotaOut.join('\n'));
+    assert.equal(parsedQuota.candidateSelection.policy, 'quota-balanced');
+    assert.equal(parsedQuota.pools.length, 3);
+    assert.equal(parsedQuota.pools.find((p: { harness: string; pool: string }) => p.harness === 'codex' && p.pool === 'codex')?.longWindow?.remainingFraction, 0.9);
+
+    const rosterOut: string[] = [];
+    const rosterErr: string[] = [];
+    assert.equal(
+      await mainAsync(['roster', 'show', '--resolve', 'build'], {
+        cwd: home,
+        env,
+        out: (l) => rosterOut.push(l),
+        err: (l) => rosterErr.push(l),
+      }),
+      0,
+      rosterErr.join('\n'),
+    );
+    const rosterText = rosterOut.join('\n');
+    assert.match(rosterText, /policy: quota-balanced/u);
+    assert.match(rosterText, /\[2\] harness=codex model=gpt-5\.4 effort=high .*← selected/u);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

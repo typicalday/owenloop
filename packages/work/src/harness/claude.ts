@@ -37,6 +37,7 @@ import type {
   Query,
   SDKAssistantMessage,
   SDKMessage,
+  SDKRateLimitInfo,
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { ToolResultBlockParam } from '@anthropic-ai/sdk/resources';
@@ -50,6 +51,13 @@ import {
   type GatePolicy,
   type GateVerdict,
 } from './gatekeeper.ts';
+import {
+  clampFraction,
+  DEFAULT_LONG_WINDOW_MS,
+  DEFAULT_SHORT_WINDOW_MS,
+  type QuotaPoolStatus,
+  type QuotaWindow,
+} from './quota.ts';
 import { register } from './registry.ts';
 import { isCommandInstalled } from './executable.ts';
 import { filterOwenloopEnv } from './child-env.ts';
@@ -1411,6 +1419,9 @@ export async function consumeTurn(
 			throw new HarnessTurnError('authentication', true, 'provider authentication status failed');
     } else if (message.type === 'user') {
 	  if (!sanitizeProviderTelemetry) emitUser(message, onEvent);
+    } else if (message.type === 'rate_limit_event') {
+	  const mapped = mapClaudeRateLimitEvent(message.rate_limit_info);
+	  if (mapped !== undefined) onEvent(mapped);
     }
     // `needs_input` is NEVER emitted: this SDK path has no blocking-question
     // channel that maps to it, and the contract has no reply channel by design.
@@ -1872,6 +1883,106 @@ function resumeCommand(ref: HarnessSessionRef): { command: string; args: string[
   };
 }
 
+export function claudeQuotaPoolForModel(model: string): string {
+  if (/opus/i.test(model)) return 'seven_day_opus';
+  if (/sonnet/i.test(model)) return 'seven_day_sonnet';
+  return 'default';
+}
+
+export function mapClaudeRateLimitEvent(
+  info: SDKRateLimitInfo,
+): Extract<AgentEvent, { kind: 'rate_limit' }> | undefined {
+  const rawUtil = info.utilization;
+  const usedFraction =
+    typeof rawUtil === 'number' && Number.isFinite(rawUtil)
+      ? clampFraction(rawUtil > 1 ? rawUtil / 100 : rawUtil)
+      : undefined;
+  const resetsAt =
+    typeof info.resetsAt === 'number' && Number.isFinite(info.resetsAt)
+      ? info.resetsAt < 1_000_000_000_000
+        ? info.resetsAt * 1_000
+        : info.resetsAt
+      : undefined;
+
+  let status: QuotaPoolStatus = 'ok';
+  if (info.status === 'rejected') status = 'exhausted';
+  else if (info.status === 'allowed_warning') status = 'warning';
+
+  const limitType = info.rateLimitType;
+  let pool = 'default';
+  let shortWindow: QuotaWindow | undefined;
+  let longWindow: QuotaWindow | undefined;
+  const remainingFraction =
+    usedFraction !== undefined
+      ? clampFraction(1 - usedFraction)
+      : status === 'exhausted'
+        ? 0
+        : undefined;
+
+  if (limitType === 'five_hour') {
+    pool = 'default';
+    if (remainingFraction !== undefined) {
+      shortWindow = {
+        remainingFraction,
+        ...(resetsAt !== undefined ? { resetsAt } : {}),
+        windowMs: DEFAULT_SHORT_WINDOW_MS,
+      };
+    }
+  } else if (limitType === 'seven_day_opus' || limitType === 'seven_day_sonnet') {
+    pool = limitType;
+    if (remainingFraction !== undefined) {
+      longWindow = {
+        remainingFraction,
+        ...(resetsAt !== undefined ? { resetsAt } : {}),
+        windowMs: DEFAULT_LONG_WINDOW_MS,
+      };
+    }
+  } else if (limitType === 'seven_day') {
+    pool = 'default';
+    if (remainingFraction !== undefined) {
+      longWindow = {
+        remainingFraction,
+        ...(resetsAt !== undefined ? { resetsAt } : {}),
+        windowMs: DEFAULT_LONG_WINDOW_MS,
+      };
+    }
+  } else if (limitType === 'overage' || limitType === 'seven_day_overage_included') {
+    pool = 'overage';
+    if (remainingFraction !== undefined) {
+      longWindow = {
+        remainingFraction,
+        ...(resetsAt !== undefined ? { resetsAt } : {}),
+        windowMs: DEFAULT_LONG_WINDOW_MS,
+      };
+    }
+  } else {
+    pool = 'default';
+    if (remainingFraction !== undefined) {
+      longWindow = {
+        remainingFraction,
+        ...(resetsAt !== undefined ? { resetsAt } : {}),
+        windowMs: DEFAULT_LONG_WINDOW_MS,
+      };
+    }
+  }
+
+  // Avoid emitting an empty `ok` snapshot with no window measurements, which
+  // would otherwise overwrite a real warning/exhausted status on merge.
+  if (status === 'ok' && shortWindow === undefined && longWindow === undefined) {
+    return undefined;
+  }
+
+  return {
+    kind: 'rate_limit',
+    pool,
+    status,
+    ...(shortWindow !== undefined ? { shortWindow } : {}),
+    ...(longWindow !== undefined ? { longWindow } : {}),
+    ...(status === 'exhausted' && resetsAt !== undefined ? { cooldownUntil: resetsAt } : {}),
+    ...(limitType !== undefined ? { detail: limitType } : {}),
+  };
+}
+
 export const claudeAdapter: HarnessAdapter = {
   id: HARNESS_ID,
   // The provider stores the session and resumes it from the opaque token this
@@ -1886,6 +1997,7 @@ export const claudeAdapter: HarnessAdapter = {
   lintStep,
   deniesAllWrites,
   resumeCommand,
+  quotaPoolForModel: claudeQuotaPoolForModel,
 };
 
 // Self-registration at import time: importing this module is what puts the

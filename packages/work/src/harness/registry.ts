@@ -52,6 +52,11 @@ export function registeredHarnessIds(): string[] {
   return [...ADAPTERS.keys()];
 }
 
+/** Every registered adapter instance, in registration order. */
+export function registeredAdapters(): HarnessAdapter[] {
+  return [...ADAPTERS.values()];
+}
+
 /**
  * The built-in default harness id: the FIRST id in the registry, i.e. the first
  * adapter module a composition root imported.
