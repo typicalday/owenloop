@@ -9,7 +9,8 @@
  * `next`, `end`) talk only to local Unix sockets and never contact the hub
  * directly.
  */
-import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
 import { loadSettings } from '../settings/settings.ts';
 import { resolveStateDir } from '../shift/state.ts';
 import { resolveShiftLogDir, runLogFile, shiftLogFile } from '../shift/logretention.ts';
@@ -424,6 +425,8 @@ async function runEnd(args: string[]): Promise<number> {
 
 const DEFAULT_LOGS_TAIL = 50;
 const DEFAULT_LOGS_POLL_MS = 200;
+const LOG_READ_CHUNK_BYTES = 64 * 1024;
+const INITIAL_TAIL_MAX_SCAN_BYTES = 4 * 1024 * 1024;
 
 export interface ParsedLogsArgs {
   shift?: string;
@@ -502,6 +505,58 @@ function matchesShiftLogLine(line: string, parsed: ParsedLogsArgs): boolean {
   return true;
 }
 
+/**
+ * Read up to the last `parsed.tail` matching lines from an already-opened fd
+ * by walking backwards in 64 KiB chunks (bounded at 4 MiB) so large `<run>.log`
+ * files are never loaded whole into RAM. Drops any partial first line when
+ * scanning stopped mid-file, keeping UTF-8 scalar boundaries intact.
+ */
+function readBoundedTailLines(
+  fd: number,
+  fileSize: number,
+  parsed: ParsedLogsArgs,
+  maxScanBytes: number = INITIAL_TAIL_MAX_SCAN_BYTES,
+): string[] {
+  if (parsed.tail === 0 || fileSize <= 0) return [];
+  const hasFilter = parsed.run === undefined && (parsed.workflow !== undefined || parsed.shift !== undefined);
+  const minPos = Math.max(0, fileSize - maxScanBytes);
+  const chunks: Buffer[] = [];
+  let pos = fileSize;
+  let newlinesSeen = 0;
+
+  while (pos > minPos) {
+    const readSize = Math.min(LOG_READ_CHUNK_BYTES, pos - minPos);
+    const nextPos = pos - readSize;
+    const chunk = Buffer.allocUnsafe(readSize);
+    const bytesRead = readSync(fd, chunk, 0, readSize, nextPos);
+    if (bytesRead <= 0) break;
+    const slice = bytesRead === readSize ? chunk : chunk.subarray(0, bytesRead);
+    chunks.push(slice);
+    pos = nextPos;
+    if (!hasFilter) {
+      for (let i = 0; i < slice.length; i++) {
+        if (slice[i] === 0x0a) newlinesSeen++;
+      }
+      // Once we have seen at least `tail + 1` newlines (plus a leading boundary),
+      // we have all `tail` complete lines without reading any further back.
+      if (newlinesSeen >= parsed.tail + 2) break;
+    }
+  }
+
+  chunks.reverse();
+  let combined = Buffer.concat(chunks);
+  // If we started mid-file, discard bytes up through the first `\n` (ASCII 0x0a)
+  // so we never start mid-line or mid-UTF-8 multi-byte scalar.
+  if (pos > 0) {
+    const firstNl = combined.indexOf(0x0a);
+    combined = firstNl === -1 ? Buffer.alloc(0) : combined.subarray(firstNl + 1);
+  }
+  const lines = combined.toString('utf8').split(/\r?\n/u);
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  const matched = lines.filter((line) => line !== '' && matchesShiftLogLine(line, parsed));
+  return matched.slice(-parsed.tail);
+}
+
 export async function runLogs(args: string[], deps: ShiftLogsDeps = {}): Promise<number> {
   const out = deps.out ?? ((line: string): void => void process.stdout.write(`${line}\n`));
   const err = deps.err ?? ((line: string): void => void process.stderr.write(`${line}\n`));
@@ -544,18 +599,20 @@ export async function runLogs(args: string[], deps: ShiftLogsDeps = {}): Promise
     ? runLogFile(logDir, parsed.run)
     : shiftLogFile(logDir);
 
+  let fileDev: number | bigint | undefined;
+  let fileIno: number | bigint | undefined;
   let offset = 0;
   let fileFound = false;
+  let initFd: number | undefined;
   try {
-    const raw = readFileSync(targetPath);
+    // Open-first (no stat->open TOCTOU): fstat the exact descriptor we read.
+    initFd = openSync(targetPath, 'r');
+    const st = fstatSync(initFd);
     fileFound = true;
-    offset = raw.length;
-    const text = raw.toString('utf8');
-    const lines = text.split(/\r?\n/u);
-    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-    const matched = lines.filter((line) => line !== '' && matchesShiftLogLine(line, parsed));
-    const slice = parsed.tail === 0 ? [] : matched.slice(-parsed.tail);
-    for (const line of slice) out(line);
+    fileDev = st.dev;
+    fileIno = st.ino;
+    offset = st.size;
+    for (const line of readBoundedTailLines(initFd, st.size, parsed)) out(line);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT' || !parsed.follow) {
@@ -566,6 +623,14 @@ export async function runLogs(args: string[], deps: ShiftLogsDeps = {}): Promise
       );
       return 1;
     }
+  } finally {
+    if (initFd !== undefined) {
+      try {
+        closeSync(initFd);
+      } catch {
+        // ignore close error
+      }
+    }
   }
 
   if (!parsed.follow) return 0;
@@ -574,39 +639,57 @@ export async function runLogs(args: string[], deps: ShiftLogsDeps = {}): Promise
     err(`owenloop shift logs: waiting for ${targetPath}...`);
   }
 
+  let decoder = new StringDecoder('utf8');
   let partial = '';
+  const chunkBuf = Buffer.allocUnsafe(LOG_READ_CHUNK_BYTES);
+
+  const emitCompleteLines = (): void => {
+    let nl = partial.indexOf('\n');
+    while (nl !== -1) {
+      const line = partial.slice(0, nl).replace(/\r$/u, '');
+      partial = partial.slice(nl + 1);
+      if (line !== '' && matchesShiftLogLine(line, parsed)) out(line);
+      nl = partial.indexOf('\n');
+    }
+  };
+
+  const resetStreamState = (dev?: number | bigint, ino?: number | bigint): void => {
+    fileDev = dev;
+    fileIno = ino;
+    offset = 0;
+    decoder = new StringDecoder('utf8');
+    partial = '';
+  };
+
   const drain = (): void => {
-    let size: number;
-    try {
-      size = statSync(targetPath).size;
-    } catch {
-      offset = 0;
-      partial = '';
-      return;
-    }
-    if (size < offset) {
-      // File was rotated or truncated — resume from start of the new file.
-      offset = 0;
-      partial = '';
-    }
-    if (size === offset) return;
     let fd: number | undefined;
     try {
+      // Open-first eliminates stat->open TOCTOU; comparing (dev, ino) catches
+      // rotation even when the newly created file already grew >= offset bytes.
       fd = openSync(targetPath, 'r');
-      const toRead = size - offset;
-      const buf = Buffer.allocUnsafe(toRead);
-      const bytesRead = readSync(fd, buf, 0, toRead, offset);
-      if (bytesRead <= 0) return;
-      offset += bytesRead;
-      partial += buf.subarray(0, bytesRead).toString('utf8');
-      let nl = partial.indexOf('\n');
-      while (nl !== -1) {
-        const line = partial.slice(0, nl).replace(/\r$/u, '');
-        partial = partial.slice(nl + 1);
-        if (line !== '' && matchesShiftLogLine(line, parsed)) out(line);
-        nl = partial.indexOf('\n');
+      const st = fstatSync(fd);
+      const rotated =
+        fileDev !== undefined &&
+        fileIno !== undefined &&
+        (st.dev !== fileDev || st.ino !== fileIno);
+      if (rotated || st.size < offset) {
+        resetStreamState(st.dev, st.ino);
+      } else if (fileDev === undefined || fileIno === undefined) {
+        fileDev = st.dev;
+        fileIno = st.ino;
       }
-    } catch {
+      while (offset < st.size) {
+        const toRead = Math.min(LOG_READ_CHUNK_BYTES, st.size - offset);
+        const bytesRead = readSync(fd, chunkBuf, 0, toRead, offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+        partial += decoder.write(chunkBuf.subarray(0, bytesRead));
+        emitCompleteLines();
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        resetStreamState(undefined, undefined);
+      }
       // File may be mid-rotation; retry on the next tick.
     } finally {
       if (fd !== undefined) {
@@ -629,6 +712,8 @@ export async function runLogs(args: string[], deps: ShiftLogsDeps = {}): Promise
       process.off('SIGTERM', finish);
       deps.signal?.removeEventListener('abort', finish);
       drain();
+      partial += decoder.end();
+      emitCompleteLines();
       if (partial !== '') {
         const tailLine = partial.replace(/\r$/u, '');
         if (tailLine !== '' && matchesShiftLogLine(tailLine, parsed)) out(tailLine);

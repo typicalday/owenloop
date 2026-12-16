@@ -5,7 +5,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { buildCommandPlan, createDefaultRunner } from '../src/exec/runner.ts';
+import { buildCommandPlan, createDefaultRunner, trimIncompleteUtf8Tail } from '../src/exec/runner.ts';
 import { PAYLOAD_MARKER, PAYLOAD_MAX_BYTES } from '../src/exec/payload.ts';
 
 // The default runner is the ONE place a real child is spawned. Every command
@@ -156,4 +156,30 @@ test('onOutputLine streams stdout and stderr incrementally, skips payload marker
   assert.ok(capped !== undefined, 'expected capped long line');
   assert.ok(capped.line.endsWith('…'));
   assert.ok(Buffer.byteLength(capped.line, 'utf8') <= 2052, `expected <= ~2 KiB, got ${Buffer.byteLength(capped.line, 'utf8')}`);
+});
+
+test('UTF-8 safe line truncation never emits replacement characters across multi-byte boundaries', async () => {
+  // Unit check for 2-byte (é), 3-byte (漢), and 4-byte (🚀) sequences cut at every offset.
+  for (const ch of ['é', '漢', '🚀']) {
+    const raw = Buffer.from(`prefix-${ch}`, 'utf8');
+    for (let cut = 1; cut < raw.length; cut++) {
+      const trimmed = trimIncompleteUtf8Tail(raw.subarray(0, cut)).toString('utf8');
+      assert.equal(trimmed.includes('\uFFFD'), false, `cut=${cut} for ${ch} produced U+FFFD`);
+    }
+    assert.equal(trimIncompleteUtf8Tail(raw).toString('utf8'), `prefix-${ch}`);
+  }
+
+  // End-to-end runner check: 4-byte emoji straddling the 2048-byte live line cap.
+  const runner = createDefaultRunner();
+  const seen: string[] = [];
+  // 2046 ASCII bytes + 4-byte emoji (🚀) + more text -> byte 2048 lands mid-emoji.
+  const payload = `${'a'.repeat(2046)}🚀🚀🚀`;
+  const res = await runner.start(`node -e 'process.stdout.write(${JSON.stringify(payload + '\n')})'`, {
+    cwd: CWD,
+    onOutputLine: (_stream, line) => seen.push(line),
+  }).done;
+  assert.equal(res.exitCode, 0);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.includes('\uFFFD'), false, 'truncated multi-byte line must not contain U+FFFD');
+  assert.equal(seen[0], `${'a'.repeat(2046)}…`);
 });

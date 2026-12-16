@@ -672,7 +672,11 @@ test('mapAcpNotification maps message chunks, thought chunks, and tool calls wit
   const tool = mapAcpNotification('session/update', {
     update: { sessionUpdate: 'tool_call', toolCallId: 't1', name: 'shell', status: 'in_progress' },
   });
-  assert.deepEqual(tool.event, { kind: 'progress', text: 'tool_call shell in_progress t1' });
+  assert.deepEqual(tool.event, {
+    kind: 'progress',
+    text: 'tool_call shell in_progress t1',
+    tool: { name: 'shell', status: 'started' },
+  });
   assert.equal(tool.toolCall?.rawName, 'shell');
 
   const richTool = mapAcpNotification('session/update', {
@@ -680,17 +684,32 @@ test('mapAcpNotification maps message chunks, thought chunks, and tool calls wit
       sessionUpdate: 'tool_call',
       toolCallId: 't2',
       name: 'run_command',
-      title: 'Run tests',
+      title: 'curl -H "Authorization: Bearer secret-title-token"',
       status: 'in_progress',
-      rawInput: { command: 'npm test -- --watch=false' },
+      rawInput: { command: 'curl -H "Authorization: Bearer secret-cmd-token" https://example.com' },
       locations: [{ path: '/repo/src/a.ts' }, { path: '/repo/src/b.ts' }],
     },
   });
   assert.equal(richTool.event?.kind, 'progress');
   if (richTool.event?.kind === 'progress') {
-    assert.match(richTool.event.text, /tool_call run_command in_progress t2/);
-    assert.match(richTool.event.text, /cmd="npm test -- --watch=false"/);
-    assert.match(richTool.event.text, /locations=\[\/repo\/src\/a\.ts, \/repo\/src\/b\.ts\]/);
+    assert.match(richTool.event.text, /^tool_call run_command in_progress t2 locations=\[\/repo\/src\/a\.ts, \/repo\/src\/b\.ts\]$/);
+    assert.equal(richTool.event.text.includes('secret-cmd-token'), false, 'raw command inputs must never be logged');
+    assert.equal(richTool.event.text.includes('secret-title-token'), false, 'free-form titles must never be logged');
+    assert.equal(richTool.event.text.includes('cmd='), false);
+    assert.deepEqual(richTool.event.tool, { name: 'run_command', status: 'started' });
+  }
+
+  const endedTool = mapAcpNotification('session/update', {
+    update: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 't2',
+      name: 'run_command',
+      status: 'completed',
+    },
+  });
+  assert.equal(endedTool.event?.kind, 'progress');
+  if (endedTool.event?.kind === 'progress') {
+    assert.deepEqual(endedTool.event.tool, { name: 'run_command', status: 'ended' });
   }
 
   assert.deepEqual(mapAcpNotification('session/update', { update: { sessionUpdate: 'usage_update' } }), {});

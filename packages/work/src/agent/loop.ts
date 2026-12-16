@@ -194,8 +194,27 @@ const HARNESS_FAILURE_TAIL_CAP = 2_000;
 const NO_SUBMIT_RELEASE_REASON_CAP = 240;
 const SELECTION_REASON_CAP = 256;
 const PROGRESS_DELTA_LINE_CAP = 2_000;
-const HEARTBEAT_DETAIL_CAP = 120;
+const HEARTBEAT_TOOL_NAME_CAP = 64;
 const TERMINAL_TOOL_WORDS = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error', 'denied']);
+const ACTIVE_TOOL_WORDS = new Set(['in_progress', 'pending', 'running', 'started']);
+
+const RELEASE_SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/giu, '$1[REDACTED]'],
+  [/\bsk-[A-Za-z0-9_-]{12,}/gu, '[REDACTED]'],
+  [/\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{16,}/gu, '[REDACTED]'],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}/gu, '[REDACTED]'],
+  [/\bxox[bpas]-[A-Za-z0-9-]{10,}/gu, '[REDACTED]'],
+  [/\bolp_[A-Za-z0-9_-]{8,}/gu, '[REDACTED]'],
+];
+
+/** Redact common credential/token patterns before sending failure context off-host. */
+export function redactReleaseSecrets(text: string): string {
+  let out = text;
+  for (const [pattern, replacement] of RELEASE_SECRET_PATTERNS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
 
 export interface AgentRunLoopOptions {
   hub: HubClient;
@@ -669,36 +688,83 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     }
   }
 
-  function updateProgressFromText(text: string): void {
+  function safeToolName(name: string | undefined): string | undefined {
+    if (name === undefined) return undefined;
+    const clean = oneLine(name).replace(/[^A-Za-z0-9_.:/@ -]/gu, '').trim();
+    if (clean === '') return undefined;
+    return clean.length > HEARTBEAT_TOOL_NAME_CAP
+      ? `${clean.slice(0, HEARTBEAT_TOOL_NAME_CAP - 1)}…`
+      : clean;
+  }
+
+  function updateProgressFromEvent(e: Extract<AgentEvent, { kind: 'progress' }>): void {
     lastProgressActivityAt = opts.now();
-    const trimmed = text.trim();
-    if (
-      trimmed.startsWith('tool_use ') ||
-      trimmed.startsWith('tool_call ') ||
-      trimmed.startsWith('tool_call_update ') ||
-      trimmed.startsWith('item/started ') ||
-      trimmed.startsWith('item/completed ')
-    ) {
-      const tokens = trimmed.split(/\s+/u);
-      const isItemStarted = trimmed.startsWith('item/started ');
-      const isItemCompleted = trimmed.startsWith('item/completed ');
-      if (isItemStarted || isItemCompleted) {
-        const itemKind = tokens[1] ?? '';
-        if (itemKind === 'userMessage' || itemKind === 'reasoning' || itemKind === 'agentMessage') {
-          progressPhase = 'waiting_model';
-          progressDetail = undefined;
-          return;
-        }
-      }
-      const hasTerminalStatus =
-        (trimmed.startsWith('tool_call') && tokens.length >= 3 && TERMINAL_TOOL_WORDS.has(tokens[2]!.toLowerCase())) ||
-        isItemCompleted;
-      if (hasTerminalStatus) {
+    // Prefer explicit structured tool metadata when provided by an adapter:
+    // completely unambiguous even for multi-word tool names and guaranteed
+    // free of raw tool arguments or command text.
+    if (e.tool !== undefined) {
+      if (e.tool.status === 'ended') {
         progressPhase = 'waiting_model';
         progressDetail = undefined;
       } else {
         progressPhase = 'running_tool';
-        progressDetail = truncateChars(trimmed, HEARTBEAT_DETAIL_CAP);
+        progressDetail = safeToolName(e.tool.name);
+      }
+      return;
+    }
+
+    const trimmed = e.text.trim().replace(/^\[subagent:[^\]]+\]\s+/u, '');
+    if (trimmed.startsWith('tool_result ')) {
+      progressPhase = 'waiting_model';
+      progressDetail = undefined;
+      return;
+    }
+    if (trimmed.startsWith('tool_use ')) {
+      const tokens = trimmed.split(/\s+/u);
+      progressPhase = 'running_tool';
+      progressDetail = safeToolName(tokens[1]);
+      return;
+    }
+    if (trimmed.startsWith('item/started ') || trimmed.startsWith('item/completed ')) {
+      const tokens = trimmed.split(/\s+/u);
+      const isItemCompleted = trimmed.startsWith('item/completed ');
+      const itemKind = tokens[1] ?? '';
+      if (isItemCompleted || itemKind === 'userMessage' || itemKind === 'reasoning' || itemKind === 'agentMessage') {
+        progressPhase = 'waiting_model';
+        progressDetail = undefined;
+      } else {
+        progressPhase = 'running_tool';
+        progressDetail = safeToolName(itemKind);
+      }
+      return;
+    }
+    if (trimmed.startsWith('tool_call ') || trimmed.startsWith('tool_call_update ')) {
+      // Strip any trailing metadata clauses (e.g. locations=[...]) and scan
+      // tokens after the prefix for an ACP status word so multi-word tool names
+      // still parse cleanly without ever leaking arguments into `detail`.
+      const withoutMeta = trimmed.replace(/\s+(?:locations|cmd|title)=.*$/u, '');
+      const tokens = withoutMeta.split(/\s+/u).slice(1);
+      let statusIdx = -1;
+      let isTerminal = false;
+      for (let i = 0; i < tokens.length; i++) {
+        const lower = tokens[i]!.toLowerCase();
+        if (TERMINAL_TOOL_WORDS.has(lower)) {
+          statusIdx = i;
+          isTerminal = true;
+          break;
+        }
+        if (ACTIVE_TOOL_WORDS.has(lower)) {
+          statusIdx = i;
+          break;
+        }
+      }
+      if (isTerminal) {
+        progressPhase = 'waiting_model';
+        progressDetail = undefined;
+      } else {
+        const nameTokens = statusIdx > 0 ? tokens.slice(0, statusIdx) : tokens.slice(0, 1);
+        progressPhase = 'running_tool';
+        progressDetail = safeToolName(nameTokens.join(' '));
       }
       return;
     }
@@ -710,7 +776,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
   function formatNoSubmitReleaseReason(prefix: string): string {
     const tail = harnessFailureTail();
     if (tail === undefined) return prefix;
-    const combined = `${prefix}: ${tail}`;
+    const combined = `${prefix}: ${redactReleaseSecrets(tail)}`;
     return combined.length > NO_SUBMIT_RELEASE_REASON_CAP
       ? `${combined.slice(0, NO_SUBMIT_RELEASE_REASON_CAP - 1)}…`
       : combined;
@@ -968,7 +1034,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	}
         return;
       case 'progress':
-        updateProgressFromText(e.text);
+        updateProgressFromEvent(e);
 		// Recovery logs are a payload-free control surface. The selected adapter
 		// suppresses provider prose at source; this second boundary prevents a future
 		// adapter regression from printing it through the generic worker logger.

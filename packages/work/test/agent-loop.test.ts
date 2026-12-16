@@ -18,6 +18,7 @@ import { afterEach, test } from 'node:test';
 import {
   confirmOutcome,
   createAgentRunLoop,
+  redactReleaseSecrets,
   type AdapterResolution,
   type AgentRunLoopOptions,
 } from '../src/agent/loop.ts';
@@ -2004,8 +2005,136 @@ test('heartbeat carries progress phase and lastActivityAt during agent turn', as
   assert.ok(beats.length >= 1, 'expected at least one heartbeat');
   const firstBeat = beats[0]!.arg as { progress?: { phase: string; detail?: string; lastActivityAt?: number } };
   assert.equal(firstBeat.progress?.phase, 'running_tool');
-  assert.match(firstBeat.progress?.detail ?? '', /tool_call shell/);
+  assert.equal(firstBeat.progress?.detail, 'shell', 'detail must carry only the safe tool name, never command args');
   assert.equal(firstBeat.progress?.lastActivityAt, 2_500);
+});
+
+test('heartbeat progress transitions cleanly out of running_tool on tool_result and multi-word ACP tool completion', async () => {
+  let releaseTurn!: () => void;
+  let emitProgress!: (e: import('../src/harness/contract.ts').AgentEvent) => void;
+  const adapter: HarnessAdapter = {
+    id: 'fake',
+    resumeTier: 'native-token',
+    preflight: () => [],
+    async start(_args, onEvent) {
+      emitProgress = onEvent;
+      onEvent({ kind: 'started', ref: { harness: 'fake', token: 'tok-hb-2' } });
+      await new Promise<void>((r) => {
+        releaseTurn = r;
+      });
+      onEvent({ kind: 'turn_ended' });
+      return { harness: 'fake', token: 'tok-hb-2' };
+    },
+    async deliver() {},
+    async stop() {},
+  };
+  let beatWake: (() => void) | undefined;
+  let clock = 1_000;
+  const { hub, calls } = mockHub({ getOrder: [agentOrder(), agentOrder({ claimed: false, outcome: 'green' })] });
+  const h = buildOpts({
+    hub,
+    adapter,
+    now: () => clock,
+    sleep: async () => {
+      await new Promise<void>((r) => {
+        beatWake = r;
+      });
+    },
+  });
+
+  const running = createAgentRunLoop({ ...h.opts, heartbeatIntervalMs: 100 }).run();
+  const triggerBeat = async (): Promise<{ phase: string; detail?: string; lastActivityAt?: number }> => {
+    const before = calls.filter((c) => c.verb === 'heartbeat').length;
+    beatWake?.();
+    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(r));
+    const after = calls.filter((c) => c.verb === 'heartbeat');
+    assert.ok(after.length > before, 'expected heartbeat to fire');
+    return (after.at(-1)!.arg as { progress: { phase: string; detail?: string; lastActivityAt?: number } }).progress;
+  };
+
+  await new Promise<void>((r) => setImmediate(r));
+  // 1. Claude tool_use -> running_tool with safe name only
+  clock = 2_000;
+  emitProgress({ kind: 'progress', text: 'tool_use Bash toolu_123' });
+  const b1 = await triggerBeat();
+  assert.deepEqual(b1, { phase: 'running_tool', detail: 'Bash', lastActivityAt: 2_000 });
+
+  // 2. Claude tool_result -> waiting_model (clears detail)
+  clock = 3_000;
+  emitProgress({ kind: 'progress', text: 'tool_result toolu_123: command output' });
+  const b2 = await triggerBeat();
+  assert.deepEqual(b2, { phase: 'waiting_model', lastActivityAt: 3_000 });
+
+  // 3. Multi-word ACP tool name via text fallback -> running_tool then waiting_model on completed
+  clock = 4_000;
+  emitProgress({ kind: 'progress', text: 'tool_call Run Shell Command in_progress tc_99' });
+  const b3 = await triggerBeat();
+  assert.deepEqual(b3, { phase: 'running_tool', detail: 'Run Shell Command', lastActivityAt: 4_000 });
+
+  clock = 5_000;
+  emitProgress({ kind: 'progress', text: 'tool_call_update Run Shell Command completed tc_99' });
+  const b4 = await triggerBeat();
+  assert.deepEqual(b4, { phase: 'waiting_model', lastActivityAt: 5_000 });
+
+  // 4. Structured tool metadata on AgentEvent
+  clock = 6_000;
+  emitProgress({ kind: 'progress', text: 'tool_call my tool', tool: { name: 'read_file', status: 'started' } });
+  const b5 = await triggerBeat();
+  assert.deepEqual(b5, { phase: 'running_tool', detail: 'read_file', lastActivityAt: 6_000 });
+
+  clock = 7_000;
+  emitProgress({ kind: 'progress', text: 'tool_call_update my tool', tool: { name: 'read_file', status: 'ended' } });
+  const b6 = await triggerBeat();
+  assert.deepEqual(b6, { phase: 'waiting_model', lastActivityAt: 7_000 });
+
+  releaseTurn();
+  assert.equal(await running, 'submitted');
+});
+
+test('no-submit release reason redacts common credential patterns before sending off-host', async () => {
+  const sample = [
+    'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+    'openai=sk-proj-1234567890abcdef',
+    'gh=ghp_0123456789abcdef0123456789',
+    'gho=gho_0123456789abcdef0123456789',
+    'ghs=ghs_0123456789abcdef0123456789',
+    'pat=github_pat_11AAABBBCCC_0123456789abcdef',
+    'slack=xoxb-1234567890-abcdef1234',
+    'ol=olp_supersecret12345',
+  ].join(' ');
+  const redacted = redactReleaseSecrets(sample);
+  for (const leak of [
+    'eyJhbGciOiJIUzI1NiJ9',
+    'sk-proj-1234567890abcdef',
+    'ghp_0123456789abcdef0123456789',
+    'gho_0123456789abcdef0123456789',
+    'ghs_0123456789abcdef0123456789',
+    'github_pat_11AAABBBCCC',
+    'xoxb-1234567890-abcdef1234',
+    'olp_supersecret12345',
+  ]) {
+    assert.equal(redacted.includes(leak), false, `expected secret '${leak}' to be redacted in: ${redacted}`);
+  }
+
+  const adapter = createFakeAdapter({
+    start: {
+      events: [
+        { kind: 'exited', exitCode: 1, error: 'request failed with Bearer tok_secret12345678 and sk-ant-secret12345678' },
+        { kind: 'turn_ended' },
+      ],
+    },
+  });
+  const { hub, calls } = mockHub({
+    getOrder: [agentOrder({ capabilities: ['build'], crews: ['test-crew'] }), agentOrder()],
+  });
+  const h = buildOpts({ hub, adapter, resolveCrewRosters: resolvedRosters([MAP]) });
+
+  assert.equal(await createAgentRunLoop(h.opts).run(), 'no-submit');
+  const rel = calls.find((c) => c.verb === 'release')!.arg as { reason: string };
+  assert.equal(rel.reason.includes('tok_secret12345678'), false, rel.reason);
+  assert.equal(rel.reason.includes('sk-ant-secret12345678'), false, rel.reason);
+  assert.match(rel.reason, /Bearer \[REDACTED\].*\[REDACTED\]/);
 });
 
 test('report_resolution piggybacks bounded selectionReason (<= 256 chars) when quota-aware selection picks a candidate', async () => {

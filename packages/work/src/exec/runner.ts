@@ -138,6 +138,25 @@ export function buildCommandPlan(
   };
 }
 
+/**
+ * Back off from an incomplete trailing UTF-8 sequence when a buffer was sliced
+ * at a raw byte cap so `toString('utf8')` never emits a trailing `\uFFFD`.
+ */
+export function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let i = buf.length - 1;
+  // Walk back past UTF-8 continuation bytes (10xxxxxx).
+  while (i > 0 && (buf[i]! & 0xc0) === 0x80) i--;
+  const lead = buf[i]!;
+  if ((lead & 0x80) === 0) return buf; // ASCII (1 byte), valid
+  let expectedLen = 0;
+  if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+  else return buf.subarray(0, i); // stray continuation / invalid lead byte
+  return i + expectedLen <= buf.length ? buf : buf.subarray(0, i);
+}
+
 /** Append `chunk` to a rolling tail buffer keeping only its last `cap` bytes. */
 function appendTail(buf: Buffer, chunk: Buffer, cap: number): Buffer {
   const next = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
@@ -271,7 +290,7 @@ export function createDefaultRunner(opts: DefaultRunnerOptions = {}): CommandRun
           ) {
             return;
           }
-          const text = lineBuf.toString('utf8');
+          const text = (wasCapped ? trimIncompleteUtf8Tail(lineBuf) : lineBuf).toString('utf8');
           const out = wasCapped ? `${text}…` : text;
           try {
             onOutputLine?.(stream, out);

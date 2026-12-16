@@ -8,7 +8,7 @@
  * will not reproduce on demand) and against a real temp directory, because the
  * whole point of this feature is bytes that survive on a real disk.
  */
-import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
@@ -1118,4 +1118,54 @@ test('runLogs reads and filters shift.log, reads --run directly, and follows app
     '2026-12-16T00:00:02.000Z live line 3',
     '2026-12-16T00:00:03.000Z live line 4',
   ]);
+});
+
+test('runLogs detects rotation by (dev, ino) even when the replacement file is larger than prior offset, and preserves UTF-8 across 64 KiB chunks', async () => {
+  const logDir = join(root, 'logs-rot');
+  mkdirSync(logDir, { recursive: true });
+  const rLog = runLogFile(logDir, 'run_rot');
+  writeFileSync(rLog, 'initial-small-line\n');
+
+  const ac = new AbortController();
+  const outLines: string[] = [];
+  const following = runLogs(['--log-dir', logDir, '--run', 'run_rot', '--tail', '1', '-f'], {
+    env: {},
+    out: (line) => {
+      outLines.push(line);
+      if (outLines.length >= 3) ac.abort();
+    },
+    err: () => {},
+    signal: ac.signal,
+    pollMs: 20,
+  });
+
+  await new Promise((r) => setTimeout(r, 40));
+  // Rotate the file and immediately write a LARGER new file (new inode, size > prior offset)
+  // including a 4-byte UTF-8 emoji straddling the 64 KiB chunk boundary!
+  renameSync(rLog, `${rLog}.1`);
+  const chunkStraddleLine = `${'b'.repeat(65534)}🚀after-boundary`;
+  writeFileSync(rLog, `rotated-line-bigger-than-old-offset\n${chunkStraddleLine}\n`);
+
+  assert.equal(await following, 0);
+  assert.equal(outLines[0], 'initial-small-line');
+  assert.equal(outLines[1], 'rotated-line-bigger-than-old-offset');
+  assert.equal(outLines[2], chunkStraddleLine);
+  assert.equal(outLines[2]!.includes('\uFFFD'), false, 'UTF-8 scalar across 64 KiB chunk must not corrupt');
+
+  // Also test bounded backwards tail reading on a > 128 KiB file with multi-byte UTF-8.
+  const bigLog = runLogFile(logDir, 'run_big');
+  const bigLines: string[] = [];
+  for (let i = 0; i < 200; i++) {
+    bigLines.push(`line-${String(i).padStart(3, '0')}-${'漢'.repeat(300)}`);
+  }
+  writeFileSync(bigLog, `${bigLines.join('\n')}\n`);
+  const tailOut: string[] = [];
+  const tailCode = await runLogs(['--log-dir', logDir, '--run', 'run_big', '--tail', '3'], {
+    env: {},
+    out: (l) => tailOut.push(l),
+    err: () => {},
+  });
+  assert.equal(tailCode, 0);
+  assert.deepEqual(tailOut, bigLines.slice(-3));
+  assert.equal(tailOut.some((l) => l.includes('\uFFFD')), false);
 });
