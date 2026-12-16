@@ -310,6 +310,7 @@ export function readHubRosterCache(env: Env, origin: string, account: string): H
     return { kind: 'miss', path: dir, reason: `invalid cache origin: ${message(error)}` };
   }
   let firstReason: string | undefined;
+  let sameOriginReason: string | undefined;
   let names: string[];
   try {
     names = readdirSync(dir).filter((name) => name.endsWith('.json')).sort();
@@ -342,7 +343,7 @@ export function readHubRosterCache(env: Env, origin: string, account: string): H
       continue;
     }
     if (entry.account !== account) {
-      firstReason ??= `cache is for account ${entry.account}, expected ${account}`;
+      sameOriginReason ??= `cache is for account ${entry.account}, expected ${account}`;
       continue;
     }
     if (
@@ -354,7 +355,7 @@ export function readHubRosterCache(env: Env, origin: string, account: string): H
     }
   }
   if (newest !== undefined) return newest;
-  return { kind: 'miss', path: dir, reason: firstReason ?? `no cache file at ${dir}` };
+  return { kind: 'miss', path: dir, reason: sameOriginReason ?? firstReason ?? `no cache file at ${dir}` };
 }
 
 function sourceWithFetch(prefix: string, entry: HubRosterCacheEntry): string {

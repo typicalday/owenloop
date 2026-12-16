@@ -2716,7 +2716,7 @@ async function dispatchRoster(io: CliIO, args: Args): Promise<number> {
     }
     const crew = args.positionals[2];
     const settings = loadSettings(io.env);
-    const account = io.env.OWENLOOP_ACCOUNT ?? 'default';
+    const account = io.env.OWENLOOP_ACCOUNT?.trim() || settings.defaultAccount?.trim() || 'default';
     const layers = effectiveRosterLayers(io.env, crew, { origin: settings.hubOrigin, account });
     const merged = mergeRosterLayers(layers);
     const cache = settings.hubOrigin === undefined ? undefined : readHubRosterCache(io.env, settings.hubOrigin, account);
@@ -10242,7 +10242,11 @@ async function runDoctor(io: CliIO, origin: string): Promise<DoctorResult> {
   for (const crew of [...crewNames].sort()) {
     try {
 	const settings = loadSettings(io.env);
-	const layers = effectiveRosterLayers(io.env, crew, { origin: settings.hubOrigin, account: io.env.OWENLOOP_ACCOUNT ?? 'default' });
+	const doctorAccount = io.env.OWENLOOP_ACCOUNT?.trim()
+	  || settings.defaultAccount?.trim()
+	  || agentProbe.verified?.name?.trim()
+	  || 'default';
+	const layers = effectiveRosterLayers(io.env, crew, { origin, account: doctorAccount });
       const merged = mergeRosterLayers(layers);
       const found = layers
 	.map((layer) => `${layer.source}=${layer.roster === undefined ? 'absent' : 'found'}`)

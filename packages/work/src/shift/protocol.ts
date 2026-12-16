@@ -44,6 +44,7 @@ export interface ReapedEvent {
   type: 'reaped';
   workflow: string;
   run: string;
+  step?: string;
   kind: 'exec' | 'agent-run';
   pid: number;
 }

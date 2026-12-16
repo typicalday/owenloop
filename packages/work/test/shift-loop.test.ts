@@ -4761,3 +4761,54 @@ test('agentCapLabel formats requested > cap without contradictory arithmetic', a
   await loop.iterate();
   assert.match(out.join('\n'), /agent-run cap \(2, cap 3 minus a 1-slot exec reserve \(4 requested\)\)/);
 });
+
+test('reaped events include step for both noteChildExited and reconcile paths', async () => {
+  cacheMixedBundle();
+  const { hub } = mockHub({
+    wake: [{ changed: true, cursor: 1 }],
+    perWf: cmdWf([wo('run_exit_step', 'builder'), wo('run_reconcile_step', 'cmd')]),
+  });
+  const { spawner: baseSpawner } = fakeSpawner();
+  const spawned: Array<{ run: string; pid: number }> = [];
+  const alive = new Set<number>();
+  const spawner: Spawner = (spec) => {
+    const res = baseSpawner(spec);
+    spawned.push({ run: spec.run, pid: res.pid });
+    alive.add(res.pid);
+    return res;
+  };
+  const events: Array<{ type: string; run?: string; step?: string; kind?: string }> = [];
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    workflow: 'wf1',
+    isAlive: (pid) => alive.has(pid),
+    onEvent: (event) => {
+      if (event.type === 'reaped') {
+        events.push({ type: event.type, run: event.run, step: event.step, kind: event.kind });
+      }
+    },
+  }));
+
+  await loop.iterate();
+  assert.equal(spawned.length, 2);
+  const agentSpawn = spawned.find((s) => s.run === 'run_exit_step')!;
+  const execSpawn = spawned.find((s) => s.run === 'run_reconcile_step')!;
+
+  // Path 1: noteChildExited carries step for agent-run.
+  loop.noteChildExited({
+    workflow: 'wf1',
+    run: 'run_exit_step',
+    step: 'builder',
+    kind: 'agent-run',
+    pid: agentSpawn.pid,
+  });
+
+  // Path 2: reconcile carries step from ChildRecord when pid disappears.
+  alive.delete(execSpawn.pid);
+  hub.wake = async () => ({ text: '', cursor: 1, changed: false });
+  await loop.iterate();
+
+  assert.deepEqual(events, [
+    { type: 'reaped', run: 'run_exit_step', step: 'builder', kind: 'agent-run' },
+    { type: 'reaped', run: 'run_reconcile_step', step: 'cmd', kind: 'exec' },
+  ]);
+});

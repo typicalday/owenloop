@@ -432,6 +432,7 @@ export interface ShiftLoop {
   noteChildExited(exit: {
     workflow: string;
     run: string;
+    step?: string;
     kind: 'exec' | 'agent-run';
     pid: number;
   }): void;
@@ -1406,6 +1407,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
         type: 'reaped',
         workflow: rec.workflow,
         run: rec.run,
+        ...(rec.step !== undefined ? { step: rec.step } : {}),
         kind: rec.kind ?? 'exec',
         pid: rec.pid,
       });
@@ -2791,7 +2793,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	// The hub's closed-run report is authoritative but carries no record identity.
 	removeRecordUnderDispatchLock(run);
     },
-    noteChildExited: (exit: { workflow: string; run: string; kind: 'exec' | 'agent-run'; pid: number }) => {
+    noteChildExited: (exit: { workflow: string; run: string; step?: string; kind: 'exec' | 'agent-run'; pid: number }) => {
       pendingCandidates.delete(exit.run);
       let removed = false;
       try {
@@ -2815,6 +2817,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	type: 'reaped',
 	workflow: exit.workflow,
 	run: exit.run,
+	...(exit.step !== undefined ? { step: exit.step } : {}),
 	kind: exit.kind,
 	pid: exit.pid,
       });

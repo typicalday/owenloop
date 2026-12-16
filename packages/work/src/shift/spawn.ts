@@ -153,6 +153,7 @@ export type WorkerFailureReporter = (failure: WorkerFailure) => void;
 export interface WorkerExit {
   workflow: string;
   run: string;
+  step?: string;
   kind: 'exec' | 'agent-run';
   pid: number;
   exitStatus: number | null;
@@ -378,7 +379,15 @@ export function createDefaultSpawner(
     const reportExit = (exitStatus: number | null, signal: NodeJS.Signals | null): void => {
       if (exitReported || onExit === undefined || child.pid === undefined) return;
       exitReported = true;
-      onExit({ workflow: spec.workflow, run: spec.run, kind, pid: child.pid, exitStatus, signal });
+      onExit({
+	workflow: spec.workflow,
+	run: spec.run,
+	...(spec.step !== undefined ? { step: spec.step } : {}),
+	kind,
+	pid: child.pid,
+	exitStatus,
+	signal,
+      });
     };
     child.once('error', () => {
       report(null, null, 'worker process failed to start');
