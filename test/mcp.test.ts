@@ -131,7 +131,7 @@ function resultJson(frame: Frame): unknown {
 
 // ---- handshake + tool advertising -------------------------------------------
 
-test('mcp: handshake advertises 31 tools (26 baseline + create_agent + 4 crew tools); stage_enrollment is hidden when the probe 404s', async () => {
+test('mcp: handshake advertises 34 tools (29 baseline + create_agent + 4 crew tools); stage_enrollment is hidden when the probe 404s', async () => {
   // Probe hits POST /api/stage_enrollment → 404 (route unregistered) → hidden.
   const routes: Record<string, RouteHandler> = { 'POST /api/stage_enrollment': () => ({ status: 404, json: { error: 'not_found' } }) };
   const { fetch } = routedFetch(routes);
@@ -145,11 +145,11 @@ test('mcp: handshake advertises 31 tools (26 baseline + create_agent + 4 crew to
   assert.equal(serverInfo.version, PACKAGE_VERSION);
   const names = frames[1]!.result!.tools!.map((x) => x.name);
   assert.ok(names.includes('whats_next_commands_v1'));
-  assert.equal(names.length, 31, names.join(','));
+  assert.equal(names.length, 34, names.join(','));
   assert.ok(names.includes('create_agent'));
   assert.ok(!names.includes('stage_enrollment'));
   // Sanity: the baseline names are all present.
-  for (const n of ['grant_command_lane', 'revoke_command_lane', 'whats_next', 'pending_gates', 'submit', 'reject_artifact', 'retry_artifact', 'provide_input', 'start_run', 'create_workflow', 'get_workflow', 'list_workflows', 'search_workflows', 'delete_workflow', 'get_status', 'heartbeat', 'get_order', 'release', 'publish_event', 'list_subscriptions', 'presence_ping', 'list_shifts', 'get_rosters', 'list_harness_models', 'wake']) {
+  for (const n of ['grant_command_lane', 'revoke_command_lane', 'whats_next', 'pending_gates', 'submit', 'reject_artifact', 'retry_artifact', 'provide_input', 'start_run', 'create_workflow', 'get_workflow', 'list_workflows', 'search_workflows', 'delete_workflow', 'get_status', 'heartbeat', 'get_order', 'release', 'publish_event', 'list_subscriptions', 'presence_ping', 'list_shifts', 'get_rosters', 'list_harness_models', 'get_run_routing', 'list_routing_alerts', 'list_attention', 'wake']) {
     assert.ok(names.includes(n), `missing ${n}`);
   }
   // The four crew tools are all present.
@@ -1626,4 +1626,55 @@ test('mcp: whats_next inbox mode defaults missing serve_capabilities to []', asy
   const reply = frames.find((f) => f.id === 3)!;
   assert.equal(reply.result!.isError, undefined);
   assert.deepEqual(seenBody?.serve_capabilities, []);
+});
+
+test('mcp: get_run_routing, list_routing_alerts, and list_attention wrap read-only Hub REST endpoints', async () => {
+  const seen: Array<{ method: string; path: string; query: string }> = [];
+  const { fetch } = routedFetch({
+    'POST /api/stage_enrollment': () => ({ status: 404, json: {} }),
+    'GET /api/run_routing/wf_abc': (req) => {
+      seen.push({ method: req.method, path: req.url.pathname, query: req.url.search });
+      return { status: 200, json: { text: 'routing ok', workflow: 'wf_abc', alerts: [], resolutionReports: [] } };
+    },
+    'GET /api/routing_alerts': (req) => {
+      seen.push({ method: req.method, path: req.url.pathname, query: req.url.search });
+      return { status: 200, json: { text: 'alerts ok', alerts: [{ kind: 'unservable-release' }] } };
+    },
+    'GET /api/attention': (req) => {
+      seen.push({ method: req.method, path: req.url.pathname, query: req.url.search });
+      return { status: 200, json: { text: 'attention ok', items: [{ kind: 'stalled', workflow: 'wf_abc' }] } };
+    },
+  });
+  const t = makeIo({ fetch });
+  seedHuman(t);
+
+  const { code, frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [
+    INIT,
+    call(3, 'get_run_routing', { workflow: 'wf_abc' }),
+    call(4, 'list_routing_alerts', {}),
+    call(5, 'list_routing_alerts', { workflow: 'wf_abc', limit: 25 }),
+    call(6, 'list_attention', {}),
+  ]);
+
+  assert.equal(code, 0, t.err.join('\n'));
+  assert.deepEqual(seen, [
+    { method: 'GET', path: '/api/run_routing/wf_abc', query: '' },
+    { method: 'GET', path: '/api/routing_alerts', query: '' },
+    { method: 'GET', path: '/api/routing_alerts', query: '?workflow=wf_abc&limit=25' },
+    { method: 'GET', path: '/api/attention', query: '' },
+  ]);
+  assert.deepEqual(resultJson(frames.find((f) => f.id === 3)!), {
+    text: 'routing ok',
+    workflow: 'wf_abc',
+    alerts: [],
+    resolutionReports: [],
+  });
+  assert.deepEqual(resultJson(frames.find((f) => f.id === 4)!), {
+    text: 'alerts ok',
+    alerts: [{ kind: 'unservable-release' }],
+  });
+  assert.deepEqual(resultJson(frames.find((f) => f.id === 6)!), {
+    text: 'attention ok',
+    items: [{ kind: 'stalled', workflow: 'wf_abc' }],
+  });
 });

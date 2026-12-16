@@ -494,10 +494,15 @@ test('a shift-dispatched worker\'s output lands in <run>.log and shift.log is JS
     // here rules that out. Asserted before the command ran, it would merely
     // have flaked.
     const markerLines = finalWorkerLog.split('\n').filter((line) => line.includes(MARKER));
-    assert.deepEqual(
-      markerLines,
-      [`  | ${MARKER}`],
+    assert.equal(
+      markerLines.length,
+      1,
       `the command's output must appear exactly once, relayed and prefixed: ${finalWorkerLog}`,
+    );
+    assert.match(
+      markerLines[0]!,
+      new RegExp(`^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z   \\| ${MARKER}$`),
+      `expected ISO-8601 timestamp + relayed prefix, got: ${markerLines[0]}`,
     );
     const finalShiftLog = readFileSync(shiftLogFile(logDir), 'utf8');
     assert.ok(finalShiftLog.includes('"ended"'), 'the shutdown record must be on disk too');
@@ -572,7 +577,12 @@ test('a failed worker writes a stamped failed record, though nothing in the loop
     assert.equal(failure.kind, 'exec');
     assert.equal(failure.exitStatus, 1, 'the misrouted worker exits 1');
     assert.equal(failure.signal, null, 'it exited on its own, so no signal');
-    assert.equal(failure.message, 'worker exited without completing successfully');
+    assert.match(
+      String(failure.message),
+      /is not a command order \(misroute\)/,
+      `expected diagnostic line from <run>.log, got: ${String(failure.message)}`,
+    );
+    assert.ok(String(failure.message).length <= 240);
     assert.equal(typeof failure.executable, 'string');
 
     // ── THE ENVELOPE, which is the reason this test exists ──

@@ -64,7 +64,14 @@ import {
 } from '../../../../src/lock.ts';
 import { readDispatchBundle } from '../bundle/cache.ts';
 import type { HubClient } from '../hub/client.ts';
-import { HubError, type InboxInstance, type WorkOrder } from '../hub/types.ts';
+import {
+  HubError,
+  type InboxInstance,
+  type PresenceHealth,
+  type PresenceHealthBrakedStep,
+  type PresenceHealthQuotaSummary,
+  type WorkOrder,
+} from '../hub/types.ts';
 import type { FetchedStep } from '../bundle/types.ts';
 import { isCommandStep, resolveCommandRouting } from './routing.ts';
 import {
@@ -268,6 +275,12 @@ export interface ShiftLoopOptions {
    * out a 30-minute circuit-breaker pause.
    */
   checkConfigChanged?: () => boolean;
+  /** Periodic worker-log retention sweep cadence (default 24h; `0` disables). */
+  sweepLogsIntervalMs?: number;
+  /** Best-effort worker-log sweep callback returning removed paths. */
+  sweepLogs?: () => string[];
+  /** Optional local quota-cache summary for `presence_ping` health telemetry (capped at 10). */
+  readQuotaSummary?: () => PresenceHealthQuotaSummary[];
 }
 
 export interface LockedRemovalOptions {
@@ -678,6 +691,9 @@ const HOST_PREFLIGHT_STREAK = 3;
 export const DEFAULT_HUB_CALL_TIMEOUT_MS = 30_000;
 /** Default cadence of the file-only `heartbeat` record: every five minutes. */
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 5 * 60_000;
+/** Default cadence of the periodic worker-log retention sweep: once every 24 hours. */
+export const DEFAULT_LOG_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1_000;
+const PRESENCE_HEALTH_MAX_ITEMS = 10;
 /** Floor for the watchdog's own check cadence. */
 const MIN_WATCHDOG_CHECK_MS = 1_000;
 
@@ -813,6 +829,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
   const monotonicNow = opts.monotonicNow ?? performance.now.bind(performance);
   const hubCallTimeoutMs = opts.hubCallTimeoutMs ?? DEFAULT_HUB_CALL_TIMEOUT_MS;
   const heartbeatIntervalMs = opts.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const logSweepIntervalMs = opts.sweepLogsIntervalMs ?? DEFAULT_LOG_SWEEP_INTERVAL_MS;
   const schedule = opts.schedule ?? scheduleWithInterval;
   // Issue #300 liveness. Two clocks on purpose: the wall clock is what
   // `shift status` and the records show, the monotonic one is what the
@@ -885,6 +902,8 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
   // Runtime performs the required shift-start refresh before creating this
   // loop. Start this cadence now so it is not immediately fetched twice.
   let lastRosterSync = monotonicNow();
+  // Startup already swept worker logs in `prepareShiftLogDir`; start the 24h cadence from now.
+  let lastLogSweep = monotonicNow();
   let attendedAt: number | undefined;
   /**
    * Orders returned by `whats_next` are already claimed. If the hub returns more
@@ -2386,9 +2405,69 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     for (const dir of removed) opts.out(`reaped work directory ${dir}`);
   }
 
+  function buildPresenceHealth(): PresenceHealth {
+    let running = 0;
+    try {
+      running = readChildRecords(opts.stateDir).length + readChildReservations(opts.stateDir).length;
+    } catch {
+      running = 0;
+    }
+    const free = Math.max(0, cap - running);
+    const nowMono = monotonicNow();
+    const allBraked: PresenceHealthBrakedStep[] = [];
+    for (const [brakeKey, entry] of stepBrake) {
+      if (nowMono >= entry.nextAllowedAt) continue;
+      const [workflow, step, key] = brakeKey.split('\u0000');
+      allBraked.push({
+        workflow: workflow ?? '',
+        step: step ?? '',
+        ...(key !== undefined && key !== '' ? { key } : {}),
+        failures: entry.count,
+        circuitBreaker: entry.count >= STEP_BRAKE_BREAKER_THRESHOLD,
+        remainingMs: Math.max(0, Math.round(entry.nextAllowedAt - nowMono)),
+      });
+    }
+    let quotaSummary: PresenceHealthQuotaSummary[] = [];
+    if (opts.readQuotaSummary !== undefined) {
+      try {
+        quotaSummary = opts.readQuotaSummary().slice(0, PRESENCE_HEALTH_MAX_ITEMS);
+      } catch {
+        quotaSummary = [];
+      }
+    }
+    return {
+      cap,
+      running,
+      free,
+      brakedStepsCount: allBraked.length,
+      brakedSteps: allBraked.slice(0, PRESENCE_HEALTH_MAX_ITEMS),
+      lowDisk: lowDiskReported,
+      hubFailureStreak,
+      quotaSummary,
+    };
+  }
+
   async function iteration(): Promise<number> {
     const backoffActiveAtStart = monotonicNow() < backoffUntil;
     let rateLimitedThisIteration = false;
+
+    // Periodic worker-log retention sweep (default every 24h) so long-running
+    // shifts bound disk usage without needing a restart.
+    if (
+      opts.sweepLogs !== undefined &&
+      logSweepIntervalMs > 0 &&
+      monotonicNow() - lastLogSweep >= logSweepIntervalMs
+    ) {
+      lastLogSweep = monotonicNow();
+      try {
+        const reapedLogs = opts.sweepLogs();
+        if (reapedLogs.length > 0) {
+          opts.err(`shift: reaped ${reapedLogs.length} expired worker log(s)`);
+        }
+      } catch (e) {
+        opts.err(`shift log sweep failed: ${errMsg(e)} (continuing)`);
+      }
+    }
 
     // Hub roster cache refresh is low-priority operational work. Its absence is
     // always a degraded read for children, never a reason to stop dispatch.
@@ -2458,6 +2537,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
             ...(opts.shiftId !== undefined ? { shift_id: opts.shiftId } : {}),
             ...(opts.startedAt !== undefined ? { started_at: opts.startedAt } : {}),
             ...(attendedAt !== undefined ? { attended_at: attendedAt } : {}),
+            health: buildPresenceHealth(),
           }, signal));
 	if (generation === presenceGeneration) lastPresence = monotonicNow();
       } catch (e) {

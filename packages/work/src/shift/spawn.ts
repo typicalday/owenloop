@@ -20,7 +20,7 @@
  * focused lifecycle regression uses harmless local children.
  */
 import { spawn } from 'node:child_process';
-import { closeSync, openSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 
 import { resolveOwenloopBin } from '../owenloop-bin.ts';
 import { runLogFile } from './logretention.ts';
@@ -124,6 +124,62 @@ function openWorkerLog(path: string, report: (line: string) => void): number | u
 
 function err(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+const LOG_DIAGNOSTIC_TAIL_BYTES = 8 * 1024;
+const LOG_DIAGNOSTIC_MAX_CHARS = 240;
+const LEADING_ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+/u;
+const BOILERPLATE_RELEASE_RE =
+  /^owenloop work (?:exec|agent-run): (?:released \S+ — the order re-offers on the next tick|final breath \(.*\))/u;
+
+/**
+ * Extract the last non-empty diagnostic line from a worker's `<run>.log`,
+ * reading only the bounded tail of the file and clamping the result to
+ * `maxChars` Unicode code points. Skips routine final-breath/release footer
+ * lines when a more specific preceding line is present. Never throws.
+ */
+export function readLastLogDiagnostic(
+  logPath: string,
+  maxChars: number = LOG_DIAGNOSTIC_MAX_CHARS,
+): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(logPath, 'r');
+    const size = fstatSync(fd).size;
+    if (size <= 0) return undefined;
+    const readLen = Math.min(size, LOG_DIAGNOSTIC_TAIL_BYTES);
+    const offset = size - readLen;
+    const buf = Buffer.allocUnsafe(readLen);
+    const bytesRead = readSync(fd, buf, 0, readLen, offset);
+    if (bytesRead <= 0) return undefined;
+    const lines = buf.subarray(0, bytesRead).toString('utf8').split(/\r?\n/u);
+    let fallback: string | undefined;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const stripped = lines[i]!.trim().replace(LEADING_ISO_TS_RE, '');
+      const normalized = stripped.replace(/\s+/gu, ' ').trim();
+      if (normalized === '') continue;
+      if (fallback === undefined) fallback = normalized;
+      if (BOILERPLATE_RELEASE_RE.test(normalized)) continue;
+      return clampDiagnostic(normalized, maxChars);
+    }
+    return fallback !== undefined ? clampDiagnostic(fallback, maxChars) : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+function clampDiagnostic(text: string, maxChars: number): string {
+  const points = Array.from(text);
+  if (points.length <= maxChars) return text;
+  return `${points.slice(0, Math.max(1, maxChars - 1)).join('')}…`;
 }
 
 /** Safe, bounded metadata emitted when a detached worker fails. Detached
@@ -396,7 +452,8 @@ export function createDefaultSpawner(
     child.once('exit', (code, signal) => {
       reportExit(code, signal);
       if (code === 0) return;
-      report(code, signal, 'worker exited without completing successfully');
+      const diagnostic = plan.logFile !== undefined ? readLastLogDiagnostic(plan.logFile) : undefined;
+      report(code, signal, diagnostic ?? 'worker exited without completing successfully');
     });
     child.unref();
     if (child.pid === undefined) {

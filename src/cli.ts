@@ -401,8 +401,9 @@ function runSpawnSync(
   cmd: string,
   args: string[],
   timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
 ): { status: number | null; stdout: string; stderr: string } {
-  const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: timeoutMs });
+  const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: timeoutMs, ...(env !== undefined ? { env } : {}) });
   const stderr = r.stderr || (r.error?.message ?? '');
   return { status: r.status, stdout: r.stdout ?? '', stderr };
 }
@@ -411,8 +412,12 @@ function defaultRunCommand(cmd: string, args: string[]): { status: number | null
   return runSpawnSync(cmd, args, 60_000);
 }
 
-function defaultProbeCommand(cmd: string, args: string[]): { status: number | null; stdout: string; stderr: string } {
-  return runSpawnSync(cmd, args, 5_000);
+function defaultProbeCommand(
+  cmd: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+): { status: number | null; stdout: string; stderr: string } {
+  return runSpawnSync(cmd, args, 5_000, env);
 }
 
 /** Fire-and-forget browser open — never blocks the login flow on the child. */
@@ -2178,7 +2183,7 @@ ${' '.repeat(41)}refresh the local hub-rosters cache with an agent credential
   enrollments [--hub <url>]               verify the hub's relayed enrollment grants and revocations
   mcp [--hub <url>]                       serve the hub control plane over stdio MCP (spawned by MCP hosts, not run by humans)
   work <subcommand> [args]                run execution-side shift/hold/exec/agent-run/... commands
-  shift start|list|status|add|remove|next|end [args]  run, inspect, and update local Unix-socket shift daemons
+  shift start|list|status|add|remove|next|logs|end [args]  run, inspect, tail logs, and update local Unix-socket shift daemons
   lint [<def-name>]                      check def(s) for wiring problems
   check <def> [--format text|json] [--max-depth N] [--max-states N] [--max-collection N] [--assume-provided] [--strict-inputs]
                                          bounded reachability check (stall states, true deadlocks, stuck, dead steps, declared invariants)
@@ -9287,7 +9292,12 @@ function probeCliVersion(
 
 /** Probe both harnesses using their structured installed-plugin JSON channels. */
 function probePlugin(io: CliIO): HarnessPluginState[] {
-  const run = io.runCommand ?? defaultProbeCommand;
+  // `defaultIO()` binds `runCommand` to `defaultRunCommand` (60s timeout) for
+  // mutating commands like `setup` plugin install. Read-only plugin probes must
+  // use the 5s `defaultProbeCommand` unless a test injected a custom fake.
+  const run = io.runCommand !== undefined && io.runCommand !== defaultRunCommand
+    ? io.runCommand
+    : (cmd: string, args: string[]) => defaultProbeCommand(cmd, args, io.env);
   return HARNESS_IDS.map((id) => {
     const config = HARNESS_CONFIGS[id];
     const cliFound = commandOnPath(io.env, config.cliName);

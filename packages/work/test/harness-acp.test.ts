@@ -58,6 +58,7 @@ type FakeMode =
   | 'slow-prompt'
   | 'slow-tool-prompt'
   | 'chatty-prompt'
+  | 'stderr-wedge-prompt'
   | 'max-tokens';
 
 function makeFakeAcpBinary(dir: string, logFile: string, mode: FakeMode): string {
@@ -200,6 +201,15 @@ rl.on('line', async (line) => {
         method: 'session/update',
         params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working...' } } },
       });
+      return;
+    }
+
+    if (mode === 'stderr-wedge-prompt') {
+      pendingPromptId = frame.id;
+      const iv = setInterval(() => {
+        process.stderr.write('periodic warning from wedged server\\n');
+      }, 30);
+      iv.unref();
       return;
     }
 
@@ -657,13 +667,31 @@ test('mapAcpNotification maps message chunks, thought chunks, and tool calls wit
     update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } },
   });
   assert.equal(msg.assistantChunk, 'hi');
-  assert.deepEqual(msg.event, { kind: 'progress', text: 'hi' });
+  assert.deepEqual(msg.event, { kind: 'progress', text: 'hi', delta: true });
 
   const tool = mapAcpNotification('session/update', {
     update: { sessionUpdate: 'tool_call', toolCallId: 't1', name: 'shell', status: 'in_progress' },
   });
   assert.deepEqual(tool.event, { kind: 'progress', text: 'tool_call shell in_progress t1' });
   assert.equal(tool.toolCall?.rawName, 'shell');
+
+  const richTool = mapAcpNotification('session/update', {
+    update: {
+      sessionUpdate: 'tool_call',
+      toolCallId: 't2',
+      name: 'run_command',
+      title: 'Run tests',
+      status: 'in_progress',
+      rawInput: { command: 'npm test -- --watch=false' },
+      locations: [{ path: '/repo/src/a.ts' }, { path: '/repo/src/b.ts' }],
+    },
+  });
+  assert.equal(richTool.event?.kind, 'progress');
+  if (richTool.event?.kind === 'progress') {
+    assert.match(richTool.event.text, /tool_call run_command in_progress t2/);
+    assert.match(richTool.event.text, /cmd="npm test -- --watch=false"/);
+    assert.match(richTool.event.text, /locations=\[\/repo\/src\/a\.ts, \/repo\/src\/b\.ts\]/);
+  }
 
   assert.deepEqual(mapAcpNotification('session/update', { update: { sessionUpdate: 'usage_update' } }), {});
   assert.deepEqual(mapAcpNotification('other/method', null), {});
@@ -1224,6 +1252,39 @@ test('ACP watchdog resets on live updates and uses longer tool timeout while a t
       else process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'] = prevIdle;
       if (prevToolIdle === undefined) delete process.env['OWENLOOP_ACP_TOOL_IDLE_TIMEOUT_MS'];
       else process.env['OWENLOOP_ACP_TOOL_IDLE_TIMEOUT_MS'] = prevToolIdle;
+    }
+  });
+});
+
+test('ACP watchdog does NOT reset on raw child stderr lines (wedged stderr spam still times out)', async () => {
+  await withTempDir(async (dir) => {
+    const prevBin = process.env['OWENLOOP_ANTIGRAVITY_BIN'];
+    const prevIdle = process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'];
+    try {
+      process.env['OWENLOOP_ANTIGRAVITY_BIN'] = makeFakeAcpBinary(dir, join(dir, 'stderr-wedge.log'), 'stderr-wedge-prompt');
+      process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'] = '130';
+      const events: AgentEvent[] = [];
+      await assert.rejects(
+        () => antigravityAdapter.start(
+          {
+            cwd: dir,
+            brief: 'wedged stderr',
+            owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+            permissions: normalizeStepPermissions({ permissionMode: 'full-access' }),
+          },
+          (e) => events.push(e),
+        ),
+        (err) => err instanceof HarnessIdleTimeoutError,
+      );
+      assert.ok(
+        events.some((e) => e.kind === 'progress' && e.text.includes('periodic warning from wedged server')),
+        'stderr warnings should still be logged as progress telemetry',
+      );
+    } finally {
+      if (prevBin === undefined) delete process.env['OWENLOOP_ANTIGRAVITY_BIN'];
+      else process.env['OWENLOOP_ANTIGRAVITY_BIN'] = prevBin;
+      if (prevIdle === undefined) delete process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'];
+      else process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'] = prevIdle;
     }
   });
 });

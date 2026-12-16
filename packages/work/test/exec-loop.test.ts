@@ -2906,3 +2906,75 @@ for (const accepted of [true, false]) {
     assert.equal(only(calls, 'reject').length, 1);assert.equal(only(calls, 'ask').length, 0);assert.equal(submits.length, 0);
   });
 }
+
+test('live command output streaming avoids duplicating full tail on exit and updates heartbeat progress', async () => {
+  let clock = 10_000;
+  let releaseCmd!: (r: CommandResult) => void;
+  let capturedOnOutputLine: ((stream: 'stdout' | 'stderr', line: string) => void) | undefined;
+  const runner: CommandRunner = {
+    start(_cmd, startOpts) {
+      capturedOnOutputLine = startOpts.onOutputLine;
+      return {
+        done: new Promise<CommandResult>((resolve) => {
+          releaseCmd = resolve;
+        }),
+        kill: async () => {},
+      };
+    },
+  };
+  let beatWake!: () => void;
+  let sleepCalls = 0;
+  const { hub, calls } = mockHub({ getOrder: [commandOrder()] });
+  const outs: string[] = [];
+  const errs: string[] = [];
+  const loop = createExecLoop(
+    baseOpts(hub, runner, {
+      now: () => clock,
+      out: (line) => outs.push(line),
+      err: (line) => errs.push(line),
+      heartbeatIntervalMs: 1_000,
+      sleep: async () => {
+        if (sleepCalls === 0) {
+          sleepCalls++;
+          await new Promise<void>((r) => {
+            beatWake = r;
+          });
+          return;
+        }
+        await new Promise<void>(() => {});
+      },
+    }),
+  );
+
+  const running = loop.run();
+  await macrotaskSleep();
+  assert.ok(capturedOnOutputLine !== undefined);
+  clock = 15_000;
+  capturedOnOutputLine('stdout', 'step progress line 1');
+  capturedOnOutputLine('stderr', 'step warning line 2');
+  clock = 22_000;
+  beatWake();
+  await macrotaskSleep();
+  await macrotaskSleep();
+  releaseCmd(result(0, { outputTail: 'step progress line 1\nstep warning line 2\n' }));
+  assert.equal(await running, 'submitted');
+
+  assert.deepEqual(
+    outs.filter((l) => l.includes('step progress line 1')),
+    ['  | step progress line 1'],
+    'streamed stdout line must appear exactly once',
+  );
+  assert.deepEqual(
+    errs.filter((l) => l.includes('step warning line 2')),
+    ['  | step warning line 2'],
+    'streamed stderr line must appear exactly once',
+  );
+  assert.ok(outs.some((l) => l.includes('2 line(s) streamed above')), outs.join('\n'));
+
+  const beats = only(calls, 'heartbeat');
+  assert.ok(beats.length >= 1, 'expected at least one heartbeat');
+  const beatArg = beats[0]!.arg as { progress?: { phase: string; detail?: string; lastActivityAt?: number } };
+  assert.equal(beatArg.progress?.phase, 'running_command');
+  assert.equal(beatArg.progress?.detail, 'builder (12s)');
+  assert.equal(beatArg.progress?.lastActivityAt, 15_000);
+});

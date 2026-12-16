@@ -38,6 +38,7 @@ import { PAYLOAD_MARKER, PAYLOAD_MAX_BYTES } from './payload.ts';
 
 const RETAIN_CAP_BYTES = 1024 * 1024; // 1 MiB retained per stream (for the tail)
 const TAIL_BYTES = 4096; // last 4 KiB of combined output kept in the receipt
+const LIVE_LINE_CAP_BYTES = 2048; // cap each streamed log line at 2 KiB
 const DEFAULT_GRACE_MS = 5_000; // SIGTERM → grace → SIGKILL on a group kill
 
 /** The raw execution facts a run produces; the loop wraps these into a receipt. */
@@ -75,9 +76,17 @@ export interface RunningCommand {
   kill(): Promise<void>;
 }
 
+/** Options passed to `CommandRunner.start`. */
+export interface CommandStartOptions {
+  cwd: string;
+  env?: Record<string, string | undefined>;
+  /** Optional live line sink invoked incrementally as non-marker stdout/stderr lines arrive. */
+  onOutputLine?: (stream: 'stdout' | 'stderr', line: string) => void;
+}
+
 /** The runner seam. Injected into the exec loop; faked in the loop's tests. */
 export interface CommandRunner {
-  start(command: string, opts: { cwd: string; env?: Record<string, string | undefined> }): RunningCommand;
+  start(command: string, opts: CommandStartOptions): RunningCommand;
 }
 
 /** The fully-resolved spawn arguments — pure data, asserted directly in tests. */
@@ -155,9 +164,10 @@ export function createDefaultRunner(opts: DefaultRunnerOptions = {}): CommandRun
   const sleep = opts.sleep ?? ((ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)));
 
   return {
-    start(command: string, startOpts: { cwd: string; env?: Record<string, string | undefined> }): RunningCommand {
+    start(command: string, startOpts: CommandStartOptions): RunningCommand {
       const startedAt = now();
       const plan = buildCommandPlan(command, startOpts.cwd, startOpts.env);
+      const onOutputLine = startOpts.onOutputLine;
 
       const hash = createHash('sha256'); // stdout-then-stderr, the ordered form
       const stderrHash = createHash('sha256'); // stderr alone — the degraded fallback
@@ -227,6 +237,72 @@ export function createDefaultRunner(opts: DefaultRunnerOptions = {}): CommandRun
         }
       };
 
+      // Optional live line splitter per stream. Bounded to LIVE_LINE_CAP_BYTES so
+      // a single huge line cannot consume unbounded memory; stdout payload marker
+      // lines are skipped so structured JSON payloads do not flood `<run>.log`.
+      const makeLineScanner = (stream: 'stdout' | 'stderr') => {
+        let buf = Buffer.alloc(0);
+        let capped = false;
+
+        const append = (part: Buffer): void => {
+          if (capped || part.length === 0) return;
+          const remaining = LIVE_LINE_CAP_BYTES - buf.length;
+          if (part.length > remaining) {
+            buf = Buffer.concat([buf, part.subarray(0, remaining)]);
+            capped = true;
+            return;
+          }
+          buf = Buffer.concat([buf, part]);
+        };
+
+        const flushLine = (hadNewline: boolean): void => {
+          if (buf.length === 0 && !hadNewline && !capped) return;
+          let lineBuf = buf;
+          if (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d) {
+            lineBuf = lineBuf.subarray(0, lineBuf.length - 1);
+          }
+          const wasCapped = capped;
+          buf = Buffer.alloc(0);
+          capped = false;
+          if (
+            stream === 'stdout' &&
+            lineBuf.length >= payloadMarker.length &&
+            lineBuf.subarray(0, payloadMarker.length).equals(payloadMarker)
+          ) {
+            return;
+          }
+          const text = lineBuf.toString('utf8');
+          const out = wasCapped ? `${text}…` : text;
+          try {
+            onOutputLine?.(stream, out);
+          } catch {
+            // A throwing log sink must never disrupt command execution.
+          }
+        };
+
+        return {
+          push(chunk: Buffer): void {
+            if (onOutputLine === undefined) return;
+            let offset = 0;
+            while (offset < chunk.length) {
+              const newline = chunk.indexOf(0x0a, offset);
+              const end = newline === -1 ? chunk.length : newline;
+              append(chunk.subarray(offset, end));
+              if (newline === -1) break;
+              flushLine(true);
+              offset = newline + 1;
+            }
+          },
+          end(): void {
+            if (onOutputLine === undefined) return;
+            flushLine(false);
+          },
+        };
+      };
+
+      const stdoutLineScanner = makeLineScanner('stdout');
+      const stderrLineScanner = makeLineScanner('stderr');
+
       let settled = false;
       let resolveDone!: (r: CommandResult) => void;
       const done = new Promise<CommandResult>((r) => {
@@ -236,6 +312,8 @@ export function createDefaultRunner(opts: DefaultRunnerOptions = {}): CommandRun
       const finish = (exitCode: number | null, signal: string | null, error?: string): void => {
         if (settled) return;
         finishPayloadLine();
+        stdoutLineScanner.end();
+        stderrLineScanner.end();
         settled = true;
         // Flush any stderr that arrived before stdout ended, preserving the
         // stdout-then-stderr hash ordering (a no-op when degraded — dropped).
@@ -276,9 +354,11 @@ export function createDefaultRunner(opts: DefaultRunnerOptions = {}): CommandRun
         stdoutBytes += chunk.length;
         stdoutTail = appendTail(stdoutTail, chunk, RETAIN_CAP_BYTES);
         scanPayload(chunk);
+        stdoutLineScanner.push(chunk);
       });
       child.stdout?.on('end', () => {
         finishPayloadLine();
+        stdoutLineScanner.end();
         stdoutEnded = true;
         if (!degraded) for (const c of pendingStderr) hash.update(c);
         pendingStderr.length = 0;
@@ -302,6 +382,10 @@ export function createDefaultRunner(opts: DefaultRunnerOptions = {}): CommandRun
         }
         stderrBytes += chunk.length;
         stderrTail = appendTail(stderrTail, chunk, RETAIN_CAP_BYTES);
+        stderrLineScanner.push(chunk);
+      });
+      child.stderr?.on('end', () => {
+        stderrLineScanner.end();
       });
 
       child.on('error', (e: Error) => finish(null, null, e.message));

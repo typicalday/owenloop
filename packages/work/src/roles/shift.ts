@@ -9,8 +9,10 @@
  * `next`, `end`) talk only to local Unix sockets and never contact the hub
  * directly.
  */
+import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { loadSettings } from '../settings/settings.ts';
 import { resolveStateDir } from '../shift/state.ts';
+import { resolveShiftLogDir, runLogFile, shiftLogFile } from '../shift/logretention.ts';
 import {
   assertShiftDaemonPlatform,
   resolveStateDirOverride,
@@ -49,6 +51,7 @@ function usage(): void {
       '       owenloop shift add <crew...> [--shift <name|id>] [--state-dir <p>]\n' +
       '       owenloop shift remove <crew...> [--shift <name|id>] [--state-dir <p>]\n' +
       '       owenloop shift next [--wait <seconds>] [--workflow <id>] [--shift <name|id>] [--state-dir <p>]\n' +
+      '       owenloop shift logs [--shift <name|id>] [--run <run_id>] [--workflow <wf>] [--tail <n>] [--follow|-f] [--state-dir <p>] [--log-dir <p>]\n' +
       '       owenloop shift end [<name|id>] [--shift <name|id>] [--state-dir <p>]\n',
   );
 }
@@ -419,6 +422,226 @@ async function runEnd(args: string[]): Promise<number> {
   }
 }
 
+const DEFAULT_LOGS_TAIL = 50;
+const DEFAULT_LOGS_POLL_MS = 200;
+
+export interface ParsedLogsArgs {
+  shift?: string;
+  run?: string;
+  workflow?: string;
+  tail: number;
+  follow: boolean;
+  stateDir?: string;
+  logDir?: string;
+  error?: string;
+}
+
+export function parseLogsArgs(args: string[]): ParsedLogsArgs {
+  const parsed: ParsedLogsArgs = { tail: DEFAULT_LOGS_TAIL, follow: false };
+  const valueFlags = new Set(['--shift', '--run', '--workflow', '--tail', '--state-dir', '--log-dir']);
+  for (let i = 0; i < args.length; i++) {
+    const raw = args[i]!;
+    if (raw === '-f' || raw === '--follow') {
+      parsed.follow = true;
+      continue;
+    }
+    const name = raw.startsWith('--') && raw.includes('=') ? raw.slice(0, raw.indexOf('=')) : raw;
+    if (name === '--follow') {
+      return { ...parsed, error: '--follow takes no value' };
+    }
+    if (valueFlags.has(name)) {
+      const eq = raw.indexOf('=');
+      const value = eq !== -1 ? raw.slice(eq + 1) : args[++i];
+      if (value === undefined || value.trim() === '' || (eq === -1 && value.startsWith('--'))) {
+        return { ...parsed, error: `missing value for ${name}` };
+      }
+      if (name === '--shift') parsed.shift = value.trim();
+      else if (name === '--run') parsed.run = value.trim();
+      else if (name === '--workflow') parsed.workflow = value.trim();
+      else if (name === '--state-dir') parsed.stateDir = value;
+      else if (name === '--log-dir') parsed.logDir = value;
+      else if (name === '--tail') {
+        const n = intValue(value, '--tail');
+        if (typeof n !== 'number') return { ...parsed, error: n };
+        parsed.tail = n;
+      }
+      continue;
+    }
+    return { ...parsed, error: `unknown option '${raw}'` };
+  }
+  return parsed;
+}
+
+export interface ShiftLogsDeps {
+  env?: Record<string, string | undefined>;
+  out?: (line: string) => void;
+  err?: (line: string) => void;
+  signal?: AbortSignal;
+  pollMs?: number;
+}
+
+function matchesShiftLogLine(line: string, parsed: ParsedLogsArgs): boolean {
+  if (parsed.run !== undefined) return true;
+  if (parsed.workflow === undefined && parsed.shift === undefined) return true;
+  let obj: unknown;
+  try {
+    obj = JSON.parse(line);
+  } catch {
+    return false;
+  }
+  if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) return false;
+  const record = obj as Record<string, unknown>;
+  if (parsed.workflow !== undefined && record['workflow'] !== parsed.workflow) return false;
+  if (
+    parsed.shift !== undefined &&
+    record['shift'] !== parsed.shift &&
+    record['shiftId'] !== parsed.shift
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export async function runLogs(args: string[], deps: ShiftLogsDeps = {}): Promise<number> {
+  const out = deps.out ?? ((line: string): void => void process.stdout.write(`${line}\n`));
+  const err = deps.err ?? ((line: string): void => void process.stderr.write(`${line}\n`));
+  const env = deps.env ?? process.env;
+  const parsed = parseLogsArgs(args);
+  if (parsed.error !== undefined) {
+    err(`owenloop shift logs: ${parsed.error}`);
+    usage();
+    return 2;
+  }
+
+  let settingsStateDir: string | undefined;
+  let settingsLogDir: string | undefined;
+  try {
+    const settings = loadSettings(env);
+    settingsStateDir = settings.stateDir;
+    settingsLogDir = settings.shiftLogDir;
+  } catch (error) {
+    if (parsed.logDir === undefined) {
+      err(`owenloop shift logs: ${error instanceof Error ? error.message : String(error)}`);
+      return 1;
+    }
+  }
+
+  let logDir: string;
+  try {
+    if (parsed.logDir !== undefined) {
+      logDir = resolveShiftLogDir(parsed.logDir, env, settingsLogDir, '.');
+    } else {
+      const stateDirOverride = resolveStateDirOverride(parsed.stateDir, env, settingsStateDir);
+      const baseStateDir = resolveStateDir(env, stateDirOverride);
+      logDir = resolveShiftLogDir(undefined, env, settingsLogDir, baseStateDir);
+    }
+  } catch (error) {
+    err(`owenloop shift logs: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+
+  const targetPath = parsed.run !== undefined
+    ? runLogFile(logDir, parsed.run)
+    : shiftLogFile(logDir);
+
+  let offset = 0;
+  let fileFound = false;
+  try {
+    const raw = readFileSync(targetPath);
+    fileFound = true;
+    offset = raw.length;
+    const text = raw.toString('utf8');
+    const lines = text.split(/\r?\n/u);
+    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    const matched = lines.filter((line) => line !== '' && matchesShiftLogLine(line, parsed));
+    const slice = parsed.tail === 0 ? [] : matched.slice(-parsed.tail);
+    for (const line of slice) out(line);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' || !parsed.follow) {
+      err(
+        code === 'ENOENT'
+          ? `owenloop shift logs: log file not found: ${targetPath}`
+          : `owenloop shift logs: cannot read ${targetPath}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return 1;
+    }
+  }
+
+  if (!parsed.follow) return 0;
+
+  if (!fileFound) {
+    err(`owenloop shift logs: waiting for ${targetPath}...`);
+  }
+
+  let partial = '';
+  const drain = (): void => {
+    let size: number;
+    try {
+      size = statSync(targetPath).size;
+    } catch {
+      offset = 0;
+      partial = '';
+      return;
+    }
+    if (size < offset) {
+      // File was rotated or truncated — resume from start of the new file.
+      offset = 0;
+      partial = '';
+    }
+    if (size === offset) return;
+    let fd: number | undefined;
+    try {
+      fd = openSync(targetPath, 'r');
+      const toRead = size - offset;
+      const buf = Buffer.allocUnsafe(toRead);
+      const bytesRead = readSync(fd, buf, 0, toRead, offset);
+      if (bytesRead <= 0) return;
+      offset += bytesRead;
+      partial += buf.subarray(0, bytesRead).toString('utf8');
+      let nl = partial.indexOf('\n');
+      while (nl !== -1) {
+        const line = partial.slice(0, nl).replace(/\r$/u, '');
+        partial = partial.slice(nl + 1);
+        if (line !== '' && matchesShiftLogLine(line, parsed)) out(line);
+        nl = partial.indexOf('\n');
+      }
+    } catch {
+      // File may be mid-rotation; retry on the next tick.
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
+  if (deps.signal?.aborted) return 0;
+
+  return new Promise<number>((resolve) => {
+    const timer = setInterval(drain, deps.pollMs ?? DEFAULT_LOGS_POLL_MS);
+    const finish = (): void => {
+      clearInterval(timer);
+      process.off('SIGINT', finish);
+      process.off('SIGTERM', finish);
+      deps.signal?.removeEventListener('abort', finish);
+      drain();
+      if (partial !== '') {
+        const tailLine = partial.replace(/\r$/u, '');
+        if (tailLine !== '' && matchesShiftLogLine(tailLine, parsed)) out(tailLine);
+        partial = '';
+      }
+      resolve(0);
+    };
+    process.once('SIGINT', finish);
+    process.once('SIGTERM', finish);
+    deps.signal?.addEventListener('abort', finish, { once: true });
+  });
+}
+
 export async function run(args: string[]): Promise<number> {
   const [command, ...rest] = args;
   if (command === undefined || command === '--help' || command === '-h' || command === 'help') {
@@ -443,6 +666,7 @@ export async function run(args: string[]): Promise<number> {
   if (command === 'add') return runCrewEdit('add', rest);
   if (command === 'remove') return runCrewEdit('remove', rest);
   if (command === 'next') return runNext(rest);
+  if (command === 'logs') return runLogs(rest);
   if (command === 'end') return runEnd(rest);
   process.stderr.write(`owenloop shift: unknown command '${command}'\n`);
   usage();

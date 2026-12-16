@@ -310,6 +310,17 @@ test('whats_next carries serve_crews and the default empty serving set for a nar
   assert.deepEqual(perWfWhatsNext(calls), { workflow: 'wf1', serve_crews: ['a'], serve_capabilities: [] });
 });
 
+const IDLE_HEALTH = {
+  cap: 3,
+  running: 0,
+  free: 3,
+  brakedStepsCount: 0,
+  brakedSteps: [],
+  lowDisk: false,
+  hubFailureStreak: 0,
+  quotaSummary: [],
+};
+
 test('the computed serving set is sent on inbox, targeted, and presence requests', async () => {
   const { hub, calls } = mockHub({
     wake: [{ changed: true, cursor: 1 }],
@@ -337,6 +348,7 @@ test('the computed serving set is sent on inbox, targeted, and presence requests
     name: 'box',
     serve_crews: [],
     serve_capabilities: ['build', 'review:deep'],
+    health: IDLE_HEALTH,
   });
 
   const exposed = loop.getServeCapabilities();
@@ -701,7 +713,7 @@ test('presence pings on its own cadence, carrying name, serve crews, and serving
   await loop.run();
   const pings = calls.filter((c) => c.verb === 'presence');
   assert.equal(pings.length, 2); // t=0 and t=60000, not the t=30000 tick
-  assert.deepEqual(pings[0]!.arg, { name: 'box', serve_crews: ['x'], serve_capabilities: [] });
+  assert.deepEqual(pings[0]!.arg, { name: 'box', serve_crews: ['x'], serve_capabilities: [], health: IDLE_HEALTH });
 });
 
 for (const wallJump of [-1_000_000_000, 1_000_000_000]) {
@@ -740,7 +752,7 @@ test('presence carries shift_id + started_at when the role sets them', async () 
   ).run();
   const pings = calls.filter((c) => c.verb === 'presence');
   assert.equal(pings.length, 1);
-  assert.deepEqual(pings[0]!.arg, { name: 'box', serve_crews: [], serve_capabilities: [], shift_id: 'shf_abc', started_at: 12345 });
+  assert.deepEqual(pings[0]!.arg, { name: 'box', serve_crews: [], serve_capabilities: [], shift_id: 'shf_abc', started_at: 12345, health: IDLE_HEALTH });
 });
 
 test('a presence failure does not kill the loop', async () => {
@@ -775,6 +787,7 @@ test('a roster cache refresh failure logs continuing and does not stop dispatch'
 		name: 'box',
 		serve_crews: [],
 		serve_capabilities: ['after'],
+		health: IDLE_HEALTH,
 	});
 	assert.match(errors.join('\n'), /roster sync failed: hub unavailable \(continuing\)/u);
 	assert.deepEqual(events.filter((event) => event.type === 'hub-error'), [
@@ -805,6 +818,7 @@ test('a throwing serving-set computation retains the last advertisement and does
 		name: 'box',
 		serve_crews: [],
 		serve_capabilities: ['last-good'],
+		health: IDLE_HEALTH,
 	});
 	assert.equal(count(calls, 'wake'), 1);
 });
@@ -1574,6 +1588,7 @@ test('setShift updates the live name, crews, and serving set on the next presenc
 		name: 'shiftB',
 		serve_crews: ['project-bar'],
 		serve_capabilities: ['for-project-bar'],
+		health: IDLE_HEALTH,
 	});
 	assert.deepEqual(loop.getServeCapabilities(), ['for-project-bar']);
 });
@@ -1626,6 +1641,7 @@ test('roster refresh recomputes the serving set before the next hub requests', a
 		name: 'box',
 		serve_crews: [],
 		serve_capabilities: ['after'],
+		health: IDLE_HEALTH,
 	});
 	assert.deepEqual(perWfWhatsNext(calls), {
 		workflow: 'wf1',
@@ -1645,7 +1661,7 @@ test('setShift is a partial update: an omitted field leaves that part of the shi
 
   await loop.iterate();
   const pings = calls.filter((c) => c.verb === 'presence');
-  assert.deepEqual(pings[0]!.arg, { name: 'z', serve_crews: ['y'], serve_capabilities: [] });
+  assert.deepEqual(pings[0]!.arg, { name: 'z', serve_crews: ['y'], serve_capabilities: [], health: IDLE_HEALTH });
 });
 
 test('setShift makes the next presence ping due immediately, even mid-cadence (control: a plain tick does not ping early)', async () => {
@@ -1680,7 +1696,7 @@ test('setShift({serveCrews: []}) sends serve_crews: [] on the wire, not omitted'
   loop.setShift({ serveCrews: [] });
   await loop.iterate();
   const pings = calls.filter((c) => c.verb === 'presence');
-  assert.deepEqual(pings[0]!.arg, { name: 'box', serve_crews: [], serve_capabilities: [] });
+  assert.deepEqual(pings[0]!.arg, { name: 'box', serve_crews: [], serve_capabilities: [], health: IDLE_HEALTH });
 });
 
 // ---- spawn seam -------------------------------------------------------------
@@ -4811,4 +4827,77 @@ test('reaped events include step for both noteChildExited and reconcile paths', 
     { type: 'reaped', run: 'run_exit_step', step: 'builder', kind: 'agent-run' },
     { type: 'reaped', run: 'run_reconcile_step', step: 'cmd', kind: 'exec' },
   ]);
+});
+
+test('presence_ping carries health snapshot (cap/running/free/brakedSteps/lowDisk/hubFailureStreak/quotaSummary capped at 10)', async () => {
+  const { hub, calls } = mockHub({
+    wake: [{ changed: false, cursor: 0 }],
+  });
+  const { spawner } = fakeSpawner();
+  let monotonic = 0;
+  const manyQuotas = Array.from({ length: 14 }, (_, i) => ({
+    harness: 'h',
+    pool: `pool-${i}`,
+    status: 'ok',
+    shortRemaining: 0.8,
+  }));
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    workflow: 'wf1',
+    cap: 5,
+    monotonicNow: () => monotonic,
+    presenceIntervalMs: 60_000,
+    readQuotaSummary: () => manyQuotas,
+  }));
+
+  await loop.iterate();
+  const pings = calls.filter((c) => c.verb === 'presence');
+  assert.equal(pings.length, 1);
+  const health = (pings[0]!.arg as { health?: {
+    cap: number;
+    running: number;
+    free: number;
+    brakedStepsCount: number;
+    brakedSteps: unknown[];
+    lowDisk: boolean;
+    hubFailureStreak: number;
+    quotaSummary: unknown[];
+  } }).health;
+  assert.ok(health !== undefined);
+  assert.equal(health.cap, 5);
+  assert.equal(health.running, 0);
+  assert.equal(health.free, 5);
+  assert.equal(health.brakedStepsCount, 0);
+  assert.equal(health.lowDisk, false);
+  assert.equal(health.hubFailureStreak, 0);
+  assert.equal(health.quotaSummary.length, 10, 'quotaSummary must be capped at 10 entries');
+});
+
+test('periodic sweepLogs runs inside shift loop once sweepLogsIntervalMs elapses', async () => {
+  const { hub } = mockHub({ wake: [{ changed: false, cursor: 0 }] });
+  const { spawner } = fakeSpawner();
+  let monotonic = 1_000;
+  let sweepCalls = 0;
+  const errs: string[] = [];
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    workflow: 'wf1',
+    monotonicNow: () => monotonic,
+    sweepLogsIntervalMs: 10_000,
+    sweepLogs: () => {
+      sweepCalls++;
+      return ['/tmp/run_old.log'];
+    },
+    err: (l) => errs.push(l),
+  }));
+
+  await loop.iterate();
+  assert.equal(sweepCalls, 0, 'startup already swept — do not sweep again immediately');
+
+  monotonic = 10_999;
+  await loop.iterate();
+  assert.equal(sweepCalls, 0);
+
+  monotonic = 11_000;
+  await loop.iterate();
+  assert.equal(sweepCalls, 1);
+  assert.ok(errs.some((l) => l.includes('reaped 1 expired worker log(s)')), errs.join('\n'));
 });

@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { mainAsync } from '../src/cli.ts';
+import { defaultIO, mainAsync } from '../src/cli.ts';
 import { kcHuman, kcKey, makeIdentityHub, makeIo, routedFetch } from './hubkit.ts';
 import { owenloopSettingsPath } from '../src/work-settings.ts';
 import { crewRosterPath, encodedCrewRosterDir, encodeCrewRosterFilename } from '../packages/work/src/settings/roster.ts';
@@ -401,6 +401,31 @@ test('doctor reports a boundary-length legacy roster inside the reserved codec d
 
   assert.equal(await mainAsync(['doctor', '--hub', HUB], t.io), 0, t.err.join('\n'));
   assert.ok(t.err.join('\n').includes(`✓ crew roster (${crew})`));
+  assertNoOlpErr(t);
+});
+
+test('doctor plugin probe uses the 5s probe timeout even when defaultIO().runCommand is set', async () => {
+  const binDir = mkdtempSync(join(tmpdir(), 'owenloop-doctor-slow-probe-'));
+  const claudeBin = join(binDir, 'claude');
+  writeFileSync(
+    claudeBin,
+    '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.0.0"; exit 0; fi\nexec sleep 30\n',
+    { mode: 0o755 },
+  );
+  const { routes } = makeIdentityHub({ identities: [] });
+  const { fetch } = routedFetch(routes);
+  const t = makeIo({ fetch, env: { PATH: `${binDir}:/bin:/usr/bin` } });
+  t.io.runCommand = defaultIO().runCommand;
+  seedHuman(t.store);
+  writeSettings(t.io.env, ORIGIN);
+
+  const started = Date.now();
+  await mainAsync(['doctor', '--hub', HUB], t.io);
+  const elapsedMs = Date.now() - started;
+  assert.ok(
+    elapsedMs < 12_000,
+    `expected plugin probe to time out near 5s instead of 60s, took ${elapsedMs}ms`,
+  );
   assertNoOlpErr(t);
 });
 

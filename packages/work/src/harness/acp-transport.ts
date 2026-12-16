@@ -65,6 +65,7 @@ export const DEFAULT_ACP_TOOL_IDLE_TIMEOUT_MS = 10 * 60_000;
 const TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error', 'denied']);
 const CANCEL_SETTLE_MS = 2_000;
 const PROGRESS_TEXT_CAP = 2_000;
+const TOOL_SUMMARY_CAP = 120;
 const MAX_CACHED_TOOL_CALLS = 256;
 
 const MOUNT_ENV_KEEP = ['HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME'] as const;
@@ -221,6 +222,11 @@ function str(v: unknown): string | undefined {
 
 function cap(text: string): string {
   return text.length > PROGRESS_TEXT_CAP ? `${text.slice(0, PROGRESS_TEXT_CAP)}…` : text;
+}
+
+function summarize(text: string, maxChars = TOOL_SUMMARY_CAP): string {
+  const oneLine = text.replace(/\s+/gu, ' ').trim();
+  return oneLine.length > maxChars ? `${oneLine.slice(0, maxChars - 1)}…` : oneLine;
 }
 
 function describe(err: unknown): string {
@@ -657,25 +663,44 @@ export function mapAcpNotification(
       if (text === undefined || text === '') return {};
       return {
         assistantChunk: text,
-        event: { kind: 'progress', text: cap(text) },
+        event: { kind: 'progress', text: cap(text), delta: true },
       };
     }
 
     case 'agent_thought_chunk': {
       const text = extractTextFromContent(update['content']) ?? str(update['text']);
       if (text === undefined || text === '') return {};
-      return { event: { kind: 'progress', text: cap(text) } };
+      return { event: { kind: 'progress', text: cap(text), delta: true } };
     }
 
     case 'tool_call':
     case 'tool_call_update': {
       const parsed = parseAcpToolCall(update);
       const status = str(update['status']);
+      const command = extractCommandString(parsed.rawInput);
+      const distinctTitle =
+        parsed.title !== undefined && parsed.title !== parsed.name ? parsed.title : undefined;
+      const summaryParts: string[] = [];
+      if (command !== undefined) {
+        const clean = summarize(command);
+        if (clean !== '') summaryParts.push(`cmd="${clean}"`);
+      } else if (distinctTitle !== undefined) {
+        const clean = summarize(distinctTitle);
+        if (clean !== '') summaryParts.push(`title="${clean}"`);
+      }
+      if (parsed.locations.length > 0) {
+        const shown = parsed.locations.slice(0, 3).map((loc) => summarize(loc, 80)).filter((loc) => loc !== '');
+        if (shown.length > 0) {
+          const suffix = parsed.locations.length > 3 ? `, +${parsed.locations.length - 3} more` : '';
+          summaryParts.push(`locations=[${shown.join(', ')}${suffix}]`);
+        }
+      }
       const parts = [
         kind,
         parsed.name,
         ...(status !== undefined ? [status] : []),
         ...(parsed.toolCallId !== 'unknown' ? [parsed.toolCallId] : []),
+        ...summaryParts,
       ];
       return {
         event: { kind: 'progress', text: cap(parts.join(' ')) },
@@ -918,7 +943,9 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
         throw new Error(`'${method}' is not supported by this host`);
       },
       onStderr: (line) => {
-        if (shouldEmitPromptUpdates()) getActivityTracker()?.onActivity();
+        // Raw child stderr must NOT reset the ACP idle timer: a wedged server
+        // emitting periodic stderr warnings would otherwise defeat the 3m/10m
+        // silence ceiling without producing any real JSON-RPC progress.
         const text = cap(line);
         onEvent({ kind: 'progress', text, failure: text });
       },

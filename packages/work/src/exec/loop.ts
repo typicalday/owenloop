@@ -48,7 +48,7 @@ import { join, resolve } from 'node:path';
 import { isExistingDirectory, isWorkdirAllowed } from '../agent/workdir.ts';
 import { createLeaseLoop, type LeaseOutcome, type StopOptions } from '../lease/loop.ts';
 import type { HubClient } from '../hub/client.ts';
-import { HubError, type ContactHolder, type GetOrderResponse, type OrderPacket, type SubmitRequest } from '../hub/types.ts';
+import { HubError, type ContactHolder, type GetOrderResponse, type HeartbeatProgress, type OrderPacket, type SubmitRequest } from '../hub/types.ts';
 import type { CommandRunner, CommandResult, RunningCommand } from './runner.ts';
 import type { InstructionResolver } from './instructions.ts';
 import { PAYLOAD_FILE_ENV, PAYLOAD_MAX_BYTES, readPayloadFile, resolvePayload } from './payload.ts';
@@ -424,6 +424,11 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
   let leasePromise: Promise<LeaseOutcome> | undefined;
   let leaseOutcome: LeaseOutcome | undefined;
   let signingCancel: AbortController | undefined;
+  let commandPhase: 'starting' | 'running_command' | 'submitting' = 'starting';
+  let currentStep: string | undefined;
+  let commandStartedAt: number | undefined;
+  let lastCommandActivityAt: number = opts.now();
+  let streamedLines = 0;
 
   let resolveOrder: ((res: GetOrderResponse) => void) | undefined;
   const orderReady = new Promise<GetOrderResponse>((r) => {
@@ -437,6 +442,21 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
     role: 'exec',
     holder: opts.holder,
     onOrder: (res) => resolveOrder?.(res),
+    getProgress: (): HeartbeatProgress => {
+      if (commandPhase === 'running_command' && commandStartedAt !== undefined) {
+        const elapsedSec = Math.max(0, Math.floor((opts.now() - commandStartedAt) / 1_000));
+        return {
+          phase: 'running_command',
+          detail: currentStep !== undefined ? `${currentStep} (${elapsedSec}s)` : `${elapsedSec}s`,
+          lastActivityAt: lastCommandActivityAt,
+        };
+      }
+      return {
+        phase: commandPhase,
+        ...(currentStep !== undefined ? { detail: currentStep } : {}),
+        lastActivityAt: lastCommandActivityAt,
+      };
+    },
     sleep: opts.sleep,
     now: opts.now,
     out: opts.out,
@@ -664,7 +684,7 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
    * machine silently reintroduce this exact bug. Each line is prefixed so the
    * child's words are never mistaken for exec's own.
   */
-  function relayChildOutput(result: CommandResult, step: string): void {
+  function relayChildOutput(result: CommandResult, step: string, alreadyStreamed: number): void {
     const succeeded = commandSucceeded(result);
     // TWO CHANNELS ON PURPOSE, and this is not tidiness to be refactored away.
     // `opts.err` is the channel a reader treats as trouble; routing a green
@@ -672,6 +692,14 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
     // problem. A successful command's output is a RECORD, a failed one's is a
     // DIAGNOSIS. Do not unify them.
     const write = succeeded ? opts.out : opts.err;
+    if (alreadyStreamed > 0) {
+      if (succeeded) {
+        write(`owenloop work exec: the command for step '${step}' succeeded (${alreadyStreamed} line(s) streamed above)`);
+      } else {
+        write(`owenloop work exec: the command for step '${step}' ${describeCommandFailure(result)} (${alreadyStreamed} line(s) streamed above)`);
+      }
+      return;
+    }
     if (succeeded) {
       write(`owenloop work exec: the command for step '${step}' succeeded; its output follows`);
     } else {
@@ -809,9 +837,12 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
       return 'killed';
     }
 
+    commandPhase = 'submitting';
+    lastCommandActivityAt = opts.now();
+
     // Before any of the branches below decide what to do about the failure.
     // Every one of them is reachable with a useless log otherwise.
-    relayChildOutput(result, order.step);
+    relayChildOutput(result, order.step, streamedLines);
 
     // Read AFTER the child exited, and only on this path. The lease-terminal
     // path never reaches here (see the `finally` at the spawn site: it can unlink
@@ -1289,7 +1320,15 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
               'A future release will require a step to declare this inheritance explicitly.',
           );
         }
-        const startOptions = { cwd, env: childEnv };
+        currentStep = order.step;
+        streamedLines = 0;
+        const onOutputLine = (stream: 'stdout' | 'stderr', line: string): void => {
+          streamedLines++;
+          lastCommandActivityAt = opts.now();
+          const write = stream === 'stderr' ? opts.err : opts.out;
+          write(`  | ${line}`);
+        };
+        const startOptions = { cwd, env: childEnv, onOutputLine };
         if (revalidate) {
           let reason: string | undefined;
 	  try {
@@ -1306,6 +1345,9 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
           }
         }
 	if (signalled || leaseOutcome !== undefined) return mapNoHold(await leasePromise!);
+        commandPhase = 'running_command';
+        commandStartedAt = opts.now();
+        lastCommandActivityAt = commandStartedAt;
         cmd = runner.start(resolvedCommand, startOptions);
       } catch (e) {
 	return deliverCommandResult(machineryFailure(e), order, resolvedCommand, payloadFile);

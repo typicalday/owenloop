@@ -71,7 +71,7 @@ export type AgentEvent =
    * after the synchronous started-event gate. They never affect task outcome,
    * hub confirmation, or release behavior, and adapters may omit either.
    */
-  | { kind: 'progress'; text: string; model?: string; failure?: string }
+  | { kind: 'progress'; text: string; model?: string; failure?: string; delta?: true }
   /** The completed top-level assistant reply, assembled by the owning adapter.
    * Unlike `progress`, this is suitable for a caller that explicitly needs the
    * final response rather than transport, tool, reasoning, or stderr telemetry. */

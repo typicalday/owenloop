@@ -125,3 +125,35 @@ test('kill() is idempotent and safe to call after the command already settled', 
   await running.kill(); // must not throw
   await running.kill();
 });
+
+test('onOutputLine streams stdout and stderr incrementally, skips payload markers, and caps line length', async () => {
+  const runner = createDefaultRunner();
+  const seen: Array<{ stream: 'stdout' | 'stderr'; line: string }> = [];
+  const longLine = 'A'.repeat(3000);
+  const cmd = [
+    'printf "hello stdout\\n"',
+    'printf "hello stderr\\n" 1>&2',
+    'printf "##owenloop:payload##{\\"ok\\":true}\\n"',
+    `printf "${longLine}\\n"`,
+    'printf "trailing-no-newline"',
+  ].join('; ');
+  const res = await runner.start(cmd, {
+    cwd: CWD,
+    onOutputLine: (stream, line) => seen.push({ stream, line }),
+  }).done;
+
+  assert.equal(res.exitCode, 0);
+  assert.equal(res.payloadLine, '{"ok":true}');
+  assert.ok(seen.some((e) => e.stream === 'stdout' && e.line === 'hello stdout'), JSON.stringify(seen));
+  assert.ok(seen.some((e) => e.stream === 'stderr' && e.line === 'hello stderr'), JSON.stringify(seen));
+  assert.ok(seen.some((e) => e.stream === 'stdout' && e.line === 'trailing-no-newline'), JSON.stringify(seen));
+  assert.equal(
+    seen.some((e) => e.line.includes('##owenloop:payload##')),
+    false,
+    'payload marker lines must not be streamed to logs',
+  );
+  const capped = seen.find((e) => e.stream === 'stdout' && e.line.startsWith('AAAA'));
+  assert.ok(capped !== undefined, 'expected capped long line');
+  assert.ok(capped.line.endsWith('…'));
+  assert.ok(Buffer.byteLength(capped.line, 'utf8') <= 2052, `expected <= ~2 KiB, got ${Buffer.byteLength(capped.line, 'utf8')}`);
+});
