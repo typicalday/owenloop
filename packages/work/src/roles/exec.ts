@@ -178,9 +178,13 @@ export interface RunDeps {
   holderId?: string;
 }
 
+export function formatTimestampedLine(line: string, now: () => number = Date.now): string {
+  return `${new Date(now()).toISOString()} ${line}\n`;
+}
+
 export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
-  const out = deps.out ?? ((line: string): void => void process.stdout.write(`${line}\n`));
-  const err = deps.err ?? ((line: string): void => void process.stderr.write(`${line}\n`));
+  const out = deps.out ?? ((line: string): void => void process.stdout.write(formatTimestampedLine(line)));
+  const err = deps.err ?? ((line: string): void => void process.stderr.write(formatTimestampedLine(line)));
   const parsed = parseArgs(args);
   if (parsed.error !== undefined) {
     err(`owenloop work exec: ${parsed.error}`);

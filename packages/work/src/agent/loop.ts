@@ -64,7 +64,7 @@ import { createApprovalRequester } from './approvals.ts';
 
 import { createLeaseLoop, type LeaseLoop, type LeaseLoopOptions, type LeaseOutcome } from '../lease/loop.ts';
 import type { HubClient } from '../hub/client.ts';
-import { HubError, type ContactHolder, type GetOrderResponse, type OrderPacket, type ResolutionPayload } from '../hub/types.ts';
+import { HubError, type ContactHolder, type GetOrderResponse, type HeartbeatProgress, type OrderPacket, type ResolutionPayload } from '../hub/types.ts';
 import type { ConsumedVerifier } from '../consumed-verifier.ts';
 import type { TrustedInputAdmission } from '../hosted/trusted-input-admission.ts';
 import type { NormalizedStepSpec } from '../bundle/types.ts';
@@ -191,6 +191,30 @@ const DEFAULT_RECOVERY_STOP_GRACE_MS = 5_000;
 const HARNESS_FAILURE_TAIL_SIZE = 4;
 const HARNESS_FAILURE_FRAGMENT_CAP = 700;
 const HARNESS_FAILURE_TAIL_CAP = 2_000;
+const NO_SUBMIT_RELEASE_REASON_CAP = 240;
+const SELECTION_REASON_CAP = 256;
+const PROGRESS_DELTA_LINE_CAP = 2_000;
+const HEARTBEAT_TOOL_NAME_CAP = 64;
+const TERMINAL_TOOL_WORDS = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error', 'denied']);
+const ACTIVE_TOOL_WORDS = new Set(['in_progress', 'pending', 'running', 'started']);
+
+const RELEASE_SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/giu, '$1[REDACTED]'],
+  [/\bsk-[A-Za-z0-9_-]{12,}/gu, '[REDACTED]'],
+  [/\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{16,}/gu, '[REDACTED]'],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}/gu, '[REDACTED]'],
+  [/\bxox[bpas]-[A-Za-z0-9-]{10,}/gu, '[REDACTED]'],
+  [/\bolp_[A-Za-z0-9_-]{8,}/gu, '[REDACTED]'],
+];
+
+/** Redact common credential/token patterns before sending failure context off-host. */
+export function redactReleaseSecrets(text: string): string {
+  let out = text;
+  for (const [pattern, replacement] of RELEASE_SECRET_PATTERNS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
 
 export interface AgentRunLoopOptions {
   hub: HubClient;
@@ -623,11 +647,139 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
   let reportRecoveryPersistenceFailure: ((error: unknown) => void) | undefined;
   /** Provider-selected model, when a harness reports it after its synchronous start gate. */
   let runtimeModel: string | undefined;
-  /** Recent unique harness diagnostics for the capability-silent no-submit log only. */
+  /** Recent unique harness diagnostics for no-submit release context and logs. */
   const harnessFailures: string[] = [];
+  /** Buffered streamed text deltas flushed on newline, cap, or non-delta event. */
+  let progressDeltaBuffer = '';
+  /** Advisory heartbeat progress state (observability only). */
+  let progressPhase: 'starting' | 'running_tool' | 'waiting_model' | 'confirming' = 'starting';
+  let progressDetail: string | undefined;
+  let lastProgressActivityAt: number = opts.now();
 
   function oneLine(text: string): string {
     return text.replace(/\s+/gu, ' ').trim();
+  }
+
+  function truncateChars(text: string, maxChars: number): string {
+    const clean = oneLine(text);
+    return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
+  }
+
+  function flushProgressDelta(): void {
+    if (progressDeltaBuffer === '') return;
+    const cleaned = progressDeltaBuffer.replace(/\r$/u, '');
+    progressDeltaBuffer = '';
+    if (cleaned !== '') opts.err(`owenloop work agent-run: ${cleaned}`);
+  }
+
+  function appendProgressDelta(chunk: string): void {
+    progressDeltaBuffer += chunk;
+    let nl = progressDeltaBuffer.indexOf('\n');
+    while (nl !== -1) {
+      const line = progressDeltaBuffer.slice(0, nl).replace(/\r$/u, '');
+      progressDeltaBuffer = progressDeltaBuffer.slice(nl + 1);
+      if (line !== '') opts.err(`owenloop work agent-run: ${line}`);
+      nl = progressDeltaBuffer.indexOf('\n');
+    }
+    while (progressDeltaBuffer.length >= PROGRESS_DELTA_LINE_CAP) {
+      const piece = progressDeltaBuffer.slice(0, PROGRESS_DELTA_LINE_CAP);
+      progressDeltaBuffer = progressDeltaBuffer.slice(PROGRESS_DELTA_LINE_CAP);
+      opts.err(`owenloop work agent-run: ${piece}`);
+    }
+  }
+
+  function safeToolName(name: string | undefined): string | undefined {
+    if (name === undefined) return undefined;
+    const clean = oneLine(name).replace(/[^A-Za-z0-9_.:/@ -]/gu, '').trim();
+    if (clean === '') return undefined;
+    return clean.length > HEARTBEAT_TOOL_NAME_CAP
+      ? `${clean.slice(0, HEARTBEAT_TOOL_NAME_CAP - 1)}…`
+      : clean;
+  }
+
+  function updateProgressFromEvent(e: Extract<AgentEvent, { kind: 'progress' }>): void {
+    lastProgressActivityAt = opts.now();
+    // Prefer explicit structured tool metadata when provided by an adapter:
+    // completely unambiguous even for multi-word tool names and guaranteed
+    // free of raw tool arguments or command text.
+    if (e.tool !== undefined) {
+      if (e.tool.status === 'ended') {
+        progressPhase = 'waiting_model';
+        progressDetail = undefined;
+      } else {
+        progressPhase = 'running_tool';
+        progressDetail = safeToolName(e.tool.name);
+      }
+      return;
+    }
+
+    const trimmed = e.text.trim().replace(/^\[subagent:[^\]]+\]\s+/u, '');
+    if (trimmed.startsWith('tool_result ')) {
+      progressPhase = 'waiting_model';
+      progressDetail = undefined;
+      return;
+    }
+    if (trimmed.startsWith('tool_use ')) {
+      const tokens = trimmed.split(/\s+/u);
+      progressPhase = 'running_tool';
+      progressDetail = safeToolName(tokens[1]);
+      return;
+    }
+    if (trimmed.startsWith('item/started ') || trimmed.startsWith('item/completed ')) {
+      const tokens = trimmed.split(/\s+/u);
+      const isItemCompleted = trimmed.startsWith('item/completed ');
+      const itemKind = tokens[1] ?? '';
+      if (isItemCompleted || itemKind === 'userMessage' || itemKind === 'reasoning' || itemKind === 'agentMessage') {
+        progressPhase = 'waiting_model';
+        progressDetail = undefined;
+      } else {
+        progressPhase = 'running_tool';
+        progressDetail = safeToolName(itemKind);
+      }
+      return;
+    }
+    if (trimmed.startsWith('tool_call ') || trimmed.startsWith('tool_call_update ')) {
+      // Strip any trailing metadata clauses (e.g. locations=[...]) and scan
+      // tokens after the prefix for an ACP status word so multi-word tool names
+      // still parse cleanly without ever leaking arguments into `detail`.
+      const withoutMeta = trimmed.replace(/\s+(?:locations|cmd|title)=.*$/u, '');
+      const tokens = withoutMeta.split(/\s+/u).slice(1);
+      let statusIdx = -1;
+      let isTerminal = false;
+      for (let i = 0; i < tokens.length; i++) {
+        const lower = tokens[i]!.toLowerCase();
+        if (TERMINAL_TOOL_WORDS.has(lower)) {
+          statusIdx = i;
+          isTerminal = true;
+          break;
+        }
+        if (ACTIVE_TOOL_WORDS.has(lower)) {
+          statusIdx = i;
+          break;
+        }
+      }
+      if (isTerminal) {
+        progressPhase = 'waiting_model';
+        progressDetail = undefined;
+      } else {
+        const nameTokens = statusIdx > 0 ? tokens.slice(0, statusIdx) : tokens.slice(0, 1);
+        progressPhase = 'running_tool';
+        progressDetail = safeToolName(nameTokens.join(' '));
+      }
+      return;
+    }
+    if (progressPhase === 'starting') {
+      progressPhase = 'waiting_model';
+    }
+  }
+
+  function formatNoSubmitReleaseReason(prefix: string): string {
+    const tail = harnessFailureTail();
+    if (tail === undefined) return prefix;
+    const combined = `${prefix}: ${redactReleaseSecrets(tail)}`;
+    return combined.length > NO_SUBMIT_RELEASE_REASON_CAP
+      ? `${combined.slice(0, NO_SUBMIT_RELEASE_REASON_CAP - 1)}…`
+      : combined;
   }
 
   function bounded(text: string): string {
@@ -676,6 +828,11 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     role: 'agent-run',
     holder: opts.holder,
     onOrder: (res) => resolveOrder?.(res),
+    getProgress: (): HeartbeatProgress => ({
+      phase: progressPhase,
+      ...(progressDetail !== undefined && recovery === undefined ? { detail: progressDetail } : {}),
+      lastActivityAt: lastProgressActivityAt,
+    }),
     sleep: opts.sleep,
     now: opts.now,
     out: opts.out,
@@ -704,6 +861,9 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
   }
 
   async function confirmWhileHeld(activeLease: Promise<LeaseOutcome>, graceMs = opts.submitGraceMs ?? DEFAULT_SUBMIT_GRACE_MS) {
+    progressPhase = 'confirming';
+    progressDetail = undefined;
+    lastProgressActivityAt = opts.now();
     const confirmation = new AbortController();
     try {
       return await raceHeld(
@@ -802,6 +962,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
    * end-of-run path together still stop the session exactly once; never throws.
    */
   async function teardown(): Promise<void> {
+    flushProgressDelta();
     if (adapter === undefined || sessionRef === undefined || torndown) return;
     torndown = true;
 	if (recovery !== undefined) {
@@ -854,7 +1015,11 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
   function onEvent(e: AgentEvent): void {
     switch (e.kind) {
       case 'started':
+        flushProgressDelta();
         sessionRef = e.ref;
+        progressPhase = 'waiting_model';
+        progressDetail = undefined;
+        lastProgressActivityAt = opts.now();
 		if (recovery === undefined) rememberRuntimeModel(e.model);
         opts.err(`owenloop work agent-run: session started for ${order} (harness '${e.ref.harness}')`);
 	// This synchronous event is the cold-start gate. The adapter must not
@@ -869,15 +1034,23 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	}
         return;
       case 'progress':
+        updateProgressFromEvent(e);
 		// Recovery logs are a payload-free control surface. The selected adapter
 		// suppresses provider prose at source; this second boundary prevents a future
 		// adapter regression from printing it through the generic worker logger.
 		if (recovery !== undefined) return;
 		rememberRuntimeModel(e.model);
 	rememberHarnessFailure(e.failure);
+        if (e.delta === true && e.failure === undefined) {
+          appendProgressDelta(e.text);
+          return;
+        }
+        flushProgressDelta();
         opts.err(`owenloop work agent-run: ${e.text}`);
         return;
       case 'assistant_response':
+        flushProgressDelta();
+        lastProgressActivityAt = opts.now();
         // The eval uses this typed event as report evidence. Regular work must
         // not persist this additional unbounded copy merely because an adapter
         // surfaced it. Existing adapter-owned, capped progress telemetry remains
@@ -885,6 +1058,8 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
         opts.err('owenloop work agent-run: final response evidence received (redacted)');
         return;
       case 'needs_input':
+        flushProgressDelta();
+        lastProgressActivityAt = opts.now();
 		if (recovery !== undefined) {
 		  opts.err('owenloop work agent-run: recovery harness requested input (details redacted)');
 		  return;
@@ -894,6 +1069,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
         );
         return;
       case 'activity':
+        lastProgressActivityAt = e.at;
 				if (recovery !== undefined) {
 					recovery = { ...recovery, lastActivityAt: e.at, deadlineAt: e.deadlineAt };
 					// SDK partial events may arrive per token. Keep the in-memory deadline
@@ -911,6 +1087,10 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 				}
 				return;
       case 'turn_ended':
+        flushProgressDelta();
+        progressPhase = 'confirming';
+        progressDetail = undefined;
+        lastProgressActivityAt = opts.now();
         opts.err(`owenloop work agent-run: turn ended for ${order} (telemetry — the hub decides the outcome)`);
         return;
       case 'rate_limit':
@@ -926,9 +1106,26 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
             ...(e.cooldownUntil !== undefined ? { cooldownUntil: e.cooldownUntil } : {}),
             ...(e.detail !== undefined ? { detail: e.detail } : {}),
           });
+          flushProgressDelta();
+          const parts = [`harness=${adapterId}`, `pool=${e.pool}`, `status=${e.status}`];
+          if (e.shortWindow !== undefined) {
+            parts.push(`short=${Math.round(e.shortWindow.remainingFraction * 100)}%`);
+          }
+          if (e.longWindow !== undefined) {
+            parts.push(`long=${Math.round(e.longWindow.remainingFraction * 100)}%`);
+          }
+          if (e.cooldownUntil !== undefined) {
+            parts.push(`cooldownUntil=${new Date(e.cooldownUntil).toISOString()}`);
+          }
+          if (recovery === undefined && e.detail !== undefined && e.detail !== '') {
+            parts.push(`detail=${truncateChars(e.detail, 120)}`);
+          }
+          opts.err(`owenloop work agent-run: rate_limit updated quota cache (${parts.join(', ')})`);
         }
         return;
       case 'exited':
+        flushProgressDelta();
+        lastProgressActivityAt = opts.now();
 		if (recovery !== undefined) return;
 		rememberHarnessFailure(e.error);
 		if (e.error !== undefined && adapterId !== '' && isQuotaOrRateLimitError(e.error)) {
@@ -958,6 +1155,10 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
    */
   async function reportResolution(routing: OrderRouting): Promise<void> {
     if (routing.kind === 'unrouted') return;
+    const selectionReason =
+      routing.kind === 'resolved' && routing.selectionReason !== undefined
+        ? truncateChars(routing.selectionReason, SELECTION_REASON_CAP)
+        : undefined;
     const payload: ResolutionPayload =
       routing.kind === 'resolved'
         ? {
@@ -966,6 +1167,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
             model: routing.model,
             effort: routing.effort,
             harness: routing.harness,
+            ...(selectionReason !== undefined && selectionReason !== '' ? { selectionReason } : {}),
           }
         : // The refusal names the capability the order was OFFERED under — the
           // first one — because that is the row an operator has to add. Model
@@ -1938,6 +2140,9 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     async function continueSession(resume: PreparedStreamContinuation): Promise<TurnResult> {
       try {
 	signal.throwIfAborted();
+	progressPhase = 'waiting_model';
+	progressDetail = undefined;
+	lastProgressActivityAt = opts.now();
 	await resume(resumeMessage, onEvent);
 	markDelivered();
 	return { t: 'turn' };
@@ -1954,6 +2159,9 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       }
       try {
 	signal.throwIfAborted();
+	progressPhase = 'waiting_model';
+	progressDetail = undefined;
+	lastProgressActivityAt = opts.now();
 	await active.deliver(ref, noSubmitNudgeMessage, deliverArgs, onEvent);
 	markDelivered();
 	return { t: 'turn' };
@@ -1994,6 +2202,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       }
 
       // TURN END — NOT task end. Log the failure shape for humans, then confirm.
+      flushProgressDelta();
       if (raced.failure !== undefined) {
 	const failureMessage = errMsg(raced.failure);
 	rememberHarnessFailure(failureMessage);
@@ -2131,14 +2340,19 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	    `CAPABILITY-SILENT owenloop work agent-run: ${order} step '${packet.step}' on harness '${resolution.id}' ` +
 	      `reported runtime model ${model}; harness failure context: ${failure}; no submit reached the hub within the confirm grace — releasing for re-offer.`,
 	  );
-	  return releaseWith('capability-silent-no-submit', 'no-submit');
+	  return releaseWith(formatNoSubmitReleaseReason('capability-silent-no-submit'), 'no-submit');
 	}
-        opts.err(
-          `owenloop work agent-run: the turn ended and no submit reached the hub within the confirm grace — releasing ${order} for re-offer`,
-        );
+        {
+          const failure = harnessFailureTail();
+          opts.err(
+            failure !== undefined
+              ? `owenloop work agent-run: the turn ended and no submit reached the hub within the confirm grace (harness failure context: ${failure}) — releasing ${order} for re-offer`
+              : `owenloop work agent-run: the turn ended and no submit reached the hub within the confirm grace — releasing ${order} for re-offer`,
+          );
+        }
         // Release so the hub re-offers immediately instead of waiting out the
         // claim TTL. This is the ONLY path that releases on a turn end.
-        return releaseWith('no-submit', 'no-submit');
+        return releaseWith(formatNoSubmitReleaseReason('no-submit'), 'no-submit');
     }
   }
 

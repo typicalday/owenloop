@@ -8,7 +8,7 @@
  * will not reproduce on demand) and against a real temp directory, because the
  * whole point of this feature is bytes that survive on a real disk.
  */
-import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
@@ -31,7 +31,8 @@ import {
 } from '../src/shift/logretention.ts';
 import { createShiftLogSink } from '../src/shift/logsink.ts';
 import { reachesSocketConsumer } from '../src/shift/runtime.ts';
-import { buildSpawnPlan } from '../src/shift/spawn.ts';
+import { buildSpawnPlan, readLastLogDiagnostic } from '../src/shift/spawn.ts';
+import { parseLogsArgs, runLogs } from '../src/roles/shift.ts';
 import {
   MAX_RESPONSE_LINE_BYTES,
   RESPONSE_TRUNCATION_MARKER,
@@ -981,4 +982,190 @@ test('an unserializable event costs that record only', () => {
 
   sink.write(ev({ type: 'ended' }));
   assert.equal(statSync(path).size > 0, true, 'the next healthy event still lands');
+});
+
+test('createShiftLogSink rotates shift.log by size and retains up to maxBackups rotated files', () => {
+  const path = join(root, 'shift.log');
+  const errors: string[] = [];
+  const sink = createShiftLogSink({
+    path,
+    err: (line) => errors.push(line),
+    maxBytes: 200,
+    maxBackups: 3,
+  });
+
+  // Write enough distinct events to force multiple rotations.
+  for (let i = 0; i < 12; i++) {
+    sink.write(
+      ev({
+        type: 'hub-error',
+        op: 'wake',
+        message: `rotation-marker-${String(i).padStart(2, '0')} ${'x'.repeat(60)}`,
+      }),
+    );
+  }
+
+  assert.deepEqual(errors, []);
+  assert.equal(existsSync(path), true);
+  assert.equal(existsSync(`${path}.1`), true);
+  assert.equal(existsSync(`${path}.2`), true);
+  assert.equal(existsSync(`${path}.3`), true);
+  assert.equal(existsSync(`${path}.4`), false, 'backups beyond maxBackups must be dropped');
+  assert.ok(readFileSync(path, 'utf8').includes('rotation-marker-11'), 'latest event lands in active shift.log');
+});
+
+test('readLastLogDiagnostic extracts the last meaningful diagnostic line, strips ISO timestamp, and clamps to 240 chars', () => {
+  const runLog = join(root, 'run_diag.log');
+  writeFileSync(
+    runLog,
+    [
+      '2026-12-16T10:00:00.000Z owenloop work agent-run: holding wf1/run_diag',
+      '2026-12-16T10:00:05.123Z owenloop work agent-run: provider failed: rate limit exceeded',
+      '2026-12-16T10:00:06.000Z owenloop work agent-run: final breath (no-submit) — releasing wf1/run_diag',
+      '2026-12-16T10:00:06.100Z owenloop work agent-run: released wf1/run_diag — the order re-offers on the next tick',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(
+    readLastLogDiagnostic(runLog),
+    'owenloop work agent-run: provider failed: rate limit exceeded',
+  );
+
+  const longLog = join(root, 'run_long.log');
+  writeFileSync(longLog, `2026-12-16T10:00:00.000Z ${'E'.repeat(500)}\n`);
+  const clamped = readLastLogDiagnostic(longLog);
+  assert.ok(clamped !== undefined);
+  assert.equal(clamped.length, 240);
+  assert.ok(clamped.endsWith('…'));
+
+  assert.equal(readLastLogDiagnostic(join(root, 'missing.log')), undefined);
+});
+
+test('parseLogsArgs validates shift logs flags and defaults', () => {
+  assert.deepEqual(parseLogsArgs([]), { tail: 50, follow: false });
+  assert.deepEqual(
+    parseLogsArgs(['--shift', 's1', '--run', 'run_abc', '--workflow', 'wf_1', '--tail', '10', '-f', '--log-dir', '/tmp/logs']),
+    { shift: 's1', run: 'run_abc', workflow: 'wf_1', tail: 10, follow: true, logDir: '/tmp/logs' },
+  );
+  assert.match(parseLogsArgs(['--tail', '-1']).error ?? '', /non-negative integer/);
+  assert.match(parseLogsArgs(['--bogus']).error ?? '', /unknown option/);
+});
+
+test('runLogs reads and filters shift.log, reads --run directly, and follows appended lines', async () => {
+  const logDir = join(root, 'logs');
+  mkdirSync(logDir, { recursive: true });
+  const sLog = shiftLogFile(logDir);
+  const lines = [
+    JSON.stringify(stampShiftEvent({ type: 'dispatched', workflow: 'wf_a', run: 'run_1', step: 's1', kind: 'exec', pid: 101 }, { name: 'shiftA', id: 'shf_a' }, 1_000)),
+    JSON.stringify(stampShiftEvent({ type: 'dispatched', workflow: 'wf_b', run: 'run_2', step: 's2', kind: 'agent-run', pid: 102 }, { name: 'shiftB', id: 'shf_b' }, 2_000)),
+    JSON.stringify(stampShiftEvent({ type: 'reaped', workflow: 'wf_a', run: 'run_1', step: 's1', kind: 'exec', pid: 101 }, { name: 'shiftA', id: 'shf_a' }, 3_000)),
+  ];
+  writeFileSync(sLog, `${lines.join('\n')}\n`);
+
+  // Filter by --workflow and --tail
+  const wfOut: string[] = [];
+  const wfCode = await runLogs(['--log-dir', logDir, '--workflow', 'wf_a', '--tail', '1'], {
+    env: {},
+    out: (l) => wfOut.push(l),
+    err: () => {},
+  });
+  assert.equal(wfCode, 0);
+  assert.equal(wfOut.length, 1);
+  assert.equal(JSON.parse(wfOut[0]!).type, 'reaped');
+
+  // Filter by --shift
+  const shiftOut: string[] = [];
+  const shiftCode = await runLogs(['--log-dir', logDir, '--shift', 'shf_b'], {
+    env: {},
+    out: (l) => shiftOut.push(l),
+    err: () => {},
+  });
+  assert.equal(shiftCode, 0);
+  assert.equal(shiftOut.length, 1);
+  assert.equal(JSON.parse(shiftOut[0]!).workflow, 'wf_b');
+
+  // Direct --run read
+  const rLog = runLogFile(logDir, 'run_42');
+  writeFileSync(rLog, '2026-12-16T00:00:00.000Z line 1\n2026-12-16T00:00:01.000Z line 2\n');
+  const runOut: string[] = [];
+  const runCode = await runLogs(['--log-dir', logDir, '--run', 'run_42', '--tail', '1'], {
+    env: {},
+    out: (l) => runOut.push(l),
+    err: () => {},
+  });
+  assert.equal(runCode, 0);
+  assert.deepEqual(runOut, ['2026-12-16T00:00:01.000Z line 2']);
+
+  // Follow mode (-f) streams newly appended lines until aborted
+  const ac = new AbortController();
+  const followOut: string[] = [];
+  const following = runLogs(['--log-dir', logDir, '--run', 'run_42', '--tail', '0', '-f'], {
+    env: {},
+    out: (l) => {
+      followOut.push(l);
+      if (followOut.length >= 2) ac.abort();
+    },
+    err: () => {},
+    signal: ac.signal,
+    pollMs: 20,
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  appendFileSync(rLog, '2026-12-16T00:00:02.000Z live line 3\n');
+  await new Promise((r) => setTimeout(r, 40));
+  appendFileSync(rLog, '2026-12-16T00:00:03.000Z live line 4\n');
+  assert.equal(await following, 0);
+  assert.deepEqual(followOut, [
+    '2026-12-16T00:00:02.000Z live line 3',
+    '2026-12-16T00:00:03.000Z live line 4',
+  ]);
+});
+
+test('runLogs detects rotation by (dev, ino) even when the replacement file is larger than prior offset, and preserves UTF-8 across 64 KiB chunks', async () => {
+  const logDir = join(root, 'logs-rot');
+  mkdirSync(logDir, { recursive: true });
+  const rLog = runLogFile(logDir, 'run_rot');
+  writeFileSync(rLog, 'initial-small-line\n');
+
+  const ac = new AbortController();
+  const outLines: string[] = [];
+  const following = runLogs(['--log-dir', logDir, '--run', 'run_rot', '--tail', '1', '-f'], {
+    env: {},
+    out: (line) => {
+      outLines.push(line);
+      if (outLines.length >= 3) ac.abort();
+    },
+    err: () => {},
+    signal: ac.signal,
+    pollMs: 20,
+  });
+
+  await new Promise((r) => setTimeout(r, 40));
+  // Rotate the file and immediately write a LARGER new file (new inode, size > prior offset)
+  // including a 4-byte UTF-8 emoji straddling the 64 KiB chunk boundary!
+  renameSync(rLog, `${rLog}.1`);
+  const chunkStraddleLine = `${'b'.repeat(65534)}🚀after-boundary`;
+  writeFileSync(rLog, `rotated-line-bigger-than-old-offset\n${chunkStraddleLine}\n`);
+
+  assert.equal(await following, 0);
+  assert.equal(outLines[0], 'initial-small-line');
+  assert.equal(outLines[1], 'rotated-line-bigger-than-old-offset');
+  assert.equal(outLines[2], chunkStraddleLine);
+  assert.equal(outLines[2]!.includes('\uFFFD'), false, 'UTF-8 scalar across 64 KiB chunk must not corrupt');
+
+  // Also test bounded backwards tail reading on a > 128 KiB file with multi-byte UTF-8.
+  const bigLog = runLogFile(logDir, 'run_big');
+  const bigLines: string[] = [];
+  for (let i = 0; i < 200; i++) {
+    bigLines.push(`line-${String(i).padStart(3, '0')}-${'漢'.repeat(300)}`);
+  }
+  writeFileSync(bigLog, `${bigLines.join('\n')}\n`);
+  const tailOut: string[] = [];
+  const tailCode = await runLogs(['--log-dir', logDir, '--run', 'run_big', '--tail', '3'], {
+    env: {},
+    out: (l) => tailOut.push(l),
+    err: () => {},
+  });
+  assert.equal(tailCode, 0);
+  assert.deepEqual(tailOut, bigLines.slice(-3));
+  assert.equal(tailOut.some((l) => l.includes('\uFFFD')), false);
 });

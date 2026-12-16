@@ -859,7 +859,7 @@ export function mapNotification(method: string, params: unknown): AgentEvent | u
 
     case 'item/agentMessage/delta': {
       const delta = str(p['delta']) ?? str(p['text']);
-      return delta === undefined ? undefined : { kind: 'progress', text: cap(delta) };
+      return delta === undefined ? undefined : { kind: 'progress', text: cap(delta), delta: true };
     }
 
     case 'item/started':
@@ -872,14 +872,14 @@ export function mapNotification(method: string, params: unknown): AgentEvent | u
 
     case 'item/commandExecution/outputDelta': {
       const chunk = str(p['chunk']) ?? str(p['delta']) ?? str(p['output']);
-      return chunk === undefined ? undefined : { kind: 'progress', text: cap(chunk) };
+      return chunk === undefined ? undefined : { kind: 'progress', text: cap(chunk), delta: true };
     }
 
     case 'item/reasoning/textDelta':
     case 'item/reasoning/summaryTextDelta':
     case 'item/plan/delta': {
       const delta = str(p['delta']) ?? str(p['text']);
-      return delta === undefined ? undefined : { kind: 'progress', text: cap(delta) };
+      return delta === undefined ? undefined : { kind: 'progress', text: cap(delta), delta: true };
     }
 
     case 'turn/plan/updated':

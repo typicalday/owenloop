@@ -44,18 +44,33 @@
  * cannot spam one line per event, while a transient failure (a disk that frees
  * up, a directory an operator recreates) starts logging again on its own.
  */
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, renameSync, rmSync, statSync } from 'node:fs';
 
 import { MAX_RESPONSE_LINE_BYTES, type ShiftEvent } from './protocol.ts';
 import { truncateEventToBytes } from './truncate.ts';
+
+/** Default size threshold at which `shift.log` rotates: 10 MiB. */
+export const DEFAULT_SHIFT_LOG_MAX_BYTES = 10 * 1024 * 1024;
+/** Default number of rotated backups retained (`shift.log.1` .. `shift.log.3`). */
+export const DEFAULT_SHIFT_LOG_MAX_BACKUPS = 3;
 
 export interface ShiftLogSinkOptions {
   /** Absolute path of the JSON Lines file to append to. */
   path: string;
   /** Where the one-time failure report goes. Never the sink itself. */
   err: (line: string) => void;
+  /** Maximum bytes before rotating `shift.log` (default 10 MiB; `0` disables rotation). */
+  maxBytes?: number;
+  /** Number of rotated backups to keep (`shift.log.1..N`, default 3). */
+  maxBackups?: number;
   /** Injected for tests; defaults to `node:fs` `appendFileSync`. */
   append?: (path: string, line: string) => void;
+  /** Injected for tests; returns current file byte size or `undefined` if absent. */
+  statSize?: (path: string) => number | undefined;
+  /** Injected for tests; defaults to `node:fs` `renameSync`. */
+  rename?: (from: string, to: string) => void;
+  /** Injected for tests; defaults to `node:fs` `rmSync(..., { force: true })`. */
+  remove?: (path: string) => void;
 }
 
 export interface ShiftLogSink {
@@ -69,6 +84,8 @@ function lineBytes(event: ShiftEvent): number {
 }
 
 export function createShiftLogSink(opts: ShiftLogSinkOptions): ShiftLogSink {
+  const maxBytes = opts.maxBytes ?? DEFAULT_SHIFT_LOG_MAX_BYTES;
+  const maxBackups = Math.max(0, Math.floor(opts.maxBackups ?? DEFAULT_SHIFT_LOG_MAX_BACKUPS));
   const append = opts.append ?? ((path: string, line: string) => {
     // MODE 0600, OWNER ONLY, and it takes effect only on the call that CREATES
     // the file — every later append leaves the existing mode alone. `shift.log`
@@ -78,7 +95,48 @@ export function createShiftLogSink(opts: ShiftLogSinkOptions): ShiftLogSink {
     // 0600. Without the option this would be 0666 & ~umask — 0644 in practice.
     appendFileSync(path, line, { mode: 0o600 });
   });
+  const statSize = opts.statSize ?? ((path: string): number | undefined => {
+    try {
+      return statSync(path).size;
+    } catch {
+      return undefined;
+    }
+  });
+  const rename = opts.rename ?? ((from: string, to: string) => renameSync(from, to));
+  const remove = opts.remove ?? ((path: string) => rmSync(path, { force: true }));
   let reported = false;
+
+  const rotateIfNeeded = (incomingBytes: number): void => {
+    if (maxBytes <= 0) return;
+    // Skip filesystem stat when a custom append sink is injected without a matching statSize seam.
+    if (opts.append !== undefined && opts.statSize === undefined) return;
+    const currentSize = statSize(opts.path);
+    if (currentSize === undefined || currentSize <= 0) return;
+    if (currentSize + incomingBytes <= maxBytes) return;
+
+    try {
+      if (maxBackups === 0) {
+        remove(opts.path);
+        return;
+      }
+      // Drop the oldest backup and shift shift.log.(N-1) -> shift.log.N, ..., shift.log -> shift.log.1.
+      remove(`${opts.path}.${maxBackups}`);
+      for (let i = maxBackups - 1; i >= 1; i--) {
+        try {
+          rename(`${opts.path}.${i}`, `${opts.path}.${i + 1}`);
+        } catch {
+          // Older backup absent — normal before all slots fill.
+        }
+      }
+      try {
+        rename(opts.path, `${opts.path}.1`);
+      } catch {
+        // Raced a sibling shift rotating the same file — safe to proceed and append.
+      }
+    } catch {
+      // Best-effort rotation must never prevent logging the current event.
+    }
+  };
 
   return {
     write(event: ShiftEvent): void {
@@ -99,6 +157,7 @@ export function createShiftLogSink(opts: ShiftLogSinkOptions): ShiftLogSink {
         return;
       }
       try {
+        rotateIfNeeded(Buffer.byteLength(line, 'utf8'));
         append(opts.path, line);
       } catch (e) {
         if (!reported) {

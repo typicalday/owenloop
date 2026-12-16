@@ -32,7 +32,7 @@ import {
 } from './loop.ts';
 import { createHubBundleRecoveryHandler } from '../bundle/pull.ts';
 import { createShiftLogSink } from './logsink.ts';
-import { prepareShiftLogDir, shiftLogFile, unregisterShiftLogOwner } from './logretention.ts';
+import { prepareShiftLogDir, shiftLogFile, sweepShiftLogs, unregisterShiftLogOwner } from './logretention.ts';
 import { stampShiftEvent, type ShiftEvent, type ShiftEventBody } from './protocol.ts';
 import { createDefaultSpawner, type Spawner, type WorkerExit, type WorkerFailure } from './spawn.ts';
 import {
@@ -49,7 +49,7 @@ import {
 import { FileLockTimeoutError, type AcquireFileLockOpts } from '../../../../src/lock.ts';
 import { reconcileActiveSessions, sessionsPath } from '../harness/session-store.ts';
 import { registeredAdapters } from '../harness/registry.ts';
-import { probeInstalledQuotas, resolveCandidateSelectionConfig } from '../harness/quota.ts';
+import { probeInstalledQuotas, quotaCachePath, readQuotaCache, resolveCandidateSelectionConfig } from '../harness/quota.ts';
 import {
   resolveAllowedWorkdirRoots,
   resolveWorkRepo,
@@ -875,6 +875,33 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     })(),
     hubCallTimeoutMs: DEFAULT_HUB_CALL_TIMEOUT_MS,
     heartbeatIntervalMs: DEFAULT_HEARTBEAT_INTERVAL_MS,
+    ...(logDirReady
+      ? {
+          sweepLogs: () =>
+            sweepShiftLogs({
+              dir: logDir,
+              stateDir,
+              now: now(),
+              maxAgeMs: prepared.maxAgeMs,
+              err: (line) => process.stderr.write(`${line}\n`),
+            }),
+        }
+      : {}),
+    readQuotaSummary: () => {
+      try {
+        const cache = readQuotaCache(quotaCachePath(env));
+        return Object.values(cache.pools).slice(0, 10).map((pool) => ({
+          harness: pool.harness,
+          pool: pool.pool,
+          status: pool.status,
+          ...(pool.shortWindow !== undefined ? { shortRemaining: pool.shortWindow.remainingFraction } : {}),
+          ...(pool.longWindow !== undefined ? { longRemaining: pool.longWindow.remainingFraction } : {}),
+          ...(pool.cooldownUntil !== undefined ? { cooldownUntil: pool.cooldownUntil } : {}),
+        }));
+      } catch {
+        return [];
+      }
+    },
     syncRosters: async (signal) => {
       // Run trust sync independently of roster cache sync so a roster sync
       // error never starves revocation updates.

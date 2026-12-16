@@ -5,7 +5,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { buildCommandPlan, createDefaultRunner } from '../src/exec/runner.ts';
+import { buildCommandPlan, createDefaultRunner, trimIncompleteUtf8Tail } from '../src/exec/runner.ts';
 import { PAYLOAD_MARKER, PAYLOAD_MAX_BYTES } from '../src/exec/payload.ts';
 
 // The default runner is the ONE place a real child is spawned. Every command
@@ -124,4 +124,62 @@ test('kill() is idempotent and safe to call after the command already settled', 
   await running.done;
   await running.kill(); // must not throw
   await running.kill();
+});
+
+test('onOutputLine streams stdout and stderr incrementally, skips payload markers, and caps line length', async () => {
+  const runner = createDefaultRunner();
+  const seen: Array<{ stream: 'stdout' | 'stderr'; line: string }> = [];
+  const longLine = 'A'.repeat(3000);
+  const cmd = [
+    'printf "hello stdout\\n"',
+    'printf "hello stderr\\n" 1>&2',
+    'printf "##owenloop:payload##{\\"ok\\":true}\\n"',
+    `printf "${longLine}\\n"`,
+    'printf "trailing-no-newline"',
+  ].join('; ');
+  const res = await runner.start(cmd, {
+    cwd: CWD,
+    onOutputLine: (stream, line) => seen.push({ stream, line }),
+  }).done;
+
+  assert.equal(res.exitCode, 0);
+  assert.equal(res.payloadLine, '{"ok":true}');
+  assert.ok(seen.some((e) => e.stream === 'stdout' && e.line === 'hello stdout'), JSON.stringify(seen));
+  assert.ok(seen.some((e) => e.stream === 'stderr' && e.line === 'hello stderr'), JSON.stringify(seen));
+  assert.ok(seen.some((e) => e.stream === 'stdout' && e.line === 'trailing-no-newline'), JSON.stringify(seen));
+  assert.equal(
+    seen.some((e) => e.line.includes('##owenloop:payload##')),
+    false,
+    'payload marker lines must not be streamed to logs',
+  );
+  const capped = seen.find((e) => e.stream === 'stdout' && e.line.startsWith('AAAA'));
+  assert.ok(capped !== undefined, 'expected capped long line');
+  assert.ok(capped.line.endsWith('…'));
+  assert.ok(Buffer.byteLength(capped.line, 'utf8') <= 2052, `expected <= ~2 KiB, got ${Buffer.byteLength(capped.line, 'utf8')}`);
+});
+
+test('UTF-8 safe line truncation never emits replacement characters across multi-byte boundaries', async () => {
+  // Unit check for 2-byte (é), 3-byte (漢), and 4-byte (🚀) sequences cut at every offset.
+  for (const ch of ['é', '漢', '🚀']) {
+    const raw = Buffer.from(`prefix-${ch}`, 'utf8');
+    for (let cut = 1; cut < raw.length; cut++) {
+      const trimmed = trimIncompleteUtf8Tail(raw.subarray(0, cut)).toString('utf8');
+      assert.equal(trimmed.includes('\uFFFD'), false, `cut=${cut} for ${ch} produced U+FFFD`);
+    }
+    assert.equal(trimIncompleteUtf8Tail(raw).toString('utf8'), `prefix-${ch}`);
+  }
+
+  // End-to-end runner check: 4-byte emoji straddling the 2048-byte live line cap.
+  const runner = createDefaultRunner();
+  const seen: string[] = [];
+  // 2046 ASCII bytes + 4-byte emoji (🚀) + more text -> byte 2048 lands mid-emoji.
+  const payload = `${'a'.repeat(2046)}🚀🚀🚀`;
+  const res = await runner.start(`node -e 'process.stdout.write(${JSON.stringify(payload + '\n')})'`, {
+    cwd: CWD,
+    onOutputLine: (_stream, line) => seen.push(line),
+  }).done;
+  assert.equal(res.exitCode, 0);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.includes('\uFFFD'), false, 'truncated multi-byte line must not contain U+FFFD');
+  assert.equal(seen[0], `${'a'.repeat(2046)}…`);
 });

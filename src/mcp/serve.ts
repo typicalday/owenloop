@@ -1015,6 +1015,52 @@ function buildBaselineTools(deps: McpDeps): ToolRegistration[] {
       handler: passthrough(deps, () => ({ method: 'GET', path: '/api/harness_models' })),
     },
     {
+      name: 'get_run_routing',
+      description:
+        "Everything that decided how ONE run's steps were routed, joined at read time: the run's current modifier, effective wait policy, routing alerts, the resolution reports shifts filed, and engine escalation promotions. Start here when a run is not offering work — a binding-gap alert means the capability has no live crew bound; an unservable-release alert means a worker claimed the step and returned it with a reason. Read-only.",
+      inputSchema: {
+        type: 'object',
+        properties: { workflow: { type: 'string' } },
+        required: ['workflow'],
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => ({
+        method: 'GET',
+        path: `/api/run_routing/${encodeURIComponent(String(a['workflow'] ?? ''))}`,
+      })),
+    },
+    {
+      name: 'list_routing_alerts',
+      description:
+        'Why runs routed the way they did: binding-gap, serving-gap, unservable-release, reroute, wait-start, fallback, and modifier-changed alerts. Org-wide newest-first by default; pass workflow to get ONE run oldest-first as a timeline, and optionally limit to cap results. Read-only.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          workflow: { type: 'string' },
+          limit: { type: 'integer', minimum: 1 },
+        },
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => {
+        const qs = new URLSearchParams();
+        if (typeof a['workflow'] === 'string' && a['workflow'] !== '') qs.set('workflow', a['workflow']);
+        if (typeof a['limit'] === 'number') qs.set('limit', String(a['limit']));
+        const query = qs.toString();
+        return {
+          method: 'GET',
+          path: '/api/routing_alerts',
+          ...(query !== '' ? { query: `?${query}` } : {}),
+        };
+      }),
+    },
+    {
+      name: 'list_attention',
+      description:
+        'List the organization-wide attention feed — stalled debts, worker asks, pending gates, and routing holds needing human or operator action. Read-only.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      handler: passthrough(deps, () => ({ method: 'GET', path: '/api/attention' })),
+    },
+    {
       name: 'wake',
       description:
 		'The cheap place to park between changes: a polling pre-check returning only { cursor, changed }. Keep the returned cursor and pass it next time; call whats_next ONLY when changed is true. Omit cursor to bootstrap. It is not a substitute for whats_next — it never returns work orders, only whether to ask.',

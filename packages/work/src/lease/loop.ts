@@ -50,7 +50,7 @@
  *
  * OUTCOME → the role maps each to an exit code in one place (see the roles).
  */
-import { HubError, type ContactHolder, type GetOrderResponse } from '../hub/types.ts';
+import { HubError, type ContactHolder, type GetOrderResponse, type HeartbeatProgress } from '../hub/types.ts';
 import type { HubClient } from '../hub/client.ts';
 import { withHubCallTimeout } from '../hub/deadline.ts';
 
@@ -99,6 +99,8 @@ export interface LeaseLoopOptions {
   jumpToleranceMs?: number;
   /** Consecutive-failure give-up horizon (default 180_000). */
   failureWindowMs?: number;
+  /** Optional worker progress telemetry piggybacked onto lease heartbeats. */
+  getProgress?: () => HeartbeatProgress | undefined;
 }
 
 export interface LeaseLoop {
@@ -267,7 +269,9 @@ export function createLeaseLoop(opts: LeaseLoopOptions): LeaseLoop {
     }
 
     try {
-      await whileActive(() => opts.hub.heartbeat(req, contactAbort.signal));
+      const progress = opts.getProgress?.();
+      const beatReq = progress !== undefined ? { ...req, progress } : req;
+      await whileActive(() => opts.hub.heartbeat(beatReq, contactAbort.signal));
       if (stopped) return undefined;
       resetFailures();
       return undefined;

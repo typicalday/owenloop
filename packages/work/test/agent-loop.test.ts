@@ -18,6 +18,7 @@ import { afterEach, test } from 'node:test';
 import {
   confirmOutcome,
   createAgentRunLoop,
+  redactReleaseSecrets,
   type AdapterResolution,
   type AgentRunLoopOptions,
 } from '../src/agent/loop.ts';
@@ -1809,9 +1810,13 @@ test('a capability-silent no-submit names the provider model and bounded harness
   assert.deepEqual(statuses(h.records), ['active', 'turn-ended', 'dead']);
   assert.equal(calls.filter((call) => call.verb === 'report_resolution').length, 0);
   const releases = calls.filter((call) => call.verb === 'release');
-  assert.deepEqual(releases.map((call) => call.arg), [
-    { workflow: 'wf1', run: 'run1', reason: 'capability-silent-no-submit' },
-  ]);
+  assert.equal(releases.length, 1);
+  const rel = releases[0]!.arg as { workflow: string; run: string; reason: string };
+  assert.equal(rel.workflow, 'wf1');
+  assert.equal(rel.run, 'run1');
+  assert.ok(rel.reason.startsWith('capability-silent-no-submit: '), rel.reason);
+  assert.ok(rel.reason.length <= 240, `release reason must be bounded <= 240 chars, got ${rel.reason.length}`);
+  assert.ok(rel.reason.endsWith('…'), 'oversized release reason is visibly truncated');
 });
 
 test('a capability-silent warning preserves authored model and effort settings', async () => {
@@ -1851,7 +1856,7 @@ test('a capability-silent no-submit names missing model and failure context inst
   assert.match(terminal, /no specific harness failure was reported/);
 });
 
-test('a capability-bearing no-submit keeps the generic terminal message', async () => {
+test('a capability-bearing no-submit keeps the generic terminal message when no harness failure occurred', async () => {
   const adapter = createFakeAdapter({ start: { events: [{ kind: 'turn_ended' }] } });
   const { hub, calls } = mockHub({
     getOrder: [agentOrder({ capabilities: ['build'], crews: ['test-crew'] }), agentOrder()],
@@ -1865,6 +1870,312 @@ test('a capability-bearing no-submit keeps the generic terminal message', async 
   assert.deepEqual(calls.filter((call) => call.verb === 'release').map((call) => call.arg), [
     { workflow: 'wf1', run: 'run1', reason: 'no-submit' },
   ]);
+});
+
+test('a routed no-submit attaches bounded harness failure context (<= 240 chars) to the release reason', async () => {
+  const adapter = createFakeAdapter({
+    start: {
+      events: [
+        { kind: 'exited', exitCode: 1, error: `provider idle timeout after 180000ms: ${'z'.repeat(300)}` },
+        { kind: 'turn_ended' },
+      ],
+    },
+  });
+  const { hub, calls } = mockHub({
+    getOrder: [agentOrder({ capabilities: ['build'], crews: ['test-crew'] }), agentOrder()],
+  });
+  const h = buildOpts({ hub, adapter, resolveCrewRosters: resolvedRosters([MAP]) });
+
+  assert.equal(await createAgentRunLoop(h.opts).run(), 'no-submit');
+  const releases = calls.filter((call) => call.verb === 'release');
+  assert.equal(releases.length, 1);
+  const rel = releases[0]!.arg as { workflow: string; run: string; reason: string };
+  assert.ok(rel.reason.startsWith('no-submit: provider idle timeout after 180000ms: '), rel.reason);
+  assert.ok(rel.reason.length <= 240, `expected <= 240 chars, got ${rel.reason.length}`);
+  assert.ok(rel.reason.endsWith('…'));
+});
+
+test('streamed delta progress events are buffered into complete lines instead of 1 word per line', async () => {
+  const adapter = createFakeAdapter({
+    start: {
+      events: [
+        { kind: 'progress', text: 'Hello ', delta: true },
+        { kind: 'progress', text: 'world', delta: true },
+        { kind: 'progress', text: '!\nSecond ', delta: true },
+        { kind: 'progress', text: 'line', delta: true },
+        { kind: 'progress', text: 'tool_call shell in_progress t1' },
+        { kind: 'progress', text: 'trailing', delta: true },
+        { kind: 'turn_ended' },
+      ],
+    },
+  });
+  const { hub } = mockHub({ getOrder: [agentOrder(), agentOrder({ claimed: false, outcome: 'green' })] });
+  const h = buildOpts({ hub, adapter });
+
+  assert.equal(await createAgentRunLoop(h.opts).run(), 'submitted');
+  assert.ok(h.errs.includes('owenloop work agent-run: Hello world!'), h.errs.join('\n'));
+  assert.ok(h.errs.includes('owenloop work agent-run: Second line'), h.errs.join('\n'));
+  assert.ok(h.errs.includes('owenloop work agent-run: tool_call shell in_progress t1'), h.errs.join('\n'));
+  assert.ok(h.errs.includes('owenloop work agent-run: trailing'), h.errs.join('\n'));
+  assert.ok(!h.errs.includes('owenloop work agent-run: Hello '));
+});
+
+test('rate_limit event logs a concise single line when updating quota cache', async () => {
+  const recorded: unknown[] = [];
+  const adapter = createFakeAdapter({
+    start: {
+      events: [
+        {
+          kind: 'rate_limit',
+          pool: 'default',
+          status: 'warning',
+          shortWindow: { remainingFraction: 0.12, windowMs: 18_000_000 },
+          detail: 'approaching limit',
+        },
+        { kind: 'turn_ended' },
+      ],
+    },
+  });
+  const { hub } = mockHub({ getOrder: [agentOrder(), agentOrder({ claimed: false, outcome: 'green' })] });
+  const h = buildOpts({ hub, adapter });
+
+  assert.equal(
+    await createAgentRunLoop({
+      ...h.opts,
+      recordQuotaEvent: (snap) => recorded.push(snap),
+    }).run(),
+    'submitted',
+  );
+  assert.equal(recorded.length, 1);
+  const line = h.errs.find((l) => l.includes('rate_limit updated quota cache'));
+  assert.ok(line !== undefined, h.errs.join('\n'));
+  assert.match(line, /harness=fake, pool=default, status=warning, short=12%, detail=approaching limit/);
+});
+
+test('heartbeat carries progress phase and lastActivityAt during agent turn', async () => {
+  let releaseTurn!: () => void;
+  let emitProgress!: (e: import('../src/harness/contract.ts').AgentEvent) => void;
+  const adapter: HarnessAdapter = {
+    id: 'fake',
+    resumeTier: 'native-token',
+    preflight: () => [],
+    async start(_args, onEvent) {
+      emitProgress = onEvent;
+      onEvent({ kind: 'started', ref: { harness: 'fake', token: 'tok-hb' } });
+      await new Promise<void>((r) => {
+        releaseTurn = r;
+      });
+      onEvent({ kind: 'turn_ended' });
+      return { harness: 'fake', token: 'tok-hb' };
+    },
+    async deliver() {},
+    async stop() {},
+  };
+  let beatWake!: () => void;
+  let beatCount = 0;
+  let clock = 1_000;
+  const { hub, calls } = mockHub({ getOrder: [agentOrder(), agentOrder({ claimed: false, outcome: 'green' })] });
+  const h = buildOpts({
+    hub,
+    adapter,
+    now: () => clock,
+    sleep: async () => {
+      if (beatCount === 0) {
+        beatCount++;
+        await new Promise<void>((r) => {
+          beatWake = r;
+        });
+        return;
+      }
+      await new Promise<void>(() => {});
+    },
+  });
+
+  const running = createAgentRunLoop({ ...h.opts, heartbeatIntervalMs: 100 }).run();
+  await new Promise<void>((r) => setImmediate(r));
+  clock = 2_500;
+  emitProgress({ kind: 'progress', text: 'tool_call shell in_progress tc1 cmd="npm test"' });
+  beatWake();
+  await new Promise<void>((r) => setImmediate(r));
+  await new Promise<void>((r) => setImmediate(r));
+  releaseTurn();
+  assert.equal(await running, 'submitted');
+
+  const beats = calls.filter((c) => c.verb === 'heartbeat');
+  assert.ok(beats.length >= 1, 'expected at least one heartbeat');
+  const firstBeat = beats[0]!.arg as { progress?: { phase: string; detail?: string; lastActivityAt?: number } };
+  assert.equal(firstBeat.progress?.phase, 'running_tool');
+  assert.equal(firstBeat.progress?.detail, 'shell', 'detail must carry only the safe tool name, never command args');
+  assert.equal(firstBeat.progress?.lastActivityAt, 2_500);
+});
+
+test('heartbeat progress transitions cleanly out of running_tool on tool_result and multi-word ACP tool completion', async () => {
+  let releaseTurn!: () => void;
+  let emitProgress!: (e: import('../src/harness/contract.ts').AgentEvent) => void;
+  const adapter: HarnessAdapter = {
+    id: 'fake',
+    resumeTier: 'native-token',
+    preflight: () => [],
+    async start(_args, onEvent) {
+      emitProgress = onEvent;
+      onEvent({ kind: 'started', ref: { harness: 'fake', token: 'tok-hb-2' } });
+      await new Promise<void>((r) => {
+        releaseTurn = r;
+      });
+      onEvent({ kind: 'turn_ended' });
+      return { harness: 'fake', token: 'tok-hb-2' };
+    },
+    async deliver() {},
+    async stop() {},
+  };
+  let beatWake: (() => void) | undefined;
+  let clock = 1_000;
+  const { hub, calls } = mockHub({ getOrder: [agentOrder(), agentOrder({ claimed: false, outcome: 'green' })] });
+  const h = buildOpts({
+    hub,
+    adapter,
+    now: () => clock,
+    sleep: async () => {
+      await new Promise<void>((r) => {
+        beatWake = r;
+      });
+    },
+  });
+
+  const running = createAgentRunLoop({ ...h.opts, heartbeatIntervalMs: 100 }).run();
+  const triggerBeat = async (): Promise<{ phase: string; detail?: string; lastActivityAt?: number }> => {
+    const before = calls.filter((c) => c.verb === 'heartbeat').length;
+    beatWake?.();
+    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(r));
+    const after = calls.filter((c) => c.verb === 'heartbeat');
+    assert.ok(after.length > before, 'expected heartbeat to fire');
+    return (after.at(-1)!.arg as { progress: { phase: string; detail?: string; lastActivityAt?: number } }).progress;
+  };
+
+  await new Promise<void>((r) => setImmediate(r));
+  // 1. Claude tool_use -> running_tool with safe name only
+  clock = 2_000;
+  emitProgress({ kind: 'progress', text: 'tool_use Bash toolu_123' });
+  const b1 = await triggerBeat();
+  assert.deepEqual(b1, { phase: 'running_tool', detail: 'Bash', lastActivityAt: 2_000 });
+
+  // 2. Claude tool_result -> waiting_model (clears detail)
+  clock = 3_000;
+  emitProgress({ kind: 'progress', text: 'tool_result toolu_123: command output' });
+  const b2 = await triggerBeat();
+  assert.deepEqual(b2, { phase: 'waiting_model', lastActivityAt: 3_000 });
+
+  // 3. Multi-word ACP tool name via text fallback -> running_tool then waiting_model on completed
+  clock = 4_000;
+  emitProgress({ kind: 'progress', text: 'tool_call Run Shell Command in_progress tc_99' });
+  const b3 = await triggerBeat();
+  assert.deepEqual(b3, { phase: 'running_tool', detail: 'Run Shell Command', lastActivityAt: 4_000 });
+
+  clock = 5_000;
+  emitProgress({ kind: 'progress', text: 'tool_call_update Run Shell Command completed tc_99' });
+  const b4 = await triggerBeat();
+  assert.deepEqual(b4, { phase: 'waiting_model', lastActivityAt: 5_000 });
+
+  // 4. Structured tool metadata on AgentEvent
+  clock = 6_000;
+  emitProgress({ kind: 'progress', text: 'tool_call my tool', tool: { name: 'read_file', status: 'started' } });
+  const b5 = await triggerBeat();
+  assert.deepEqual(b5, { phase: 'running_tool', detail: 'read_file', lastActivityAt: 6_000 });
+
+  clock = 7_000;
+  emitProgress({ kind: 'progress', text: 'tool_call_update my tool', tool: { name: 'read_file', status: 'ended' } });
+  const b6 = await triggerBeat();
+  assert.deepEqual(b6, { phase: 'waiting_model', lastActivityAt: 7_000 });
+
+  releaseTurn();
+  assert.equal(await running, 'submitted');
+});
+
+test('no-submit release reason redacts common credential patterns before sending off-host', async () => {
+  const sample = [
+    'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+    'openai=sk-proj-1234567890abcdef',
+    'gh=ghp_0123456789abcdef0123456789',
+    'gho=gho_0123456789abcdef0123456789',
+    'ghs=ghs_0123456789abcdef0123456789',
+    'pat=github_pat_11AAABBBCCC_0123456789abcdef',
+    'slack=xoxb-1234567890-abcdef1234',
+    'ol=olp_supersecret12345',
+  ].join(' ');
+  const redacted = redactReleaseSecrets(sample);
+  for (const leak of [
+    'eyJhbGciOiJIUzI1NiJ9',
+    'sk-proj-1234567890abcdef',
+    'ghp_0123456789abcdef0123456789',
+    'gho_0123456789abcdef0123456789',
+    'ghs_0123456789abcdef0123456789',
+    'github_pat_11AAABBBCCC',
+    'xoxb-1234567890-abcdef1234',
+    'olp_supersecret12345',
+  ]) {
+    assert.equal(redacted.includes(leak), false, `expected secret '${leak}' to be redacted in: ${redacted}`);
+  }
+
+  const adapter = createFakeAdapter({
+    start: {
+      events: [
+        { kind: 'exited', exitCode: 1, error: 'request failed with Bearer tok_secret12345678 and sk-ant-secret12345678' },
+        { kind: 'turn_ended' },
+      ],
+    },
+  });
+  const { hub, calls } = mockHub({
+    getOrder: [agentOrder({ capabilities: ['build'], crews: ['test-crew'] }), agentOrder()],
+  });
+  const h = buildOpts({ hub, adapter, resolveCrewRosters: resolvedRosters([MAP]) });
+
+  assert.equal(await createAgentRunLoop(h.opts).run(), 'no-submit');
+  const rel = calls.find((c) => c.verb === 'release')!.arg as { reason: string };
+  assert.equal(rel.reason.includes('tok_secret12345678'), false, rel.reason);
+  assert.equal(rel.reason.includes('sk-ant-secret12345678'), false, rel.reason);
+  assert.match(rel.reason, /Bearer \[REDACTED\].*\[REDACTED\]/);
+});
+
+test('report_resolution piggybacks bounded selectionReason (<= 256 chars) when quota-aware selection picks a candidate', async () => {
+  const adapter = createFakeAdapter({ start: { events: [{ kind: 'turn_ended' }] } });
+  const { hub, calls } = mockHub({
+    getOrder: [
+      agentOrder({ capabilities: ['build'], crews: ['test-crew'] }),
+      agentOrder({ claimed: false, outcome: 'green' }),
+    ],
+  });
+  const h = buildOpts({
+    hub,
+    adapter,
+    resolveCrewRosters: resolvedRosters([MAP]),
+  });
+
+  assert.equal(
+    await createAgentRunLoop({
+      ...h.opts,
+      candidateSelection: { policy: 'quota-balanced' },
+      readQuotaCache: () => ({
+        version: 1,
+        pools: {
+          'fake:default': {
+            harness: 'fake',
+            pool: 'default',
+            status: 'ok',
+            shortWindow: { remainingFraction: 0.9, windowMs: 18_000_000 },
+            observedAt: 1_000,
+            source: 'probe',
+          },
+        },
+      }),
+    }).run(),
+    'submitted',
+  );
+  const report = calls.find((c) => c.verb === 'report_resolution');
+  assert.ok(report !== undefined);
+  const resPayload = (report.arg as { resolution: { selectionReason?: string } }).resolution;
+  assert.ok(typeof resPayload.selectionReason === 'string' && resPayload.selectionReason.length > 0);
+  assert.ok(resPayload.selectionReason.length <= 256);
 });
 
 test('start() rejecting as unresumable is a cold-start failure: dead, released, and never crashes', async () => {

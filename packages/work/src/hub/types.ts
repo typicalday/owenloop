@@ -135,6 +135,35 @@ export interface WakeResponse extends HubResponse {
  * `ContactHolder.shiftId` below, whose nested object keys are camelCase on
  * the wire. Both conventions are correct for where they live.
  */
+export interface PresenceHealthBrakedStep {
+  workflow: string;
+  step: string;
+  key?: string;
+  failures: number;
+  circuitBreaker: boolean;
+  remainingMs: number;
+}
+
+export interface PresenceHealthQuotaSummary {
+  harness: string;
+  pool: string;
+  status: string;
+  shortRemaining?: number;
+  longRemaining?: number;
+  cooldownUntil?: number;
+}
+
+export interface PresenceHealth {
+  cap: number;
+  running: number;
+  free: number;
+  brakedStepsCount: number;
+  brakedSteps: PresenceHealthBrakedStep[];
+  lowDisk: boolean;
+  hubFailureStreak: number;
+  quotaSummary: PresenceHealthQuotaSummary[];
+}
+
 export interface PresencePingRequest {
   name: string;
   serve_crews?: string[];
@@ -148,6 +177,8 @@ export interface PresencePingRequest {
   started_at?: number;
   /** Epoch-millisecond timestamp of the last accepted local shift attendance. */
   attended_at?: number;
+  /** Optional local shift health snapshot (advisory observability only). */
+  health?: PresenceHealth;
 }
 
 /** B4 `presence_ping` response envelope (flattened `{ text, ...data }`). */
@@ -360,11 +391,19 @@ export interface GetOrderResponse extends HubResponse {
 
 // ---- heartbeat --------------------------------------------------------------
 
+export interface HeartbeatProgress {
+  phase: string;
+  detail?: string;
+  lastActivityAt?: number;
+}
+
 // Heartbeat IS the lease renewal — there is no separate "renew" verb.
 export interface HeartbeatRequest {
   workflow: string;
   run: string;
   holder?: ContactHolder;
+  /** Optional worker progress telemetry (advisory observability only). */
+  progress?: HeartbeatProgress;
 }
 
 export type HeartbeatResponse = HubResponse;
@@ -386,6 +425,8 @@ export interface ResolutionPayload {
   model?: string;
   effort?: string;
   harness?: string;
+  /** Optional bounded explanation of why this candidate was chosen (≤ 256 chars). */
+  selectionReason?: string;
 }
 
 export interface ReportResolutionRequest {
