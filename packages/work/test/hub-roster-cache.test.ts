@@ -319,3 +319,15 @@ test('an immediate roster-refresh failure aborts its still-pending sibling', asy
   );
   assert.equal(aborted, true);
 });
+
+test('readHubRosterCache prefers matching-origin account mismatch over unrelated-origin cache files', () => {
+  withHome((_home, env) => {
+    writeHubRosterCache(env, entry({ origin: 'https://api.stg.owenloop.com', account: 'default' }));
+    writeHubRosterCache(env, entry({ origin, account: 'mac-studio' }));
+    const miss = readHubRosterCache(env, origin, 'default');
+    assert.equal(miss.kind, 'miss');
+    assert.match(miss.reason, /cache is for account mac-studio, expected default/u);
+    const hit = readHubRosterCache(env, origin, 'mac-studio');
+    assert.equal(hit.kind, 'hit');
+  });
+});
