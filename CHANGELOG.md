@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.70](https://github.com/typicalday/owenloop/compare/v0.5.69...v0.5.70) (2026-12-16)
+
+
+### Bug Fixes
+
+* **shift,doctor:** include step on reaped events and resolve hub-roster cache origin/account ([#461](https://github.com/typicalday/owenloop/issues/461)) ([53b35b3](https://github.com/typicalday/owenloop/commit/53b35b3571ffc046f91e55d9e8c2c3f0b96ef59d))
+
 ## [0.5.69](https://github.com/typicalday/owenloop/compare/v0.5.68...v0.5.69) (2026-12-15)
 
 
