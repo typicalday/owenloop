@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.71](https://github.com/typicalday/owenloop/compare/v0.5.70...v0.5.71) (2026-12-16)
+
+
+### Features
+
+* **observability:** live command streaming, shift logs CLI, timestamped logs, telemetry piggyback, and MCP diagnostics ([#463](https://github.com/typicalday/owenloop/issues/463)) ([8bb073a](https://github.com/typicalday/owenloop/commit/8bb073a978674a232bd20ae924993626560fd880))
+
 ## [0.5.70](https://github.com/typicalday/owenloop/compare/v0.5.69...v0.5.70) (2026-12-16)
 
 
