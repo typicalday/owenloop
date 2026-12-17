@@ -45,6 +45,7 @@ import type { ToolResultBlockParam } from '@anthropic-ai/sdk/resources';
 import {
   classifyExactWorkdirPath,
   classifyToolCall,
+  enforceGatePolicyCeiling,
   EXACT_WORKDIR_DENIAL_MESSAGE,
   PATH_BEARING_TOOL_NAMES,
   READ_ONLY_TOOLS,
@@ -61,7 +62,13 @@ import {
 import { register } from './registry.ts';
 import { isCommandInstalled } from './executable.ts';
 import { filterOwenloopEnv } from './child-env.ts';
-import { normalizeStepPermissions, validateHarnessOptions } from './permissions.ts';
+import {
+  defaultPermissionModeUnderCeiling,
+  normalizeStepPermissions,
+  preflightPermissionCeiling,
+  resolvePermissionModeCeiling,
+  validateHarnessOptions,
+} from './permissions.ts';
 import {
   HarnessIdleTimeoutError,
   HarnessTurnError,
@@ -78,6 +85,7 @@ import type {
   HarnessAdapter,
   HarnessRecoveryPolicy,
   HarnessSessionRef,
+  NeutralPermissionMode,
   NeutralPermissionModeMap,
   PermissionIssue,
   StartArgs,
@@ -679,7 +687,26 @@ function strictWorkdirToolIssue(permissions: StepPermissions): PermissionIssue |
   };
 }
 
-function claudePreflight(permissions: StepPermissions): PermissionIssue[] {
+export function claudeEffectivePermissionMode(
+  permissions: StepPermissions,
+): NeutralPermissionMode | undefined {
+  const mode = permissions.permissionMode;
+  if (mode === undefined) {
+    return permissions.permissionModeCeiling !== undefined
+      ? defaultPermissionModeUnderCeiling(permissions.permissionModeCeiling)
+      : 'auto-safe';
+  }
+  if (isNeutralPermissionMode(mode)) return mode;
+  if (mode === 'plan' || mode === 'dontAsk') return 'ask';
+  if (mode === 'default' || mode === 'acceptEdits') return 'auto-safe';
+  if (mode === 'bypassPermissions' || mode === 'auto') return 'full-access';
+  return undefined;
+}
+
+function claudePreflight(
+  permissions: StepPermissions,
+  ceiling?: NeutralPermissionMode,
+): PermissionIssue[] {
   const issues: PermissionIssue[] = [];
   let exactWorkdir = false;
   try {
@@ -703,6 +730,15 @@ function claudePreflight(permissions: StepPermissions): PermissionIssue[] {
         message: `permissionMode '${authoredMode}' is unsupported by this adapter`,
       });
     }
+  }
+  const activeCeiling = resolvePermissionModeCeiling(permissions, ceiling);
+  if (activeCeiling !== undefined && !issues.some((i) => i.field === 'permissionMode')) {
+    const ceilingIssue = preflightPermissionCeiling(
+      permissions,
+      activeCeiling,
+      claudeEffectivePermissionMode,
+    );
+    if (ceilingIssue !== undefined) issues.push(ceilingIssue);
   }
   if (permissions.effort !== undefined && !EFFORT_LEVELS.includes(permissions.effort)) {
     issues.push({ field: 'effort', message: `effort must be one of ${EFFORT_LEVELS.join('|')}` });
@@ -852,6 +888,8 @@ export interface ClaudeOptionInputs {
   /** Per-start override; wins over `permissions.effort`. */
   effort?: string;
   permissions: StepPermissions;
+  /** Optional host-imposed upper bound on permission mode. */
+  permissionModeCeiling?: NeutralPermissionMode;
   /** The human approval channel, when this deployment has one. Absent keeps the
    *  refuse-and-route-to-`ask` behavior — see `buildCanUseTool`. */
   approvals?: ApprovalRequester;
@@ -886,6 +924,7 @@ export function buildClaudeOptions(
   extra: ClaudeOptionExtras,
 ): Options {
   const { permissions } = inputs;
+  const activeCeiling = resolvePermissionModeCeiling(permissions, inputs.permissionModeCeiling);
 	const exactWorkdir = inputs.exactWorkdir === true;
 	const effectiveTools = effectiveClaudeTools(permissions);
 	if (exactWorkdir) {
@@ -917,7 +956,7 @@ export function buildClaudeOptions(
     // the case that used to reach the SDK's `default` and be denied wholesale.
     canUseTool: buildCanUseTool(
       inputs.cwd,
-      gatePolicyFor(permissions.permissionMode),
+      enforceGatePolicyCeiling(gatePolicyFor(permissions.permissionMode), activeCeiling),
       permissions.filesystem,
 	  diagnosticEvent,
       inputs.approvals,
@@ -968,17 +1007,30 @@ export function buildClaudeOptions(
     // positions is actually drawn (see `gatePolicyFor`).
     const mode = toSdkPermissionMode(permissions.permissionMode);
     if (mode !== undefined) {
+      if (activeCeiling !== undefined && activeCeiling !== 'full-access' && (mode === 'bypassPermissions' || mode === 'auto')) {
+        throw new HarnessTurnError(
+          'permission-policy',
+          true,
+          `permissionMode '${permissions.permissionMode}' exceeds host permissionModeCeiling '${activeCeiling}'`,
+        );
+      }
       options.permissionMode = mode;
       // 'bypassPermissions' is IGNORED by the SDK without this companion flag.
       // Missing it is a silent downgrade to prompting, which in a headless run
       // means the step stalls forever on a prompt no human will answer.
-      if (mode === 'bypassPermissions') options.allowDangerouslySkipPermissions = true;
+      if (mode === 'bypassPermissions' && (activeCeiling === undefined || activeCeiling === 'full-access')) {
+        options.allowDangerouslySkipPermissions = true;
+      }
     } else {
 	  diagnosticEvent({
         kind: 'progress',
         text: `dropped unknown permissionMode '${permissions.permissionMode}' (expected one of ${ACCEPTED_PERMISSION_MODES.join('|')})`,
       });
     }
+  } else if (activeCeiling !== undefined) {
+    // Under any host ceiling, an omitted mode explicitly routes through `default`
+    // + `canUseTool` (clamped by `enforceGatePolicyCeiling`), never bypassPermissions.
+    options.permissionMode = 'default';
   }
 
   // `tools` and `allowedTools` are DIFFERENT SDK options and the step def's
@@ -1488,6 +1540,17 @@ export async function startClaude(
     const issue = strictWorkdirToolIssue(args.permissions);
     if (issue !== undefined) throw new HarnessTurnError('configuration', true, issue.message);
   }
+  const activeCeiling = resolvePermissionModeCeiling(args.permissions, args.permissionModeCeiling);
+  if (activeCeiling !== undefined) {
+    const ceilingIssues = claudePreflight(args.permissions, activeCeiling);
+    if (ceilingIssues.length > 0) {
+      throw new HarnessTurnError(
+        'permission-policy',
+        true,
+        ceilingIssues.map((i) => i.message).join('; '),
+      );
+    }
+  }
   // The provider token exists before any SDK work. `started` is synchronous by
   // contract, so the caller's fsynced active-row append must return before the
   // query factory can initialize a process or receive prompt bytes.
@@ -1617,6 +1680,17 @@ export async function deliverClaude(
   if (exactWorkdir) {
     const issue = strictWorkdirToolIssue(args.permissions);
     if (issue !== undefined) throw new HarnessTurnError('configuration', true, issue.message);
+  }
+  const activeCeiling = resolvePermissionModeCeiling(args.permissions, args.permissionModeCeiling);
+  if (activeCeiling !== undefined) {
+    const ceilingIssues = claudePreflight(args.permissions, activeCeiling);
+    if (ceilingIssues.length > 0) {
+      throw new HarnessTurnError(
+        'permission-policy',
+        true,
+        ceilingIssues.map((i) => i.message).join('; '),
+      );
+    }
   }
   // Session lookup is scoped to the PROJECT DIRECTORY, so a deleted worktree can
   // never resume no matter how good the token is. Distinct message on purpose —
@@ -2004,6 +2078,7 @@ export const claudeAdapter: HarnessAdapter = {
   resumeTier: 'native-token',
   installed: (env = process.env) => isCommandInstalled(BIN_OVERRIDE_VAR, 'claude', env),
   recoveryPolicy: () => claudeRecoveryPolicy(),
+  effectivePermissionMode: claudeEffectivePermissionMode,
   preflight: claudePreflight,
   start: startClaude,
   deliver: deliverClaude,

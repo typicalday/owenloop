@@ -2081,3 +2081,58 @@ test('deniesAllWrites ignores authored workspace-write configuration entirely', 
     'read-only stays shut out regardless of workspace-write configuration',
   );
 });
+
+test('permission-ceiling adapter codex: no implicit full-access or never default above the ceiling', async () => {
+  assert.equal(typeof codexAdapter.effectivePermissionMode, 'function');
+  assert.equal(codexAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'never' })), 'full-access');
+  assert.equal(codexAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'on-request' })), 'auto-safe');
+  assert.equal(codexAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'untrusted' })), 'ask');
+
+  // Omitted mode under ceiling defaults to on-request (auto-safe) or untrusted (ask), NEVER 'never'
+  const autoSafeParams = buildThreadStartParams({
+    cwd: '/tmp/work',
+    owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+    permissions: { ...normalizeStepPermissions({}), permissionModeCeiling: 'auto-safe' },
+  });
+  assert.equal(autoSafeParams['approvalPolicy'], 'on-request');
+
+  const askParams = buildThreadStartParams({
+    cwd: '/tmp/work',
+    owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+    permissions: { ...normalizeStepPermissions({}), permissionModeCeiling: 'ask' },
+  });
+  assert.equal(askParams['approvalPolicy'], 'untrusted');
+
+  // Preflight refuses full-access and never under auto-safe, and auto-safe/on-request under ask
+  for (const mode of ['full-access', 'never']) {
+    const issues = codexAdapter.preflight({
+      ...normalizeStepPermissions({ permissionMode: mode }),
+      permissionModeCeiling: 'auto-safe',
+    });
+    assert.ok(issues.some((i) => i.field === 'permissionMode'), `expected codex refusal for ${mode}`);
+  }
+  for (const mode of ['auto-safe', 'on-request']) {
+    const issues = codexAdapter.preflight({
+      ...normalizeStepPermissions({ permissionMode: mode }),
+      permissionModeCeiling: 'ask',
+    });
+    assert.ok(issues.some((i) => i.field === 'permissionMode'), `expected codex refusal for ${mode} under ask`);
+  }
+
+  // start() refuses before spawning any process
+  const events: AgentEvent[] = [];
+  await assert.rejects(
+    codexAdapter.start(
+      {
+        cwd: '/tmp/work',
+        brief: 'should not spawn',
+        owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+        permissions: normalizeStepPermissions({ permissionMode: 'never' }),
+        permissionModeCeiling: 'auto-safe',
+      },
+      (e) => events.push(e),
+    ),
+    /permissionModeCeiling/i,
+  );
+  assert.deepEqual(events, []);
+});

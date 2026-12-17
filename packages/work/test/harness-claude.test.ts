@@ -1813,3 +1813,59 @@ test('an authored writer alongside read-only is not reported as containment', ()
   );
   assert.equal(deniesAllWrites(bag), false);
 });
+
+test('permission-ceiling adapter claude: no implicit bypass and preflight refuses modes above the ceiling', async () => {
+  assert.equal(typeof claudeAdapter.effectivePermissionMode, 'function');
+  assert.equal(claudeAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'bypassPermissions' })), 'full-access');
+  assert.equal(claudeAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'auto' })), 'full-access');
+  assert.equal(claudeAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'acceptEdits' })), 'auto-safe');
+  assert.equal(claudeAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'default' })), 'auto-safe');
+  assert.equal(claudeAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'ask' })), 'ask');
+  assert.equal(claudeAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'plan' })), 'ask');
+
+  // Preflight refuses modes exceeding auto-safe and ask ceilings
+  for (const mode of ['full-access', 'bypassPermissions', 'auto']) {
+    const issues = claudeAdapter.preflight({
+      ...normalizeStepPermissions({ permissionMode: mode }),
+      permissionModeCeiling: 'auto-safe',
+    });
+    assert.ok(
+      issues.some((i) => i.field === 'permissionMode'),
+      `expected claude preflight refusal for ${mode} under auto-safe`,
+    );
+  }
+  const askIssues = claudeAdapter.preflight({
+    ...normalizeStepPermissions({ permissionMode: 'auto-safe' }),
+    permissionModeCeiling: 'ask',
+  });
+  assert.ok(askIssues.some((i) => i.field === 'permissionMode'));
+
+  // Omitted mode under ceiling gets default + no allowDangerouslySkipPermissions
+  const opts = buildClaudeOptions(
+    {
+      cwd: '/tmp/work',
+      owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+      permissions: { ...normalizeStepPermissions({}), permissionModeCeiling: 'auto-safe' },
+    },
+    { env: {}, abortController: new AbortController(), onEvent: () => {} },
+  );
+  assert.equal(opts.permissionMode, 'default');
+  assert.equal(opts.allowDangerouslySkipPermissions, undefined);
+
+  // start() refuses before spawning any process or emitting started
+  const events: AgentEvent[] = [];
+  await assert.rejects(
+    claudeAdapter.start(
+      {
+        cwd: '/tmp/work',
+        brief: 'should not spawn',
+        owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+        permissions: normalizeStepPermissions({ permissionMode: 'full-access' }),
+        permissionModeCeiling: 'auto-safe',
+      },
+      (e) => events.push(e),
+    ),
+    /permissionModeCeiling/i,
+  );
+  assert.deepEqual(events, []);
+});

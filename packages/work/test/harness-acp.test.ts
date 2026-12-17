@@ -1275,6 +1275,92 @@ test('ACP watchdog resets on live updates and uses longer tool timeout while a t
   });
 });
 
+test('permission-ceiling adapter antigravity: allow-all paths are refused above the ceiling', async () => {
+  assert.equal(typeof antigravityAdapter.effectivePermissionMode, 'function');
+  assert.equal(antigravityAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'auto' })), 'full-access');
+  assert.equal(antigravityAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'full-access' })), 'full-access');
+  assert.equal(antigravityAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'default' })), 'auto-safe');
+  assert.equal(antigravityAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'plan' })), 'ask');
+
+  // full-access and auto refused under auto-safe and ask
+  for (const mode of ['full-access', 'auto']) {
+    const issues = antigravityAdapter.preflight({
+      ...normalizeStepPermissions({ permissionMode: mode }),
+      permissionModeCeiling: 'auto-safe',
+    });
+    assert.ok(issues.some((i) => i.field === 'permissionMode'), `expected antigravity refusal for ${mode}`);
+  }
+  const askIssues = antigravityAdapter.preflight({
+    ...normalizeStepPermissions({ permissionMode: 'accept-edits' }),
+    permissionModeCeiling: 'ask',
+  });
+  assert.ok(askIssues.some((i) => i.field === 'permissionMode'));
+
+  // start() fails in preflight before spawning any process
+  const events: AgentEvent[] = [];
+  await assert.rejects(
+    antigravityAdapter.start(
+      {
+        cwd: '/tmp/work',
+        brief: 'should not spawn',
+        owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+        permissions: normalizeStepPermissions({ permissionMode: 'auto' }),
+        permissionModeCeiling: 'auto-safe',
+      },
+      (e) => events.push(e),
+    ),
+    /permissionModeCeiling/i,
+  );
+  assert.deepEqual(events, []);
+});
+
+test('permission-ceiling adapter opencode: allow-all paths are refused above the ceiling', async () => {
+  assert.equal(typeof opencodeAdapter.effectivePermissionMode, 'function');
+  assert.equal(opencodeAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'full-access' })), 'full-access');
+  assert.equal(opencodeAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'build' })), 'auto-safe');
+
+  // full-access refused under auto-safe
+  const fullIssues = opencodeAdapter.preflight({
+    ...normalizeStepPermissions({ permissionMode: 'full-access' }),
+    permissionModeCeiling: 'auto-safe',
+  });
+  assert.ok(fullIssues.some((i) => i.field === 'permissionMode'));
+
+  // Under ask ceiling, opencode fails closed even for omitted mode because it cannot enforce human-gate
+  for (const bag of [{}, { permissionMode: 'ask' }, { permissionMode: 'auto-safe' }, { permissionMode: 'build' }]) {
+    const issues = opencodeAdapter.preflight({
+      ...normalizeStepPermissions(bag),
+      permissionModeCeiling: 'ask',
+    });
+    assert.ok(issues.some((i) => i.field === 'permissionMode'), `expected opencode fail-closed under ask for ${JSON.stringify(bag)}`);
+  }
+
+  // buildOpenCodeEnv never emits allow-all under auto-safe ceiling
+  const clampedEnv = buildOpenCodeEnv(
+    {},
+    { ...normalizeStepPermissions({ permissionMode: 'full-access' }), permissionModeCeiling: 'auto-safe' },
+  );
+  const cfg = JSON.parse(clampedEnv['OPENCODE_CONFIG_CONTENT'] ?? '{}') as { permission?: Record<string, string> };
+  assert.deepEqual(cfg.permission, { '*': 'ask' });
+
+  // start() fails before spawning any process
+  const events: AgentEvent[] = [];
+  await assert.rejects(
+    opencodeAdapter.start(
+      {
+        cwd: '/tmp/work',
+        brief: 'should not spawn',
+        owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+        permissions: normalizeStepPermissions({ permissionMode: 'full-access' }),
+        permissionModeCeiling: 'auto-safe',
+      },
+      (e) => events.push(e),
+    ),
+    /permissionModeCeiling/i,
+  );
+  assert.deepEqual(events, []);
+});
+
 test('ACP watchdog does NOT reset on raw child stderr lines (wedged stderr spam still times out)', async () => {
   await withTempDir(async (dir) => {
     const prevBin = process.env['OWENLOOP_ANTIGRAVITY_BIN'];
