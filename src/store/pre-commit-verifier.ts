@@ -66,6 +66,12 @@ export interface PreCommitVerifierOptions {
   signerForPrincipal?: VerifyPublicationOptions['signerForPrincipal'];
   /** SSHSIG namespace override for a host-specific signer adapter. */
   namespace?: string;
+  /** Explicit allowed_signers file path that replaces the default trust root. */
+  allowedSignersPath?: string;
+  /** Explicit allowed_signers text that replaces the default/org trust root. */
+  allowedSignersText?: string;
+  /** Optional allowlist of signing key IDs; verified signer must match one. */
+  approvedSignerKeyIds?: readonly string[];
 }
 
 function resolvePolicyValue(
@@ -276,6 +282,42 @@ function readSidecars(source: BundleSource, cwd: string | undefined): Sidecars {
   }
 }
 
+function resolveAllowedSignersTextForOptions(
+  env: Record<string, string | undefined>,
+  options: PreCommitVerifierOptions,
+): { ok: true; text: string } | { ok: false; reason: string } {
+  if (options.allowedSignersText !== undefined) {
+    return { ok: true, text: options.allowedSignersText };
+  }
+  if (options.allowedSignersPath !== undefined) {
+    try {
+      const stat = lstatSync(options.allowedSignersPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        return { ok: false, reason: `allowed_signers path is not a regular file: ${options.allowedSignersPath}` };
+      }
+      return { ok: true, text: readFileSync(options.allowedSignersPath, 'utf8') };
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `allowed_signers at ${options.allowedSignersPath} could not be read: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+  let roots: AllowedSignersResolution;
+  try {
+    roots = resolveAllowedSigners(env);
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+  if (roots.kind === 'absent') {
+    return {
+      ok: false,
+      reason: `allowed_signers trust root is absent at ${roots.path}; create that file with an authorized signer entry`,
+    };
+  }
+  return { ok: true, text: roots.text };
+}
+
 /** Verify supplied publication bytes against the injected trust roots. */
 async function verifyPublicationBytesAsync(
   digest: DefDigest,
@@ -283,25 +325,34 @@ async function verifyPublicationBytesAsync(
   env: Record<string, string | undefined>,
   optionsForPublication: PreCommitVerifierOptions,
 ): Promise<DefVerdict> {
-  let roots: AllowedSignersResolution;
-  try {
-    roots = resolveAllowedSigners(env);
-  } catch (error) {
-    return { kind: 'unverifiable', reason: error instanceof Error ? error.message : String(error) };
+  if (
+    optionsForPublication.approvedSignerKeyIds !== undefined &&
+    optionsForPublication.approvedSignerKeyIds.length === 0
+  ) {
+    return { kind: 'unverifiable', reason: 'approvedSignerKeyIds is empty; no signer key is authorized' };
   }
-  if (roots.kind === 'absent') {
-    return {
-      kind: 'unverifiable',
-      reason: `allowed_signers trust root is absent at ${roots.path}; create that file with an authorized signer entry`,
-    };
+  const roots = resolveAllowedSignersTextForOptions(env, optionsForPublication);
+  if (!roots.ok) {
+    return { kind: 'unverifiable', reason: roots.reason };
   }
-  return verifyPublication(
+  const verdict = await verifyPublication(
     { bundleDigest: digest, dsseBytes, allowedSignersText: roots.text },
     {
       ...(optionsForPublication.signerForPrincipal !== undefined ? { signerForPrincipal: optionsForPublication.signerForPrincipal } : {}),
       ...(optionsForPublication.namespace !== undefined ? { namespace: optionsForPublication.namespace } : {}),
     },
   );
+  if (
+    verdict.kind === 'verified' &&
+    optionsForPublication.approvedSignerKeyIds !== undefined &&
+    !optionsForPublication.approvedSignerKeyIds.includes(verdict.publisherKeyId)
+  ) {
+    return {
+      kind: 'invalid',
+      reason: `signer key '${verdict.publisherKeyId}' is not in approvedSignerKeyIds`,
+    };
+  }
+  return verdict;
 }
 
 /** Resolve a source sidecar and trust roots before invoking the verifier. */
@@ -334,17 +385,9 @@ async function verifyOriginBytesAsync(
   optionsForOrigin: PreCommitVerifierOptions,
 ): Promise<OriginVerdict> {
   if (dsseBytes === undefined) return { kind: 'absent' };
-  let roots: AllowedSignersResolution;
-  try {
-    roots = resolveAllowedSigners(env);
-  } catch (error) {
-    return { kind: 'unverifiable', reason: error instanceof Error ? error.message : String(error) };
-  }
-  if (roots.kind === 'absent') {
-    return {
-      kind: 'unverifiable',
-      reason: `allowed_signers trust root is absent at ${roots.path}; create that file with an authorized signer entry`,
-    };
+  const roots = resolveAllowedSignersTextForOptions(env, optionsForOrigin);
+  if (!roots.ok) {
+    return { kind: 'unverifiable', reason: roots.reason };
   }
   return verifyOrigin(
     { bundleDigest: digest, dsseBytes, allowedSignersText: roots.text },

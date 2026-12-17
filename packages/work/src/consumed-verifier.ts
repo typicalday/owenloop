@@ -27,6 +27,7 @@ import {
 } from '../../../src/crypto/verify-consumed.ts';
 import type { OrderPacket } from './hub/types.ts';
 import { validateProducer, type ChainInput, type ChainOptions, type ChainVerdict } from '../../../src/crypto/chain.ts';
+import { readHostPolicySnapshot, type ManagedShiftPolicySnapshot } from './host/snapshot.ts';
 
 /** Missing-org-root warnings are intentionally latched once per order process-wide. */
 const warnedMissingOrgRootOrders = new Set<string>();
@@ -55,6 +56,8 @@ export interface CreateConsumedVerifierArgs {
   maxChainDepth?: number;
   /** Optional warning sink; the returned warnings remain authoritative for callers. */
   warn?: (line: string) => void;
+  /** Optional sealed host policy snapshot (defaults to reading OWENLOOP_HOST_POLICY_SNAPSHOT from env). */
+  hostPolicySnapshot?: ManagedShiftPolicySnapshot;
 }
 
 /** The calls-boundary facts for one consumed path, read by the caller from
@@ -285,12 +288,15 @@ function callsBoundary(
 
 /** Create a verifier bound to one injected local environment and clock. */
 export function createConsumedVerifier(args: CreateConsumedVerifierArgs): ConsumedVerifier {
-  const policy = mergePolicyFloorWithLocal(
-    'off',
-    args.policyFloor,
-    'off',
-    resolveArtifactPolicy(args.env, args.artifactPolicy),
-  ).artifactPolicy;
+  const snapshot = args.hostPolicySnapshot ?? readHostPolicySnapshot(args.env);
+  const policy: DefPolicy = snapshot !== undefined
+    ? 'enforce'
+    : mergePolicyFloorWithLocal(
+        'off',
+        args.policyFloor,
+        'off',
+        resolveArtifactPolicy(args.env, args.artifactPolicy),
+      ).artifactPolicy;
 
   return async (order: OrderPacket, opts: ConsumedVerifierOptions): Promise<ConsumedGateResult | ConsumedGateRefusal> => {
     if (Object.keys(order.consumes).length === 0 && order.owes.every((owed) => owed.proof === undefined)) {

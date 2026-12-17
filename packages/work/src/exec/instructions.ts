@@ -34,6 +34,8 @@ import {
 import type { OrderPacket } from '../hub/types.ts';
 import { validFixedWorkdir } from '../order-definition-binding.ts';
 import type { ConsumedVerifier, VerifiedCallsProducer } from '../consumed-verifier.ts';
+import { createHubBundleRecoveryHandler, type HubBundleRecoveryOptions } from '../bundle/pull.ts';
+import { readHostPolicySnapshot, type ManagedShiftPolicySnapshot } from '../host/snapshot.ts';
 
 export type InstructionRefusalKind =
   | 'unknown-digest'
@@ -136,6 +138,36 @@ export interface StoreInstructionResolverOptions {
   warn?: (line: string) => void;
   /** Injected environment used for policy resolution. */
   env?: Record<string, string | undefined>;
+  /** Optional sealed host policy snapshot (defaults to reading OWENLOOP_HOST_POLICY_SNAPSHOT from env). */
+  hostPolicySnapshot?: ManagedShiftPolicySnapshot;
+}
+
+/**
+ * Single snapshot-aware factory for Hub bundle recovery (`onMissing`).
+ *
+ * When a managed host snapshot is active:
+ *  - `allowHubAutoFetch === false` returns `undefined` (store misses fail closed).
+ *  - `allowHubAutoFetch === true` returns a recovery handler pinned to
+ *    `policy: 'enforce'` and the snapshot's filtered approved signer trust.
+ * In unmanaged mode (no snapshot), returns the standard recovery handler.
+ */
+export function hostRecoveryFactory(
+  snapshot: ManagedShiftPolicySnapshot | undefined,
+  base: HubBundleRecoveryOptions,
+): MissingObjectHandler | undefined {
+  const effective = snapshot ?? readHostPolicySnapshot(base.env);
+  if (effective === undefined) {
+    return createHubBundleRecoveryHandler(base);
+  }
+  if (!effective.policy.allowHubAutoFetch) {
+    return undefined;
+  }
+  return createHubBundleRecoveryHandler({
+    ...base,
+    policy: 'enforce',
+    allowedSignersText: effective.allowedSignersText ?? '',
+    approvedSignerKeyIds: effective.approvedSignerKeyIds,
+  });
 }
 
 function errorText(error: unknown): string {
@@ -188,17 +220,18 @@ export function createStoreInstructionResolver(
     ...(options.onMissing !== undefined ? { onMissing: options.onMissing } : {}),
   });
   const env = options.env ?? {};
+  const snapshot = options.hostPolicySnapshot ?? readHostPolicySnapshot(env);
   let mergedPolicies: ReturnType<typeof mergePolicyFloorWithLocal> | undefined;
   const readPolicies = (): ReturnType<typeof mergePolicyFloorWithLocal> => {
     mergedPolicies ??= mergePolicyFloorWithLocal(
-      resolveDefPolicy(env, options.defPolicy),
+      snapshot !== undefined ? 'enforce' : resolveDefPolicy(env, options.defPolicy),
       options.policyFloor,
       resolveOriginPolicy(env, options.originPolicy),
-      resolveArtifactPolicy(env),
+      snapshot !== undefined ? 'enforce' : resolveArtifactPolicy(env),
     );
     return mergedPolicies;
   };
-  const readPolicy = (): DefPolicy => readPolicies().effective;
+  const readPolicy = (): DefPolicy => (snapshot !== undefined ? 'enforce' : readPolicies().effective);
   const readOriginPolicy = (): DefPolicy => readPolicies().originPolicy;
   let originRules: OriginRules | undefined;
   const readOriginRules = (): OriginRules => {
@@ -255,6 +288,61 @@ export function createStoreInstructionResolver(
 
   const refuseUnverified = (order: OrderPacket, verdict: DefVerdict): InstructionRefusal =>
     refusal('unverified-def', order, verdictDescription(verdict));
+
+  const checkHostPinning = (
+    order: OrderPacket,
+    resolved: ResolvedDefinition,
+    activeSnapshot: ManagedShiftPolicySnapshot,
+  ): InstructionRefusal | undefined => {
+    const pinned = activeSnapshot.policy.pinnedDigests;
+    const rule = pinned !== undefined && Object.prototype.hasOwnProperty.call(pinned, resolved.bundleDigest)
+      ? pinned[resolved.bundleDigest]
+      : undefined;
+    if (rule === undefined) {
+      return refusal(
+        'unverified-def',
+        order,
+        `definition digest '${resolved.bundleDigest}' is not in host pinnedDigests`,
+      );
+    }
+    if (rule.steps !== '*' && !rule.steps.includes(order.step)) {
+      return refusal(
+        'unverified-def',
+        order,
+        `step '${order.step}' is not allowed for pinned definition digest '${resolved.bundleDigest}'`,
+      );
+    }
+    return undefined;
+  };
+
+  const checkHostApproval = (
+    order: OrderPacket,
+    resolved: ResolvedDefinition,
+    verdict: DefVerdict,
+    activeSnapshot: ManagedShiftPolicySnapshot,
+  ): InstructionRefusal | undefined => {
+    if (verdict.kind === 'invalid') {
+      return refuseUnverified(order, verdict);
+    }
+    const mode = activeSnapshot.policy.defApprovalMode;
+    if (mode === 'pinned' || mode === 'signers+pinned') {
+      const pinRefusal = checkHostPinning(order, resolved, activeSnapshot);
+      if (pinRefusal !== undefined) return pinRefusal;
+    }
+    if (mode === 'signers' || mode === 'signers+pinned') {
+      if (verdict.kind !== 'verified') {
+        return refuseUnverified(order, verdict);
+      }
+      if (!activeSnapshot.approvedSignerKeyIds.includes(verdict.publisherKeyId)) {
+        return refusal(
+          'unverified-def',
+          order,
+          `publisher key '${verdict.publisherKeyId}' is not in host approvedSigners`,
+        );
+      }
+    }
+    return undefined;
+  };
 
   interface IndexedOriginRule {
     coordinate: string;
@@ -488,10 +576,13 @@ export function createStoreInstructionResolver(
     if (!resolved.ok) return resolved;
     const verdict = await trustFor(order, resolved);
 
-    // Read the policy only after the execution-time verdict is known. This
-    // keeps invalid signatures fail-closed and leaves command handling below
-    // independent from policy lookup.
-    if (verdict.kind !== 'verified') {
+    if (snapshot !== undefined) {
+      const hostRefusal = checkHostApproval(order, resolved, verdict, snapshot);
+      if (hostRefusal !== undefined) return hostRefusal;
+    } else if (verdict.kind !== 'verified') {
+      // Read the policy only after the execution-time verdict is known. This
+      // keeps invalid signatures fail-closed and leaves command handling below
+      // independent from policy lookup.
       const selected = readPolicy();
       if (verdict.kind === 'invalid' || selected === 'enforce') return refuseUnverified(order, verdict);
       if (selected === 'warn') {
@@ -509,9 +600,15 @@ export function createStoreInstructionResolver(
       const resolved = await resolveVerifiedStep(order);
       if (!resolved.ok) return resolved;
       const verdict = await trustFor(order, resolved);
-      // Command steps ALWAYS require a verified publication regardless of defPolicy.
-      // Agent steps honor defPolicy (default 'warn'), while still refusing invalid signatures.
-      if (verdict.kind !== 'verified') {
+      if (snapshot !== undefined) {
+        if (resolved.step.executor === 'command' && verdict.kind !== 'verified') {
+          return refuseUnverified(order, verdict);
+        }
+        const hostRefusal = checkHostApproval(order, resolved, verdict, snapshot);
+        if (hostRefusal !== undefined) return hostRefusal;
+      } else if (verdict.kind !== 'verified') {
+        // Command steps ALWAYS require a verified publication regardless of defPolicy.
+        // Agent steps honor defPolicy (default 'warn'), while still refusing invalid signatures.
         if (resolved.step.executor === 'command' || verdict.kind === 'invalid') {
           return refuseUnverified(order, verdict);
         }
@@ -542,6 +639,10 @@ export function createStoreInstructionResolver(
       // HARD RULE: command orders never consult defPolicy before this gate.
       // An unverified definition must never reach `/bin/sh -c`, including off.
       if (verdict.kind !== 'verified') return refuseUnverified(order, verdict);
+      if (snapshot !== undefined) {
+        const hostRefusal = checkHostApproval(order, resolved, verdict, snapshot);
+        if (hostRefusal !== undefined) return hostRefusal;
+      }
       // HARD RULE: consume-side verification runs before any policy lookup,
       // including origin and artifact policy. A command worker never admits
       // absent, unverifiable, or invalid dynamic evidence under
@@ -587,7 +688,9 @@ export function createDefaultStoreInstructionResolver(args: {
   originRules?: OriginRules;
   policyFloor?: PolicyFloor;
   warn?: (line: string) => void;
+  hostPolicySnapshot?: ManagedShiftPolicySnapshot;
 }): InstructionResolver {
+  const snapshot = args.hostPolicySnapshot ?? readHostPolicySnapshot(args.env);
   const home = [args.env.HOME, args.env.USERPROFILE].find(
     (value) => value !== undefined && value.trim() !== '',
   );
@@ -603,13 +706,23 @@ export function createDefaultStoreInstructionResolver(args: {
     verifier,
     ...(args.onMissing !== undefined ? { onMissing: args.onMissing } : {}),
   });
+  const defaultDefVerifier = snapshot !== undefined
+    ? createExecutionDefinitionVerifier({
+        env: args.env,
+        policy: 'enforce',
+        allowedSignersText: snapshot.allowedSignersText ?? '',
+        ...(snapshot.policy.defApprovalMode === 'signers' || snapshot.policy.defApprovalMode === 'signers+pinned'
+          ? { approvedSignerKeyIds: snapshot.approvedSignerKeyIds }
+          : {}),
+      })
+    : createExecutionDefinitionVerifier({ env: args.env });
   return createStoreInstructionResolver({
     projectRoot,
     globalRoot,
     verifier,
     source,
     ...(args.onMissing !== undefined ? { onMissing: args.onMissing } : {}),
-    definitionVerifier: args.definitionVerifier ?? createExecutionDefinitionVerifier({ env: args.env }),
+    definitionVerifier: args.definitionVerifier ?? defaultDefVerifier,
     originVerifier: args.originVerifier ?? createExecutionOriginVerifier({ env: args.env }),
     ...(args.consumedVerifier !== undefined ? { consumedVerifier: args.consumedVerifier } : {}),
     ...(args.invocationBindingSource !== undefined ? { invocationBindingSource: args.invocationBindingSource } : {}),
@@ -618,6 +731,7 @@ export function createDefaultStoreInstructionResolver(args: {
     ...(args.originRules !== undefined ? { originRules: args.originRules } : {}),
     ...(args.policyFloor !== undefined ? { policyFloor: args.policyFloor } : {}),
     ...(args.warn !== undefined ? { warn: args.warn } : {}),
+    ...(snapshot !== undefined ? { hostPolicySnapshot: snapshot } : {}),
     env: args.env,
   });
 }
