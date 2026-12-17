@@ -558,13 +558,16 @@ test('host-e2e: managed child shift starts reconfigures drains and stops over re
       () => {
         const latest = hub.reports[hub.reports.length - 1];
         if (!latest || latest.length !== 1) return undefined;
-        return latest[0]!.observedState === 'draining' ? latest[0] : undefined;
+        return latest[0]!.observedState === 'draining' && latest[0]!.appliedRevision === 3
+          ? latest[0]
+          : undefined;
       },
       15_000,
-      'child shift draining',
+      'child shift draining at revision 3',
     );
     const st3 = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 2_000 })) as ShiftStatus;
     assert.equal(st3.draining, true);
+    assert.equal(st3.applied_revision, 3);
 
     // Phase 4: stopped (revision 4) sends `end` and shuts down the child shift cleanly.
     hub.setDesired(
@@ -643,6 +646,118 @@ test('host-e2e: second host start for the same account is refused', async () => 
     first.child.kill('SIGTERM');
     const exit = await first.done;
     assert.equal(exit.code, 0, first.stderr());
+  } finally {
+    await hub.close();
+  }
+});
+
+test('host-e2e: supervisor restart applies revoked digest and tightened policy at unchanged hub revision', async () => {
+  const hub = await startMockHostHub();
+  const policyPath = join(root, 'policy.json');
+  const subWorkRoot = join(workRoot, 'sub');
+  mkdirSync(subWorkRoot, { recursive: true });
+  writeValidPolicy(policyPath, {
+    pinnedDigests: {
+      [DIGEST_A]: { steps: '*' },
+      [DIGEST_B]: { steps: '*' },
+    },
+  });
+  const shiftId = 'shift-policy-drift-1';
+  const shiftDir = hostShiftDir(stateBase, shiftId);
+  const childSock = shiftSocketPath(shiftDir);
+  const snapPath = hostPolicySnapshotPath(stateBase, shiftId);
+
+  hub.setDesired(
+    [
+      {
+        id: shiftId,
+        name: 'DriftAlpha',
+        desiredState: 'running',
+        crews: ['alpha'],
+        revision: 1,
+      },
+    ],
+    1,
+    false,
+  );
+
+  try {
+    // 1. Start supervisor and wait for managed child shift at revision 1.
+    const sup1 = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
+    await waitFor(
+      () => {
+        const latest = hub.reports[hub.reports.length - 1];
+        if (!latest || latest.length !== 1) return undefined;
+        return latest[0]!.observedState === 'running' && latest[0]!.appliedRevision === 1
+          ? latest[0]
+          : undefined;
+      },
+      15_000,
+      'initial shift running at revision 1',
+    );
+    const stInitial = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 2_000 })) as ShiftStatus;
+    const snapBefore = JSON.parse(readFileSync(snapPath, 'utf8')) as {
+      policy: { pinnedDigests: Record<string, unknown>; permissionModeCeiling: string; allowedWorkdirRoots: string[] };
+    };
+    assert.ok(DIGEST_B in snapBefore.policy.pinnedDigests);
+    assert.equal(snapBefore.policy.permissionModeCeiling, 'auto-safe');
+
+    // 2. Stop supervisor via SIGTERM (child shift intentionally keeps running).
+    sup1.child.kill('SIGTERM');
+    assert.equal((await sup1.done).code, 0, sup1.stderr());
+
+    // 3. Offline operator revokes DIGEST_B and tightens permissionModeCeiling to 'ask' (Hub revision stays 1!).
+    const revRes = await runCli(['host', 'revoke', DIGEST_B, '--policy', policyPath]);
+    assert.equal(revRes.code, 0, revRes.stderr);
+    const rawPolicy = JSON.parse(readFileSync(policyPath, 'utf8')) as Record<string, unknown>;
+    rawPolicy['permissionModeCeiling'] = 'ask';
+    writeFileSync(policyPath, `${JSON.stringify(rawPolicy, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(policyPath, 0o600);
+
+    // 4. Restart supervisor — Hub STILL serves revision 1, yet snapshot must be updated in place via reconfigure.
+    const sup2 = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
+    await waitFor(
+      () => {
+        const snap = JSON.parse(readFileSync(snapPath, 'utf8')) as {
+          policy: { pinnedDigests: Record<string, unknown>; permissionModeCeiling: string };
+        };
+        return !(DIGEST_B in snap.policy.pinnedDigests) && snap.policy.permissionModeCeiling === 'ask'
+          ? snap
+          : undefined;
+      },
+      15_000,
+      'revoked digest and ask ceiling reflected in sealed snapshot at unchanged revision',
+    );
+    const stAfterReconf = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 2_000 })) as ShiftStatus;
+    assert.equal(stAfterReconf.shift_id, stInitial.shift_id, 'non-boot drift reconfigures child shift in place');
+
+    // 5. Stop supervisor, narrow allowedWorkdirRoots (a shift boot-time invariant), and restart at SAME revision 1.
+    sup2.child.kill('SIGTERM');
+    assert.equal((await sup2.done).code, 0, sup2.stderr());
+    rawPolicy['allowedWorkdirRoots'] = [subWorkRoot];
+    writeFileSync(policyPath, `${JSON.stringify(rawPolicy, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(policyPath, 0o600);
+
+    const sup3 = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
+    await waitFor(
+      async () => {
+        try {
+          const st = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 1_000 })) as ShiftStatus;
+          return st.shift_id !== stInitial.shift_id ? st : undefined;
+        } catch {
+          return undefined;
+        }
+      },
+      15_000,
+      'child shift respawned after allowedWorkdirRoots boot-invariant drift',
+    );
+    const snapAfterRespawn = JSON.parse(readFileSync(snapPath, 'utf8')) as {
+      policy: { allowedWorkdirRoots: string[] };
+    };
+    assert.deepEqual(snapAfterRespawn.policy.allowedWorkdirRoots, [subWorkRoot]);
+
+    sup3.child.kill('SIGTERM');
+    assert.equal((await sup3.done).code, 0, sup3.stderr());
   } finally {
     await hub.close();
   }

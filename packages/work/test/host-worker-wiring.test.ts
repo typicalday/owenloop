@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -287,6 +287,27 @@ test('host wiring: workers refuse out-of-root workdirs and the command lane unde
     });
     assert.equal(unmanagedCode, 1); // fails on missing-command from stub resolver, NOT allowCommandLane
     assert.doesNotMatch(unmanagedErrs.join('\n'), /allowCommandLane/i);
+
+    // 7. Managed agent-run with omitted order.workdir refuses fail-closed when workRoot is outside allowedWorkdirRoots
+    const outOfRootWorkRoot = join(dir, 'unallowed-workroot');
+    const omittedWorkdirOrder: OrderPacket = { ...makeOrder(allowedRoot) };
+    delete omittedWorkdirOrder.workdir;
+    const autoErrs: string[] = [];
+    const autoStub = makeStubHub(omittedWorkdirOrder);
+    const autoCode = await runAgent(
+      ['wf_host_wire/run_wire_1', '--origin', 'http://127.0.0.1:1', '--heartbeat-interval', '20'],
+      {
+        env: { ...managedEnv, OWENLOOP_WORK_ROOT: outOfRootWorkRoot },
+        hub: autoStub.hub,
+        instructions,
+        signalHost: fakeSignalHost(),
+        out: () => {},
+        err: (l) => autoErrs.push(l),
+      },
+    );
+    assert.equal(autoCode, 1);
+    assert.match(autoErrs.join('\n'), /auto workdir root.*allowedWorkdirRoots/i);
+    assert.equal(existsSync(join(outOfRootWorkRoot, 'wf_host_wire', 'run_wire_1')), false);
   } finally {
     clearHostPolicySnapshotCache();
     rmSync(dir, { recursive: true, force: true });

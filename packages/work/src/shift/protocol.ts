@@ -36,7 +36,7 @@ export type ShiftRequest =
       maxConcurrentAgents?: number;
       dispatchCap?: number;
     }
-  | { op: 'drain' }
+  | { op: 'drain'; revision?: number }
   | { op: 'end' };
 
 export interface DispatchedEvent {

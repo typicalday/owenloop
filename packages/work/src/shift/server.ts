@@ -303,7 +303,17 @@ function validateRequest(value: unknown): ShiftRequest | ShiftError {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return errorResponse('request must be a JSON object');
   const obj = value as Record<string, unknown>;
   const op = obj['op'];
-  if (op === 'status' || op === 'end' || op === 'drain') return { op };
+  if (op === 'status' || op === 'end') return { op };
+  if (op === 'drain') {
+    const revision = obj['revision'];
+    if (
+      revision !== undefined &&
+      (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 0)
+    ) {
+      return errorResponse('drain revision must be a non-negative integer');
+    }
+    return { op: 'drain', ...(revision !== undefined ? { revision } : {}) };
+  }
   if (op === 'next') {
     const wait = obj['wait_ms'];
     if (typeof wait !== 'number' || !Number.isFinite(wait) || wait < 0) {
@@ -822,7 +832,7 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
     if (parsed.op === 'drain') {
       const result = await runSerializedScopeMutation(async (): Promise<ShiftResponse> => {
         if (shutdownStarted) return errorResponse('shift daemon is ending');
-        opts.loop.drain?.();
+        opts.loop.drain?.(parsed.revision);
         await opts.loop.settleScopeChange?.();
         return status();
       });

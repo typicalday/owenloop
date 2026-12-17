@@ -81,6 +81,79 @@ export function hostPolicySnapshotPath(baseStateDir: string, shiftId: string): s
   return join(hostPolicySnapshotsDir(baseStateDir), `${deriveHostShiftId6(shiftId)}.json`);
 }
 
+function canonicalSerialize(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalSerialize(item)).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalSerialize(v)}`).join(',')}}`;
+}
+
+/** Deterministic deep equality between two sealed policy snapshots. */
+export function snapshotsEqual(
+  a: ManagedShiftPolicySnapshot,
+  b: ManagedShiftPolicySnapshot,
+): boolean {
+  return canonicalSerialize(a) === canonicalSerialize(b);
+}
+
+/**
+ * True when any shift boot-time invariant captured once at `shift/runtime.ts`
+ * startup changed between two snapshots, requiring the child shift to be
+ * restarted (ended and respawned) rather than live-reconfigured.
+ */
+export function shiftBootInvariantsChanged(
+  prev: ManagedShiftPolicySnapshot,
+  next: ManagedShiftPolicySnapshot,
+): boolean {
+  if (prev.policy.allowHubAutoFetch !== next.policy.allowHubAutoFetch) return true;
+  if ((prev.allowedSignersText ?? '') !== (next.allowedSignersText ?? '')) return true;
+  if (canonicalSerialize(prev.approvedSignerKeyIds) !== canonicalSerialize(next.approvedSignerKeyIds)) {
+    return true;
+  }
+  if (canonicalSerialize(prev.policy.allowedWorkdirRoots) !== canonicalSerialize(next.policy.allowedWorkdirRoots)) {
+    return true;
+  }
+  return false;
+}
+
+export type PersistedSnapshotState =
+  | { kind: 'present'; snapshot: ManagedShiftPolicySnapshot }
+  | { kind: 'missing' }
+  | { kind: 'corrupt'; error: string };
+
+/**
+ * Inspect the currently persisted snapshot at `<baseStateDir>/h-policy/<id6>.json`
+ * so the host reconciler can detect local `host-policy.json` edits/revocations
+ * after supervisor restart even when the Hub's `shift.revision` is unchanged.
+ */
+export function readPersistedHostPolicySnapshot(
+  baseStateDir: string,
+  shiftId: string,
+): PersistedSnapshotState {
+  const snapshotPath = hostPolicySnapshotPath(baseStateDir, shiftId);
+  try {
+    lstatSync(snapshotPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { kind: 'missing' };
+    }
+    return { kind: 'corrupt', error: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    const snapshot = readHostPolicySnapshot({ [HOST_POLICY_SNAPSHOT_ENV]: snapshotPath });
+    if (snapshot === undefined) return { kind: 'missing' };
+    return { kind: 'present', snapshot };
+  } catch (error) {
+    return { kind: 'corrupt', error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 export function buildHostPolicySnapshot(params: {
   shiftId: string;
   revision: number;

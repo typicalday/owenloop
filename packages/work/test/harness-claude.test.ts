@@ -41,7 +41,7 @@ import {
   type ClaudeQueryFactory,
 } from '../src/harness/claude.ts';
 import { HarnessIdleTimeoutError, HarnessTurnError, isResumeUnavailable } from '../src/harness/contract.ts';
-import { normalizeStepPermissions } from '../src/harness/permissions.ts';
+import { normalizeStepPermissions, preflightStepPermissions } from '../src/harness/permissions.ts';
 import { adapterFor } from '../src/harness/registry.ts';
 import type { AgentEvent } from '../src/harness/contract.ts';
 import type { LintFinding } from '../src/harness/types.ts';
@@ -1851,6 +1851,14 @@ test('permission-ceiling adapter claude: no implicit bypass and preflight refuse
   );
   assert.equal(opts.permissionMode, 'default');
   assert.equal(opts.allowDangerouslySkipPermissions, undefined);
+
+  // Omitted mode with ceiling supplied via the 2nd argument to preflightPermissionCeiling defaults to ceiling
+  const argCeilingIssue = preflightStepPermissions(
+    normalizeStepPermissions({}),
+    'ask',
+    claudeAdapter.effectivePermissionMode,
+  );
+  assert.deepEqual(argCeilingIssue, []);
 
   // start() refuses before spawning any process or emitting started
   const events: AgentEvent[] = [];

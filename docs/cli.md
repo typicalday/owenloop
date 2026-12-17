@@ -870,7 +870,7 @@ runtime; policy edits take effect only after an explicit supervisor restart.
 | `artifactPolicy` | `'enforce'` | default `'enforce'`; any other value fails startup |
 | `allowCommandLane` | `false` | default `false`; `true` fails startup (never remotely toggleable) |
 | `permissionModeCeiling` | `'ask' \| 'auto-safe' \| 'full-access'` | default `'auto-safe'`; enforced in preflight, adapters, and gatekeeper (see [`docs/agent-runner.md`](agent-runner.md)) |
-| `allowedWorkdirRoots` | `string[]` | required non-empty array of absolute paths; workers verify `realpath` + separator-bounded prefix |
+| `allowedWorkdirRoots` | `string[]` | required non-empty array of absolute paths; workers verify `realpath` + separator-bounded prefix for both explicit `order.workdir` and auto-provisioned `workRoot` (for orders that omit `workdir`, `workRoot` must lie within `allowedWorkdirRoots` or `agent-run` refuses fail-closed) |
 | `allowedCrews` | `string[]` | required non-empty array of crew names |
 | `allowedCapabilities` | `string[]` | optional; absent imposes no capability filter beyond `allowedCrews`, empty array denies all capabilities |
 | `allowedHarnesses` | `{ [harness]: { models: string[] \| '*', maxEffort } }` | optional; absent denies all `rosterOverrides` |

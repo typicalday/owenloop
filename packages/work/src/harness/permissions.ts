@@ -82,9 +82,14 @@ export function preflightPermissionCeiling(
   const activeCeiling = resolvePermissionModeCeiling(permissions, ceiling);
   if (activeCeiling === undefined) return undefined;
 
+  const effectivePermissions: StepPermissions =
+    permissions.permissionModeCeiling === activeCeiling
+      ? permissions
+      : { ...permissions, permissionModeCeiling: activeCeiling };
+
   let effectiveMode: NeutralPermissionMode | undefined;
   if (typeof effective === 'function') {
-    effectiveMode = effective(permissions);
+    effectiveMode = effective(effectivePermissions);
   } else if (effective !== undefined) {
     effectiveMode = effective;
   } else if (permissions.permissionMode === undefined) {

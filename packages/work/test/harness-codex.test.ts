@@ -34,7 +34,7 @@ import {
 } from '../src/harness/codex.ts';
 import { HOLD_MCP_TOOL_NAMES } from '../src/hold/mcp.ts';
 import { parseArgs as parseHoldArgs } from '../src/roles/hold.ts';
-import { normalizeStepPermissions } from '../src/harness/permissions.ts';
+import { normalizeStepPermissions, preflightStepPermissions } from '../src/harness/permissions.ts';
 import { HarnessStreamDisconnectedError } from '../src/harness/contract.ts';
 import type { AgentEvent, DeliverArgs, StartArgs } from '../src/harness/contract.ts';
 
@@ -2118,6 +2118,21 @@ test('permission-ceiling adapter codex: no implicit full-access or never default
     });
     assert.ok(issues.some((i) => i.field === 'permissionMode'), `expected codex refusal for ${mode} under ask`);
   }
+
+  // Omitted mode with ceiling supplied via StartArgs / 2nd argument defaults to ceiling instead of rejecting
+  const codexArgCeiling = preflightStepPermissions(
+    normalizeStepPermissions({}),
+    'auto-safe',
+    codexAdapter.effectivePermissionMode,
+  );
+  assert.deepEqual(codexArgCeiling, []);
+  const startArgCeilingParams = buildThreadStartParams({
+    cwd: '/tmp/work',
+    owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+    permissions: normalizeStepPermissions({}),
+    permissionModeCeiling: 'auto-safe',
+  });
+  assert.equal(startArgCeilingParams['approvalPolicy'], 'on-request');
 
   // start() refuses before spawning any process
   const events: AgentEvent[] = [];

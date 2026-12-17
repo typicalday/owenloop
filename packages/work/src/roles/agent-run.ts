@@ -533,17 +533,29 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     };
   };
 
+  const fallbackCwd = deps.cwd ?? process.cwd();
+  const autoWorkRoot = deps.cwd === undefined ? resolveWorkRoot(env, settings.workRoot, cacheDir) : undefined;
+  const autoWorkRepo = deps.cwd === undefined ? resolveWorkRepo(env, settings.workRepo) : undefined;
+
   /** Resolve the verified step from the local workflow store, never the prepare cache. */
   const loadStep = async (order: OrderPacket, witnessedInputs: boolean): Promise<NormalizedStepSpec | null> => {
-    if (
-      hostSnapshot !== undefined &&
-      order.workdir !== undefined &&
-      !isWorkdirWithinAllowedRoots(order.workdir, hostSnapshot.policy.allowedWorkdirRoots)
-    ) {
-      err(
-        `owenloop work agent-run: workdir '${order.workdir}' resolves outside host allowedWorkdirRoots — refusing`,
-      );
-      return null;
+    if (hostSnapshot !== undefined) {
+      if (order.workdir !== undefined) {
+        if (!isWorkdirWithinAllowedRoots(order.workdir, hostSnapshot.policy.allowedWorkdirRoots)) {
+          err(
+            `owenloop work agent-run: workdir '${order.workdir}' resolves outside host allowedWorkdirRoots — refusing`,
+          );
+          return null;
+        }
+      } else {
+        const effectiveAutoRoot = autoWorkRoot ?? fallbackCwd;
+        if (!isWorkdirWithinAllowedRoots(effectiveAutoRoot, hostSnapshot.policy.allowedWorkdirRoots)) {
+          err(
+            `owenloop work agent-run: auto workdir root '${effectiveAutoRoot}' resolves outside host allowedWorkdirRoots — refusing`,
+          );
+          return null;
+        }
+      }
     }
     let resolved;
     try {
@@ -656,25 +668,38 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
    * empty directory for a run whose packets all carry a hub `workdir`; the
    * reaper removes it on the same terms as any other.
    */
-  const fallbackCwd = deps.cwd ?? process.cwd();
   let autoWorkWorkflowRoot: string | undefined;
   let prepareAutoWorkdir: (() => string) | undefined;
-  if (deps.cwd === undefined) {
-    const workRoot = resolveWorkRoot(env, settings.workRoot, cacheDir);
-    const workRepo = resolveWorkRepo(env, settings.workRepo);
-    autoWorkWorkflowRoot = join(workRoot, target.workflow);
+  if (deps.cwd === undefined && autoWorkRoot !== undefined) {
+    autoWorkWorkflowRoot = join(autoWorkRoot, target.workflow);
     prepareAutoWorkdir = () => {
+      if (
+        hostSnapshot !== undefined &&
+        !isWorkdirWithinAllowedRoots(autoWorkRoot, hostSnapshot.policy.allowedWorkdirRoots)
+      ) {
+        // Never create directories outside host allowedWorkdirRoots; loadStep will
+        // refuse the omitted-workdir order before any harness launches.
+        return fallbackCwd;
+      }
       try {
         return ensureWorkDir({
-          workRoot,
+          workRoot: autoWorkRoot,
           workflow: target.workflow,
           run: target.run,
-          ...(workRepo !== undefined ? { workRepo } : {}),
+          ...(autoWorkRepo !== undefined ? { workRepo: autoWorkRepo } : {}),
           err,
         });
       } catch (e) {
+        if (
+          hostSnapshot !== undefined &&
+          !isWorkdirWithinAllowedRoots(fallbackCwd, hostSnapshot.policy.allowedWorkdirRoots)
+        ) {
+          throw new Error(
+            `could not create a work directory under ${autoWorkRoot} (${errMsg(e)}) and fallback '${fallbackCwd}' is outside host allowedWorkdirRoots`,
+          );
+        }
         err(
-          `owenloop work agent-run: could not create a work directory under ${workRoot}: ${errMsg(e)} — ` +
+          `owenloop work agent-run: could not create a work directory under ${autoWorkRoot}: ${errMsg(e)} — ` +
             `falling back to ${fallbackCwd}`,
         );
         return fallbackCwd;

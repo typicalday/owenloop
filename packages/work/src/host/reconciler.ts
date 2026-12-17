@@ -26,8 +26,12 @@ import type { HostPolicy } from './policy.ts';
 import {
   buildHostPolicySnapshot,
   HOST_POLICY_SNAPSHOT_ENV,
+  readPersistedHostPolicySnapshot,
+  shiftBootInvariantsChanged,
+  snapshotsEqual,
   writeHostPolicySnapshot,
   type ManagedShiftPolicySnapshot,
+  type PersistedSnapshotState,
 } from './snapshot.ts';
 import { deriveHostShiftId6, validateDesiredShifts } from './validator.ts';
 
@@ -59,10 +63,12 @@ export interface ReconcilerDeps {
   policy: HostPolicy;
   baseStateDir: string;
   now?: () => number;
+  /** Optional reader for the persisted snapshot on disk to detect policy drift across supervisor restarts. */
+  readSnapshot?: (shiftId: string) => PersistedSnapshotState;
   writeSnapshot: (snapshot: ManagedShiftPolicySnapshot) => string;
   spawnShift: (params: SpawnManagedShiftParams) => Promise<ShiftStatus>;
   reconfigureShift: (socketPath: string, params: ReconfigureManagedShiftParams) => Promise<ShiftStatus>;
-  drainShift: (socketPath: string) => Promise<ShiftStatus>;
+  drainShift: (socketPath: string, revision?: number) => Promise<ShiftStatus>;
   endShift: (socketPath: string) => Promise<void>;
   err?: (line: string) => void;
 }
@@ -186,32 +192,71 @@ export async function reconcileDesiredShifts(
             inFlight: countInFlight(status),
             updatedAt: new Date(now()).toISOString(),
           });
-        } else if (obs.status.applied_revision !== shift.revision || obs.status.draining === true) {
-          deps.writeSnapshot(buildSnapshot());
-          const status = await deps.reconfigureShift(obs.socketPath, {
-            revision: shift.revision,
-            crews: shift.crews,
-            ...(effMaxAgents !== undefined ? { maxConcurrentAgents: effMaxAgents } : {}),
-            ...(effDispatchCap !== undefined ? { dispatchCap: effDispatchCap } : {}),
-          });
-          reports.push({
-            id: shift.id,
-            observedState: 'running',
-            appliedRevision: status.applied_revision ?? shift.revision,
-            activeAgents: countActiveAgents(status),
-            inFlight: countInFlight(status),
-            updatedAt: new Date(now()).toISOString(),
-          });
         } else {
-          // Idempotent convergence: already running at the desired revision.
-          reports.push({
-            id: shift.id,
-            observedState: 'running',
-            appliedRevision: obs.status.applied_revision ?? shift.revision,
-            activeAgents: countActiveAgents(obs.status),
-            inFlight: countInFlight(obs.status),
-            updatedAt,
-          });
+          const nextSnapshot = buildSnapshot();
+          const persisted = deps.readSnapshot?.(shift.id);
+          const snapshotDrifted =
+            persisted !== undefined &&
+            (persisted.kind !== 'present' || !snapshotsEqual(persisted.snapshot, nextSnapshot));
+          const bootInvariantsDrifted =
+            persisted !== undefined &&
+            (persisted.kind !== 'present' || shiftBootInvariantsChanged(persisted.snapshot, nextSnapshot));
+
+          if (bootInvariantsDrifted) {
+            // Boot-time shift invariants (allowHubAutoFetch, approvedSigners,
+            // allowedWorkdirRoots) changed or snapshot is missing/corrupt: end
+            // the running shift, atomically rewrite the snapshot, and respawn.
+            await deps.endShift(obs.socketPath);
+            const snapshotPath = deps.writeSnapshot(nextSnapshot);
+            const stateDir = hostShiftDir(deps.baseStateDir, shift.id);
+            const socketPath = shiftSocketPath(stateDir);
+            const status = await deps.spawnShift({
+              shift,
+              stateDir,
+              socketPath,
+              snapshotPath,
+              ...(effMaxAgents !== undefined ? { effectiveMaxConcurrentAgents: effMaxAgents } : {}),
+              ...(effDispatchCap !== undefined ? { effectiveDispatchCap: effDispatchCap } : {}),
+            });
+            reports.push({
+              id: shift.id,
+              observedState: 'running',
+              appliedRevision: status.applied_revision ?? shift.revision,
+              activeAgents: countActiveAgents(status),
+              inFlight: countInFlight(status),
+              updatedAt: new Date(now()).toISOString(),
+            });
+          } else if (
+            obs.status.applied_revision !== shift.revision ||
+            obs.status.draining === true ||
+            snapshotDrifted
+          ) {
+            deps.writeSnapshot(nextSnapshot);
+            const status = await deps.reconfigureShift(obs.socketPath, {
+              revision: shift.revision,
+              crews: shift.crews,
+              ...(effMaxAgents !== undefined ? { maxConcurrentAgents: effMaxAgents } : {}),
+              ...(effDispatchCap !== undefined ? { dispatchCap: effDispatchCap } : {}),
+            });
+            reports.push({
+              id: shift.id,
+              observedState: 'running',
+              appliedRevision: status.applied_revision ?? shift.revision,
+              activeAgents: countActiveAgents(status),
+              inFlight: countInFlight(status),
+              updatedAt: new Date(now()).toISOString(),
+            });
+          } else {
+            // Idempotent convergence: already running at the desired revision with matching snapshot.
+            reports.push({
+              id: shift.id,
+              observedState: 'running',
+              appliedRevision: obs.status.applied_revision ?? shift.revision,
+              activeAgents: countActiveAgents(obs.status),
+              inFlight: countInFlight(obs.status),
+              updatedAt,
+            });
+          }
         }
       } else if (shift.desiredState === 'draining') {
         if (obs === undefined) {
@@ -223,25 +268,35 @@ export async function reconcileDesiredShifts(
             inFlight: 0,
             updatedAt,
           });
-        } else if (obs.status.draining !== true) {
-          const status = await deps.drainShift(obs.socketPath);
-          reports.push({
-            id: shift.id,
-            observedState: 'draining',
-            appliedRevision: status.applied_revision ?? shift.revision,
-            activeAgents: countActiveAgents(status),
-            inFlight: countInFlight(status),
-            updatedAt: new Date(now()).toISOString(),
-          });
         } else {
-          reports.push({
-            id: shift.id,
-            observedState: 'draining',
-            appliedRevision: obs.status.applied_revision ?? shift.revision,
-            activeAgents: countActiveAgents(obs.status),
-            inFlight: countInFlight(obs.status),
-            updatedAt,
-          });
+          const nextSnapshot = buildSnapshot();
+          const persisted = deps.readSnapshot?.(shift.id);
+          const snapshotDrifted =
+            persisted !== undefined &&
+            (persisted.kind !== 'present' || !snapshotsEqual(persisted.snapshot, nextSnapshot));
+          if (snapshotDrifted) {
+            deps.writeSnapshot(nextSnapshot);
+          }
+          if (obs.status.draining !== true || obs.status.applied_revision !== shift.revision) {
+            const status = await deps.drainShift(obs.socketPath, shift.revision);
+            reports.push({
+              id: shift.id,
+              observedState: 'draining',
+              appliedRevision: status.applied_revision ?? shift.revision,
+              activeAgents: countActiveAgents(status),
+              inFlight: countInFlight(status),
+              updatedAt: new Date(now()).toISOString(),
+            });
+          } else {
+            reports.push({
+              id: shift.id,
+              observedState: 'draining',
+              appliedRevision: obs.status.applied_revision ?? shift.revision,
+              activeAgents: countActiveAgents(obs.status),
+              inFlight: countInFlight(obs.status),
+              updatedAt,
+            });
+          }
         }
       } else {
         // desiredState === 'stopped'
@@ -291,9 +346,15 @@ export async function discoverObservedHostShifts(
 ): Promise<ObservedChildShift[]> {
   const root = hostManagedShiftsRoot(baseStateDir);
   if (!existsSync(root)) return [];
-  const entries = readdirSync(root, { withFileTypes: true }).sort((a, b) =>
-    a.name.localeCompare(b.name),
-  );
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
   const found: ObservedChildShift[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
@@ -342,6 +403,9 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
     policy: opts.policy,
     baseStateDir: opts.baseStateDir,
     err: opts.err,
+    readSnapshot(shiftId) {
+      return readPersistedHostPolicySnapshot(opts.baseStateDir, shiftId);
+    },
     writeSnapshot(snapshot) {
       return writeHostPolicySnapshot(opts.baseStateDir, snapshot);
     },
@@ -438,8 +502,12 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
       }
       return response;
     },
-    async drainShift(socketPath) {
-      const response = await requestShift(socketPath, { op: 'drain' }, { timeoutMs: socketTimeoutMs });
+    async drainShift(socketPath, revision) {
+      const response = await requestShift(
+        socketPath,
+        { op: 'drain', ...(revision !== undefined ? { revision } : {}) },
+        { timeoutMs: socketTimeoutMs },
+      );
       if (isShiftError(response)) {
         throw new Error(`drain failed: ${response.error}`);
       }
@@ -457,6 +525,18 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
       } catch (error) {
         if (error instanceof ShiftClientError && error.absent) return;
         throw error;
+      }
+      // Wait briefly for the shutting-down shift daemon to close its socket so
+      // an immediate respawn into the same `h/<id6>` directory never races with
+      // the dying process.
+      const closeDeadline = Date.now() + Math.min(socketTimeoutMs, 5_000);
+      while (Date.now() < closeDeadline) {
+        try {
+          await requestShift(socketPath, { op: 'status' }, { timeoutMs: 250 });
+        } catch {
+          return;
+        }
+        await new Promise<void>((r) => setTimeout(r, 25));
       }
     },
   };

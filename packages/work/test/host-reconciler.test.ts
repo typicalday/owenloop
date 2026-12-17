@@ -8,6 +8,10 @@ import {
   type ObservedChildShift,
   type ReconcilerDeps,
 } from '../src/host/reconciler.ts';
+import {
+  buildHostPolicySnapshot,
+  type ManagedShiftPolicySnapshot,
+} from '../src/host/snapshot.ts';
 import { deriveHostShiftId6 } from '../src/host/validator.ts';
 import type { HubClient } from '../src/hub/client.ts';
 import {
@@ -104,11 +108,15 @@ test('host reconciler: converges desired shifts idempotently across revisions', 
       }
       throw new Error('socket not found');
     },
-    async drainShift(socketPath) {
-      events.push(`drain:${socketPath}`);
+    async drainShift(socketPath, revision) {
+      events.push(`drain:${socketPath}@${String(revision ?? '')}`);
       for (const obs of live.values()) {
         if (obs.socketPath === socketPath) {
-          obs.status = { ...obs.status, draining: true };
+          obs.status = {
+            ...obs.status,
+            draining: true,
+            ...(revision !== undefined ? { applied_revision: revision } : {}),
+          };
           return obs.status;
         }
       }
@@ -174,16 +182,18 @@ test('host reconciler: converges desired shifts idempotently across revisions', 
   assert.equal(events[0], 'snapshot:shift-a@2');
   assert.ok(events[1]!.startsWith('reconfigure:'));
 
-  // 4. Draining transition (and idempotent second pass).
+  // 4. Draining transition updates appliedRevision to shift.revision (and idempotent second pass).
   events.splice(0);
   const shiftA3: DesiredShift = { ...shiftA2, desiredState: 'draining', revision: 3 };
   const r4 = await reconcileDesiredShifts([shiftA3], [...live.values()], deps);
   assert.equal(r4[0]!.observedState, 'draining');
+  assert.equal(r4[0]!.appliedRevision, 3);
   assert.equal(events.filter((e) => e.startsWith('drain:')).length, 1);
 
   events.splice(0);
   const r4b = await reconcileDesiredShifts([shiftA3], [...live.values()], deps);
   assert.equal(r4b[0]!.observedState, 'draining');
+  assert.equal(r4b[0]!.appliedRevision, 3);
   assert.equal(events.length, 0);
 
   // 5. Stopped transition -> sends end; second pass is idempotent no-op.
@@ -364,4 +374,207 @@ test('host loop: wake cursor change refreshes rosters and desired shifts and 429
   assert.equal(wakeCalls, 6);
   assert.equal(loop.getStatusSnapshot().revision, 3);
   assert.ok(loop.getBackoffMs() > 0);
+});
+
+test('host reconciler: detects same-revision snapshot policy drift and respawns on boot-invariant changes', async () => {
+  const basePolicy = samplePolicy();
+  const persisted = new Map<string, ManagedShiftPolicySnapshot>();
+  const live = new Map<string, ObservedChildShift>();
+  const events: string[] = [];
+
+  const makeDeps = (policy: HostPolicy): ReconcilerDeps => ({
+    policy,
+    baseStateDir: '/tmp/base',
+    now: () => 1_700_000_000_000,
+    readSnapshot(shiftId) {
+      const snap = persisted.get(shiftId);
+      return snap !== undefined ? { kind: 'present', snapshot: snap } : { kind: 'missing' };
+    },
+    writeSnapshot(snap) {
+      persisted.set(snap.shiftId, snap);
+      events.push(`snapshot:${snap.shiftId}@${snap.revision}`);
+      return `/tmp/base/h-policy/${deriveHostShiftId6(snap.shiftId)}.json`;
+    },
+    async spawnShift(params) {
+      events.push(`spawn:${params.shift.id}`);
+      const status = makeShiftStatus({
+        name: params.shift.name,
+        serve_crews: params.shift.crews,
+        applied_revision: params.shift.revision,
+      });
+      const id6 = deriveHostShiftId6(params.shift.id);
+      live.set(id6, { id6, stateDir: params.stateDir, socketPath: params.socketPath, status });
+      return status;
+    },
+    async reconfigureShift(socketPath, params) {
+      events.push(`reconfigure:${params.revision}`);
+      for (const obs of live.values()) {
+        if (obs.socketPath === socketPath) return obs.status;
+      }
+      throw new Error('socket not found');
+    },
+    async drainShift(socketPath, revision) {
+      events.push(`drain:${String(revision ?? '')}`);
+      for (const obs of live.values()) {
+        if (obs.socketPath === socketPath) return { ...obs.status, draining: true };
+      }
+      throw new Error('socket not found');
+    },
+    async endShift(socketPath) {
+      events.push(`end:${socketPath}`);
+      for (const [k, obs] of live.entries()) {
+        if (obs.socketPath === socketPath) live.delete(k);
+      }
+    },
+  });
+
+  const shift1: DesiredShift = {
+    id: 'shift-a',
+    name: 'Alpha',
+    desiredState: 'running',
+    crews: ['alpha'],
+    revision: 1,
+  };
+
+  // Initial spawn seeds live + persisted snapshot.
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(basePolicy));
+  assert.equal(live.size, 1);
+
+  // 1. Same policy + same Hub revision -> strict idempotent no-op (zero writes, zero ops).
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(basePolicy));
+  assert.equal(events.length, 0);
+
+  // 2. Non-boot policy drift (permissionModeCeiling tightened + digest revoked) at SAME Hub revision ->
+  //    rewrites snapshot and calls reconfigure without respawning.
+  const tightenedPolicy: HostPolicy = {
+    ...basePolicy,
+    permissionModeCeiling: 'ask',
+    pinnedDigests: { ['b'.repeat(64)]: { steps: '*' } },
+  };
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(tightenedPolicy));
+  assert.deepEqual(events, ['snapshot:shift-a@1', 'reconfigure:1']);
+  assert.equal(persisted.get('shift-a')?.policy.permissionModeCeiling, 'ask');
+  assert.deepEqual(Object.keys(persisted.get('shift-a')?.policy.pinnedDigests ?? {}), ['b'.repeat(64)]);
+
+  // 3. Boot-invariant drift (allowedWorkdirRoots narrowed) at SAME Hub revision ->
+  //    ends child shift, rewrites snapshot, and respawns.
+  const narrowedRootsPolicy: HostPolicy = {
+    ...tightenedPolicy,
+    allowedWorkdirRoots: ['/tmp/work/sub'],
+  };
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(narrowedRootsPolicy));
+  assert.equal(events.length, 3);
+  assert.ok(events[0]!.startsWith('end:'));
+  assert.equal(events[1], 'snapshot:shift-a@1');
+  assert.equal(events[2], 'spawn:shift-a');
+  assert.deepEqual(persisted.get('shift-a')?.policy.allowedWorkdirRoots, ['/tmp/work/sub']);
+
+  // Confirm buildHostPolicySnapshot shape stays consistent with persisted snapshot.
+  assert.deepEqual(
+    persisted.get('shift-a'),
+    buildHostPolicySnapshot({ shiftId: 'shift-a', revision: 1, policy: narrowedRootsPolicy }),
+  );
+});
+
+test('host loop: stop aborts in-flight wake cleanly and transient discoverObserved error does not crash loop', async () => {
+  let wakeAborted = false;
+  let discoverAttempts = 0;
+  let mono = 10_000;
+  const errs: string[] = [];
+
+  const hub: HubClient = {
+    whatsNext: async () => ({ text: 'ok', orders: [] }),
+    getOrder: async () => ({ text: 'ok', workflow: 'wf', run: 'r', order: null, lease: { claimed: false } }),
+    heartbeat: async () => ({ text: 'ok', alive: true, leaseTtlMs: 30_000 }),
+    release: async () => ({ text: 'ok', released: true }),
+    submit: async () => ({ text: 'ok', closed: true }),
+    reject: async () => ({ text: 'ok', ok: true }),
+    ask: async () => ({ text: 'ok', ok: true }),
+    requestApproval: async () => ({ text: 'ok', ok: true, status: 'denied' }),
+    answerApproval: async () => ({ text: 'ok', ok: true }),
+    listPendingApprovals: async () => ({ text: 'ok', approvals: [] }),
+    reportResolution: async () => ({ text: 'ok', workflow: 'wf', run: 'r', step: 's', recorded: true, claimed: true }),
+    whoami: async () => ({
+      text: 'ok',
+      orgId: 'o',
+      orgName: 'org',
+      actor: { id: 'a', kind: 'agent', role: 'agent', scopes: [] },
+      tokenStatus: 'active',
+      authMethod: 'token',
+    }),
+    wake: async (_cursor, signal) => {
+      if (discoverAttempts === 0) {
+        return { text: 'ok', changed: true, cursor: 1 };
+      }
+      return await new Promise((_resolve, reject) => {
+        signal?.addEventListener(
+          'abort',
+          () => {
+            wakeAborted = true;
+            const e = new Error('aborted');
+            e.name = 'AbortError';
+            reject(e);
+          },
+          { once: true },
+        );
+      });
+    },
+    presencePing: async () => ({ text: 'ok', ok: true, name: 'host', lastSeen: mono }),
+    putFileArtifact: async () => ({ text: 'ok', __file: 'f', hash: 'h', size: 1, contentType: 'text/plain' }),
+    postHostEnvelope: async () => ({ ok: true }),
+    getDesiredShifts: async () => ({ ok: true, agentId: 'a', revision: 1, shifts: [] }),
+    reportHostState: async () => ({ ok: true }),
+  };
+
+  const envelope: HostEnvelope = {
+    hostname: 'test-host',
+    platform: process.platform,
+    cliVersion: '0.5.72',
+    policy: {
+      remoteControl: true,
+      allowedCrews: ['alpha'],
+      installedHarnesses: [],
+      allowCommandLane: false,
+      defPolicy: 'enforce',
+      artifactPolicy: 'enforce',
+      permissionModeCeiling: 'auto-safe',
+      allowedWorkdirRootsConfigured: true,
+      defApprovalMode: 'pinned',
+      approvedSignerKeyIds: [],
+      pinnedDefDigests: ['a'.repeat(64)],
+      allowHubAutoFetch: false,
+    },
+  };
+
+  const loop = createHostLoop({
+    hub,
+    envelope,
+    discoverObserved: async () => {
+      discoverAttempts += 1;
+      if (discoverAttempts === 1) throw new Error('transient ENOENT race');
+      return [];
+    },
+    reconcile: async () => [],
+    monotonicNow: () => mono,
+    pollIntervalMs: 50,
+    err: (line) => errs.push(line),
+  });
+
+  // 1. Transient error from discoverObserved() is caught, logged, and backs off instead of crashing.
+  await loop.iterate();
+  assert.equal(discoverAttempts, 1);
+  assert.ok(loop.getBackoffMs() > 0);
+  assert.ok(errs.some((l) => l.includes('discoverObserved')));
+
+  // 2. Stopping while GET /api/wake is long-polling aborts the wake request and exits run() cleanly with 0.
+  mono += 10_000;
+  const runPromise = loop.run();
+  await new Promise<void>((r) => setTimeout(r, 20));
+  loop.stop();
+  const code = await runPromise;
+  assert.equal(code, 0);
+  assert.equal(wakeAborted, true);
 });

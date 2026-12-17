@@ -151,11 +151,12 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
         throw new Error('hub client does not support postHostEnvelope');
       }
       try {
-        await opts.hub.postHostEnvelope(opts.envelope);
+        await opts.hub.postHostEnvelope(opts.envelope, stopAbort.signal);
         envelopePosted = true;
         rateLimitStreak = 0;
         transientErrorStreak = 0;
       } catch (error) {
+        if (stopped || stopAbort.signal.aborted) return;
         if (isRateLimitError(error)) {
           applyRateLimitBackoff(error, 'postHostEnvelope');
         } else {
@@ -167,11 +168,11 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
 
     if (stopped) return;
 
-    // 2. Poll outbound GET /api/wake.
+    // 2. Poll outbound GET /api/wake (cancellable on SIGINT/SIGTERM via stopAbort.signal).
     let wakeChanged = false;
     let nextCursor = cursor;
     try {
-      const wakeRes = await opts.hub.wake(cursor);
+      const wakeRes = await opts.hub.wake(cursor, stopAbort.signal);
       rateLimitStreak = 0;
       transientErrorStreak = 0;
       if (cursor === undefined || wakeRes.changed || wakeRes.cursor !== cursor) {
@@ -179,6 +180,7 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
       }
       nextCursor = wakeRes.cursor;
     } catch (error) {
+      if (stopped || stopAbort.signal.aborted) return;
       if (isRateLimitError(error)) {
         applyRateLimitBackoff(error, 'wake');
       } else {
@@ -204,6 +206,7 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
         await opts.syncRosters(stopAbort.signal);
         rateLimitStreak = 0;
       } catch (error) {
+        if (stopped || stopAbort.signal.aborted) return;
         if (isRateLimitError(error)) {
           needsSync = true;
           applyRateLimitBackoff(error, 'syncRosters');
@@ -230,6 +233,7 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
       rateLimitStreak = 0;
       transientErrorStreak = 0;
     } catch (error) {
+      if (stopped || stopAbort.signal.aborted) return;
       needsSync = true;
       if (isRateLimitError(error)) {
         applyRateLimitBackoff(error, 'getDesiredShifts');
@@ -241,7 +245,18 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
 
     if (stopped) return;
 
-    const observed = await opts.discoverObserved();
+    let observed: ObservedChildShift[];
+    try {
+      observed = await opts.discoverObserved();
+    } catch (error) {
+      if (stopped || stopAbort.signal.aborted) return;
+      needsSync = true;
+      applyTransientBackoff(error, 'discoverObserved');
+      return;
+    }
+
+    if (stopped) return;
+
     const reports = await opts.reconcile(desiredShifts, observed);
     lastRevision = desiredRevision;
     lastReports = reports;
@@ -251,9 +266,10 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
 
     if (opts.hub.reportHostState !== undefined) {
       try {
-        await opts.hub.reportHostState({ shifts: reports });
+        await opts.hub.reportHostState({ shifts: reports }, stopAbort.signal);
         rateLimitStreak = 0;
       } catch (error) {
+        if (stopped || stopAbort.signal.aborted) return;
         if (isRateLimitError(error)) {
           applyRateLimitBackoff(error, 'reportHostState');
         } else {

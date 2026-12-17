@@ -523,7 +523,7 @@ export interface ShiftLoop {
     dispatchCap?: number;
   }): { name: string; serveCrews: string[]; appliedRevision: number };
   /** Enter draining mode: stop claiming new work while letting in-flight workers finish. */
-  drain?(): void;
+  drain?(revision?: number): void;
   /** Whether the shift is currently draining. */
   isDraining?(): boolean;
   /** Last applied host-supervisor revision, if any. */
@@ -3012,8 +3012,11 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       wakeLoop();
       return { name: shiftName, serveCrews: [...serveCrews], appliedRevision };
     },
-    drain: (): void => {
+    drain: (revision?: number): void => {
       draining = true;
+      if (revision !== undefined) {
+        appliedRevision = revision;
+      }
       scopeNarrowedGeneration++;
       const releaseTask = flushStalePendingCandidates();
       pendingScopeReleases = pendingScopeReleases.then(() => releaseTask, () => releaseTask);

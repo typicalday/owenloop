@@ -882,8 +882,12 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
     signal?.throwIfAborted();
 
     const activeCeiling = resolvePermissionModeCeiling(args.permissions, args.permissionModeCeiling);
+    const effectivePermissions: StepPermissions =
+      activeCeiling !== undefined && args.permissions.permissionModeCeiling !== activeCeiling
+        ? { ...args.permissions, permissionModeCeiling: activeCeiling }
+        : args.permissions;
     const gatePolicy = enforceAcpGatePolicyCeiling(
-      config.resolveGatePolicy(args.permissions),
+      config.resolveGatePolicy(effectivePermissions),
       activeCeiling,
     );
     const sessionAbort = new AbortController();
@@ -905,7 +909,7 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
 
     const filteredBase = filterOwenloopEnv(process.env);
     const childEnv = filterOwenloopEnv(
-      config.buildEnv ? config.buildEnv(filteredBase, args.permissions) : filteredBase,
+      config.buildEnv ? config.buildEnv(filteredBase, effectivePermissions) : filteredBase,
     );
 
     const client = startStdioRpc({
@@ -1066,7 +1070,12 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
     const configOpts = readConfigOptions(sessionRes);
     let reportedModel = readReportedModel(sessionRes, configOpts);
 
-    const desiredMode = config.resolveSessionMode(args.permissions);
+    const activeCeiling = resolvePermissionModeCeiling(args.permissions, args.permissionModeCeiling);
+    const effectivePermissions: StepPermissions =
+      activeCeiling !== undefined && args.permissions.permissionModeCeiling !== activeCeiling
+        ? { ...args.permissions, permissionModeCeiling: activeCeiling }
+        : args.permissions;
+    const desiredMode = config.resolveSessionMode(effectivePermissions);
     const currentMode = readCurrentMode(sessionRes, configOpts);
     if (desiredMode !== undefined && desiredMode !== currentMode) {
       await client.request('session/set_mode', { sessionId, modeId: desiredMode }, SETUP_TIMEOUT_MS);

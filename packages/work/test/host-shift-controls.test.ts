@@ -114,17 +114,19 @@ test('host shift controls: reconfigure and drain ops, h/* discovery, execReserve
     assert.ok(discovered.includes(shiftStateDir));
     assert.equal(discovered.some((p) => p.includes('h-policy')), false);
 
-    // 2. runtime supervised invariants: parent baseStateDir, execReserve=0, skipOrgTrustSync, disableRosterCacheWrites
+    // 2. runtime supervised invariants: parent baseStateDir, execReserve=0, serveCommands=false, skipOrgTrustSync, disableRosterCacheWrites
     const inv = resolveHostSupervisedInvariants({
       snapshot,
       stateDir: shiftStateDir,
       baseStateDir: shiftStateDir, // simulating --state-dir <base>/h/<id6>
       requestedExecReserve: 2,
       requestedAllowedWorkdirRoots: ['/some/other/root'],
+      requestedServeCommands: true,
     });
     assert.equal(inv.hostManaged, true);
     assert.equal(inv.siblingBaseStateDir, baseStateDir);
     assert.equal(inv.execReserve, 0);
+    assert.equal(inv.serveCommands, false);
     assert.deepEqual(inv.allowedWorkdirRoots, [join(dir, 'work')]);
     assert.equal(inv.skipOrgTrustSync, true);
     assert.equal(inv.disableRosterCacheWrites, true);
@@ -242,9 +244,10 @@ test('host shift controls: reconfigure and drain ops, h/* discovery, execReserve
       assert.equal(st1.agent_ceiling, 3);
       assert.equal(Object.prototype.hasOwnProperty.call(st1, 'draining'), false);
 
-      // Drain flips draining: true and suppresses new claims
-      const st2 = (await requestShift(socketPath, { op: 'drain' }, { timeoutMs: 2_000 })) as ShiftStatus;
+      // Drain flips draining: true, updates applied_revision when provided, and suppresses new claims
+      const st2 = (await requestShift(socketPath, { op: 'drain', revision: 7 }, { timeoutMs: 2_000 })) as ShiftStatus;
       assert.equal(st2.draining, true);
+      assert.equal(st2.applied_revision, 7);
       const beforeCalls = fakeHub.whatsNextCalls;
       await loop.iterate();
       assert.equal(fakeHub.whatsNextCalls, beforeCalls, 'draining shift must not claim new orders');

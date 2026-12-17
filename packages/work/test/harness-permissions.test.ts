@@ -229,6 +229,19 @@ test('permission-ceiling: step modes above permissionModeCeiling are refused in 
   assert.ok(unrankable !== undefined);
   assert.equal(unrankable.field, 'permissionMode');
 
+  // Passing ceiling as the 2nd argument propagates activeCeiling into effective(permissions)
+  let observedCeiling: string | undefined;
+  const propagated = preflightPermissionCeiling(
+    { extensions: {} },
+    'ask',
+    (perms) => {
+      observedCeiling = perms.permissionModeCeiling;
+      return perms.permissionModeCeiling ?? 'full-access';
+    },
+  );
+  assert.equal(propagated, undefined);
+  assert.equal(observedCeiling, 'ask');
+
   // Without a ceiling, unmanaged preflight leaves modes untouched
   assert.deepEqual(preflightStepPermissions({ permissionMode: 'full-access', extensions: {} }), []);
 });

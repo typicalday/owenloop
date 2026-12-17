@@ -426,10 +426,12 @@ export function resolveHostSupervisedInvariants(args: {
   baseStateDir: string;
   requestedExecReserve: number;
   requestedAllowedWorkdirRoots: string[];
+  requestedServeCommands?: boolean;
 }): {
   hostManaged: boolean;
   siblingBaseStateDir: string;
   execReserve: number;
+  serveCommands: boolean;
   allowedWorkdirRoots: string[];
   skipOrgTrustSync: boolean;
   disableRosterCacheWrites: boolean;
@@ -440,6 +442,7 @@ export function resolveHostSupervisedInvariants(args: {
       hostManaged: false,
       siblingBaseStateDir: baseStateDir,
       execReserve: args.requestedExecReserve,
+      serveCommands: args.requestedServeCommands ?? false,
       allowedWorkdirRoots: args.requestedAllowedWorkdirRoots,
       skipOrgTrustSync: false,
       disableRosterCacheWrites: false,
@@ -452,6 +455,7 @@ export function resolveHostSupervisedInvariants(args: {
     hostManaged: true,
     siblingBaseStateDir,
     execReserve: snapshot.policy.allowCommandLane === false ? 0 : args.requestedExecReserve,
+    serveCommands: snapshot.policy.allowCommandLane === false ? false : (args.requestedServeCommands ?? false),
     allowedWorkdirRoots: [...snapshot.policy.allowedWorkdirRoots],
     skipOrgTrustSync: true,
     disableRosterCacheWrites: true,
@@ -654,6 +658,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     baseStateDir,
     requestedExecReserve,
     requestedAllowedWorkdirRoots,
+    requestedServeCommands: parsed.serveCommands,
   });
   const execReserve = supervised.execReserve;
   const allowedWorkdirRoots = supervised.allowedWorkdirRoots;
@@ -872,7 +877,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     stateDir,
     cap,
     serveCrews: parsed.serveCrews ?? [],
-    serveCommands: parsed.serveCommands,
+    serveCommands: supervised.serveCommands,
     name,
     shiftOwner,
     commandRouting: settings.commandRouting,
