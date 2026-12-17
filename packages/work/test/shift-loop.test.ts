@@ -4901,3 +4901,50 @@ test('periodic sweepLogs runs inside shift loop once sweepLogsIntervalMs elapses
   assert.equal(sweepCalls, 1);
   assert.ok(errs.some((l) => l.includes('reaped 1 expired worker log(s)')), errs.join('\n'));
 });
+
+test('shift loop honors drain, reconfigure, and refreshRostersOnWake on wake cursor changes', async () => {
+  const { hub, calls } = mockHub({
+    wake: [
+      { changed: true, cursor: 1 },
+      { changed: false, cursor: 1 },
+      { changed: true, cursor: 2 },
+    ],
+    perWf: { wf1: { orders: [] } },
+  });
+  const { spawner } = fakeSpawner();
+  let syncCalls = 0;
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    workflow: 'wf1',
+    refreshRostersOnWake: true,
+    initialRevision: 1,
+    syncRosters: async () => {
+      syncCalls += 1;
+    },
+  }));
+
+  // First iterate: wake changed=true -> refreshRosters invoked immediately
+  await loop.iterate();
+  assert.equal(syncCalls, 1);
+  assert.equal(loop.getAppliedRevision?.(), 1);
+  assert.equal(loop.isDraining?.(), false);
+
+  // Second iterate: wake changed=false -> no roster refresh
+  await loop.iterate();
+  assert.equal(syncCalls, 1);
+
+  // Drain suppresses further wake/whats_next claims
+  loop.drain?.();
+  assert.equal(loop.isDraining?.(), true);
+  const wakeBeforeDrain = calls.filter((c) => c.verb === 'wake').length;
+  await loop.iterate();
+  assert.equal(calls.filter((c) => c.verb === 'wake').length, wakeBeforeDrain);
+
+  // Reconfigure clears draining, updates revision/crews/caps, and resumes on next wake change
+  loop.reconfigure?.({ revision: 3, crews: ['crew-x'], dispatchCap: 5, maxConcurrentAgents: 3 });
+  assert.equal(loop.isDraining?.(), false);
+  assert.equal(loop.getAppliedRevision?.(), 3);
+  assert.equal(loop.getCap(), 5);
+  assert.deepEqual(loop.getShift().serveCrews, ['crew-x']);
+  await loop.iterate();
+  assert.equal(syncCalls, 2);
+});

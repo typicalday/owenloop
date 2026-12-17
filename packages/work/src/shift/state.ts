@@ -27,9 +27,11 @@ import {
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, join, resolve } from 'node:path';
+import { deriveHostShiftId6 } from '../host/validator.ts';
 
 export const DEFAULT_RESERVATION_MAX_AGE_MS = 2 * 60_000;
 export const MANAGED_SHIFTS_DIR_NAME = 's';
+export const HOST_MANAGED_SHIFTS_DIR_NAME = 'h';
 
 export interface ChildRecord {
   workflow: string;
@@ -119,23 +121,35 @@ export function managedShiftStateDir(baseStateDir: string, shiftId: string): str
   return join(managedShiftsRoot(baseStateDir), hex);
 }
 
+/** Root directory where host-supervisor managed shift subdirectories live (`<base>/h/`). */
+export function hostManagedShiftsRoot(baseStateDir: string): string {
+  return join(resolve(baseStateDir), HOST_MANAGED_SHIFTS_DIR_NAME);
+}
+
+/** Deterministic per-shift directory `<base>/h/<id6>` (disjoint from `h-policy/`). */
+export function hostShiftDir(baseStateDir: string, shiftId: string): string {
+  return join(hostManagedShiftsRoot(baseStateDir), deriveHostShiftId6(shiftId));
+}
+
 /**
  * List the base state directory plus every managed shift subdirectory currently
- * present under `<baseStateDir>/s/*`. Pure best-effort discovery; never throws.
+ * present under `<baseStateDir>/s/*` and `<baseStateDir>/h/*` (never `h-policy/`).
+ * Pure best-effort discovery; never throws.
  */
 export function listManagedStateDirs(baseStateDir: string): string[] {
   const base = resolve(baseStateDir);
   const dirs = [base];
-  const root = managedShiftsRoot(base);
-  let entries: string[];
-  try {
-    entries = readdirSync(root).sort();
-  } catch {
-    return dirs;
-  }
-  for (const entry of entries) {
-    if (entry.startsWith('.')) continue;
-    dirs.push(join(root, entry));
+  for (const root of [managedShiftsRoot(base), hostManagedShiftsRoot(base)]) {
+    let entries: string[];
+    try {
+      entries = readdirSync(root).sort();
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.startsWith('.')) continue;
+      dirs.push(join(root, entry));
+    }
   }
   return dirs;
 }
