@@ -19,7 +19,8 @@ import type { OrderPacket } from '../src/hub/types.ts';
 test('native feedback verifies a signed correction and retries the identical rejection after a lost response', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'owenloop-signed-feedback-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const socketDir = mkdtempSync('/tmp/owl-witness-');
+  const socketBase = process.env['OWENLOOP_COMMAND_SANDBOX'] === '1' ? tmpdir() : '/tmp';
+  const socketDir = mkdtempSync(join(socketBase, 'owl-witness-'));
   t.after(() => rmSync(socketDir, { recursive: true, force: true }));
   const socketPath = join(socketDir, 'history.sock');
   const witnessKeyPath = join(dir, 'witness');

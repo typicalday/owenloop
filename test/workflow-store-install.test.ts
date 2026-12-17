@@ -634,6 +634,7 @@ const specialPermissionTargets = [
 ] as const;
 
 async function assertSpecialPermissionRepair(
+  t: { skip: (message?: string) => void },
   fixture: RealRepairFixture,
   target: (typeof specialPermissionTargets)[number],
   permission: (typeof specialPermissionCases)[number],
@@ -641,8 +642,21 @@ async function assertSpecialPermissionRepair(
   const targetPath = target.path(fixture);
   const tamperedMode = target.expectedMode | permission.bits;
   chmodSync(targetPath, tamperedMode);
+  const actualMode = statSync(targetPath).mode & 0o7777;
+  if (
+    process.env['OWENLOOP_COMMAND_SANDBOX'] === '1' &&
+    (permission.bits & 0o6000) !== 0 &&
+    actualMode === (tamperedMode & ~0o6000)
+  ) {
+    // macOS seatbelt strips setuid/setgid bits on chmod inside the command
+    // sandbox. Restore any sticky bit that did land so subsequent subtests
+    // start from a clean hardened tree, then skip honestly.
+    if (actualMode !== target.expectedMode) chmodSync(targetPath, target.expectedMode);
+    t.skip('command sandbox denies setting setuid/setgid bits on chmod');
+    return;
+  }
   assert.equal(
-    statSync(targetPath).mode & 0o7777,
+    actualMode,
     tamperedMode,
     'the fixture carries the intended special permission bits',
   );
@@ -658,7 +672,7 @@ for (const target of specialPermissionTargets) {
     const fixture = await realRepairFixture(`special-mode-${target.name.replaceAll(/[^a-z]+/g, '-')}`);
 
     for (const permission of specialPermissionCases) {
-      await t.test(permission.name, () => assertSpecialPermissionRepair(fixture, target, permission));
+      await t.test(permission.name, (st) => assertSpecialPermissionRepair(st, fixture, target, permission));
     }
   });
 }

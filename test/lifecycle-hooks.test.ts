@@ -111,6 +111,11 @@ function makeFixture(opts: {
     [
       '#!/bin/sh',
       '[ -n "${FAKE_LISTENER_PID:-}" ] || exit 1',
+      'if [ -n "${FAKE_LISTENER_PORT:-}" ]; then',
+      `  ${JSON.stringify(process.execPath)} -e 'const net=require("node:net");const s=net.connect({host:"127.0.0.1",port:Number(process.env.FAKE_LISTENER_PORT)},()=>{s.destroy();process.exit(0);});s.on("error",()=>process.exit(1));setTimeout(()=>process.exit(1),1000);' || exit 1`,
+      '  echo "$FAKE_LISTENER_PID"',
+      '  exit 0',
+      'fi',
       'state=$(ps -o stat= -p "$FAKE_LISTENER_PID" 2>/dev/null) || exit 1',
       'case "$state" in "" | Z*) exit 1 ;; esac',
       'echo "$FAKE_LISTENER_PID"',
@@ -190,17 +195,18 @@ function ports(f: Fixture): string {
  * synchronous script, so "ready" on stdout proves the handler is installed, not
  * merely that the process exists.
  */
-async function spawnSleeper(ignoreTerm: boolean): Promise<{ pid: number; exited: Promise<NodeJS.Signals | null> }> {
+async function spawnSleeper(ignoreTerm: boolean): Promise<{ pid: number; port: number; exited: Promise<NodeJS.Signals | null> }> {
   const install = ignoreTerm ? 'process.on("SIGTERM", () => {}); ' : '';
-  const script = `${install}console.log("ready"); setInterval(() => {}, 1000);`;
+  const script = `${install}const net = require("node:net"); const srv = net.createServer(); srv.listen(0, "127.0.0.1", () => { console.log(String(srv.address().port)); }); setInterval(() => {}, 1000);`;
   const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'ignore'] });
   const exited = new Promise<NodeJS.Signals | null>((resolve) => {
     child.on('exit', (_code, signal) => resolve(signal));
   });
   assert.ok(typeof child.pid === 'number', 'sleeper failed to spawn');
 
+  let port: number;
   try {
-    await readyWithin(child, 10_000);
+    port = await readyWithin(child, 10_000);
   } catch (err) {
     try {
       process.kill(child.pid, 'SIGKILL');
@@ -216,26 +222,37 @@ async function spawnSleeper(ignoreTerm: boolean): Promise<{ pid: number; exited:
   // fires: unref only stops the handle keeping the loop alive.
   child.stdout?.destroy();
   child.unref();
-  return { pid: child.pid, exited };
+  return { pid: child.pid, port, exited };
 }
 
 /**
- * Resolve on the sleeper's first stdout chunk; reject rather than hang if it
- * never announces itself or dies during startup.
+ * Resolve with the sleeper's announced loopback port; reject rather than hang
+ * if it never announces itself or dies during startup.
  */
-function readyWithin(child: ReturnType<typeof spawn>, ms: number): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
+function readyWithin(child: ReturnType<typeof spawn>, ms: number): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    let buf = '';
     const timer = setTimeout(() => finish(new Error(`sleeper never announced readiness within ${ms}ms`)), ms);
-    const onData = () => finish();
+    const onData = (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl === -1) return;
+      const port = Number(buf.slice(0, nl).trim());
+      if (!Number.isInteger(port) || port <= 0) {
+        finish(new Error(`sleeper announced invalid port: ${JSON.stringify(buf)}`));
+        return;
+      }
+      finish(undefined, port);
+    };
     const onExit = () => finish(new Error('sleeper exited before announcing readiness'));
 
-    function finish(err?: Error) {
+    function finish(err?: Error, port?: number) {
       clearTimeout(timer);
       child.stdout?.off('data', onData);
       child.off('exit', onExit);
       child.stdout?.resume(); // keep draining so a chatty child can never block
       if (err) reject(err);
-      else resolve();
+      else resolve(port!);
     }
 
     child.stdout?.on('data', onData);
@@ -367,7 +384,7 @@ test('a non-numeric registry allocation skips the kill but still reclaims the ro
   try {
     const sleeper = await spawnSleeper(false);
     try {
-      const result = runHook(f, 'feature', { FAKE_LISTENER_PID: String(sleeper.pid) });
+      const result = runHook(f, 'feature', { FAKE_LISTENER_PID: String(sleeper.pid), FAKE_LISTENER_PORT: String(sleeper.port) });
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stderr, /invalid numeric port allocation/);
       assert.doesNotMatch(result.stderr, /SIGTERM|SIGKILL/);
@@ -456,7 +473,7 @@ test('sends SIGTERM to a listener and does not escalate when it exits', async ()
   const f = makeFixture({ ports: 'main 0\nfeature 1\n' });
   const sleeper = await spawnSleeper(false);
   try {
-    const result = runHook(f, 'feature', { FAKE_LISTENER_PID: String(sleeper.pid) });
+    const result = runHook(f, 'feature', { FAKE_LISTENER_PID: String(sleeper.pid), FAKE_LISTENER_PORT: String(sleeper.port) });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stderr, new RegExp(`sending SIGTERM to pid ${sleeper.pid}`));
     assert.doesNotMatch(result.stderr, /SIGKILL/);
@@ -477,7 +494,7 @@ test('escalates to SIGKILL for a listener that ignores SIGTERM', async () => {
   const f = makeFixture({ ports: 'main 0\nfeature 1\n' });
   const sleeper = await spawnSleeper(true);
   try {
-    const result = runHook(f, 'feature', { FAKE_LISTENER_PID: String(sleeper.pid) });
+    const result = runHook(f, 'feature', { FAKE_LISTENER_PID: String(sleeper.pid), FAKE_LISTENER_PORT: String(sleeper.port) });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stderr, new RegExp(`sending SIGTERM to pid ${sleeper.pid}`));
     assert.match(result.stderr, new RegExp(`sending SIGKILL to pid ${sleeper.pid}`));
