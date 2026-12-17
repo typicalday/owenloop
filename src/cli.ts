@@ -2185,6 +2185,7 @@ ${' '.repeat(41)}refresh the local hub-rosters cache with an agent credential
   mcp [--hub <url>]                       serve the hub control plane over stdio MCP (spawned by MCP hosts, not run by humans)
   work <subcommand> [args]                run execution-side shift/hold/exec/agent-run/... commands
   shift start|list|status|add|remove|next|logs|end [args]  run, inspect, tail logs, and update local Unix-socket shift daemons
+  host init|start|status|approve|revoke [args]  run and configure the standing host supervisor and host-policy.json ceiling
   lint [<def-name>]                      check def(s) for wiring problems
   check <def> [--format text|json] [--max-depth N] [--max-states N] [--max-collection N] [--assume-provided] [--strict-inputs]
                                          bounded reachability check (stall states, true deadlocks, stuck, dead steps, declared invariants)
@@ -2297,6 +2298,7 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['mcp', cmdOpts('hub')],
   ['work', cmdOpts()],
   ['shift', cmdOpts('all', 'origin', 'as', 'name', 'shift', 'cap', 'max-agents', 'exec-reserve', 'local-queue-hold', 'disk-floor', 'workflow', 'poll-interval', 'once', 'cache-dir', 'state-dir', 'log-dir', 'log-max-age', 'work-root', 'serve-commands', 'wait')],
+  ['host', cmdOpts('policy', 'as', 'origin', 'steps')],
   ['lint', cmdOpts()],
   ['check', cmdOpts('format', 'max-depth', 'max-states', 'max-collection', 'assume-provided', 'strict-inputs')],
   ['create', cmdOpts('title', 'provide', 'param')],
@@ -10452,15 +10454,15 @@ async function runDoctor(io: CliIO, origin: string): Promise<DoctorResult> {
  * Async entry point for Hub commands, worker roles and streamed checker output.
  * Embedded callers can continue to use the synchronous `main` entry point.
  */
-export const ASYNC_COMMANDS = new Set(['add', 'login', 'logout', 'connect', 'publish', 'trust', 'push', 'install', 'start', 'pending-gates', 'attention', 'cancel', 'provide', 'reject', 'retry', 'instance', 'agent', 'capability', 'catalog', 'interface', 'routing', 'crew', 'roster', 'setup', 'doctor', 'quota', 'enrollments', 'mcp', 'shift']);
+export const ASYNC_COMMANDS = new Set(['add', 'login', 'logout', 'connect', 'publish', 'trust', 'push', 'install', 'start', 'pending-gates', 'attention', 'cancel', 'provide', 'reject', 'retry', 'instance', 'agent', 'capability', 'catalog', 'interface', 'routing', 'crew', 'roster', 'setup', 'doctor', 'quota', 'enrollments', 'mcp', 'shift', 'host']);
 
 export async function mainAsync(argv: string[], customIO?: CliIO): Promise<number> {
   const io = customIO ?? defaultIO();
-  // Delegate execution-side and shift argv tails before root parsing. Their
+  // Delegate execution-side, shift, and host argv tails before root parsing. Their
   // roles own their option grammars, including repeated/value forms that the
   // engine parser must not consume. These dynamic imports are cold-start
   // boundaries: ordinary root commands never evaluate execution adapters.
-  if (argv[0] === 'work' || argv[0] === 'shift' || argv[0] === 'util') {
+  if (argv[0] === 'work' || argv[0] === 'shift' || argv[0] === 'host' || argv[0] === 'util') {
     try {
       if (argv[0] === 'work') {
         const { mainAsync: runWork } = await import('../packages/work/src/main.ts');
@@ -10469,6 +10471,10 @@ export async function mainAsync(argv: string[], customIO?: CliIO): Promise<numbe
       if (argv[0] === 'util') {
 				const { mainAsync: runWork } = await import('../packages/work/src/main.ts');
 				return await runWork(['util', ...argv.slice(1)]);
+      }
+      if (argv[0] === 'host') {
+        const { run: runHost } = await import('../packages/work/src/roles/host.ts');
+        return await runHost(argv.slice(1));
       }
       const { run: runShift } = await import('../packages/work/src/roles/shift.ts');
       return await runShift(argv.slice(1));
@@ -10566,9 +10572,9 @@ export async function mainAsync(argv: string[], customIO?: CliIO): Promise<numbe
   }
 }
 
-/** Run the synchronous engine CLI. The `work` and `shift` namespaces are async-only. */
+/** Run the synchronous engine CLI. The `work`, `shift`, and `host` namespaces are async-only. */
 export function main(argv: string[], io: CliIO = defaultIO()): number {
-  if (argv[0] === 'work' || argv[0] === 'shift') {
+  if (argv[0] === 'work' || argv[0] === 'shift' || argv[0] === 'host') {
     io.err(`error: owenloop ${argv[0]} requires the async entry point`);
     return 1;
   }
