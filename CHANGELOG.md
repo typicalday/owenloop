@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.72](https://github.com/typicalday/owenloop/compare/v0.5.71...v0.5.72) (2026-12-17)
+
+
+### Features
+
+* **cli:** add owenloop attention --hub command ([#465](https://github.com/typicalday/owenloop/issues/465)) ([06b8366](https://github.com/typicalday/owenloop/commit/06b83665318474ad76c82d73f5c6153ff84b9aca))
+
 ## [0.5.71](https://github.com/typicalday/owenloop/compare/v0.5.70...v0.5.71) (2026-12-16)
 
 
