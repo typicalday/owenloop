@@ -55,6 +55,7 @@ function shortTmpRoot(): string {
 
 function makeEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return {
+    ...process.env,
     ...strippedOwenloopEnv(),
     HOME: home,
     OWENLOOP_STATE_DIR: stateBase,
