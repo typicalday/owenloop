@@ -26,6 +26,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
@@ -71,9 +72,11 @@ let cacheDir: string;
 let commands: CommandResult[];
 
 beforeEach(() => {
-  // Keep paths under `/tmp/ol-*` so macOS's 104-byte Unix socket address limit
-  // never trips for managed `<baseStateDir>/s/<slot>/shift.sock.lock`.
-  root = mkdtempSync(join('/tmp', 'ol-scm-'));
+  // Keep paths short so macOS's 104-byte Unix socket address limit never trips
+  // for managed `<baseStateDir>/s/<slot>/shift.sock.lock`, while honoring the
+  // writable sandbox TMPDIR under `OWENLOOP_COMMAND_SANDBOX=1`.
+  const tmpBase = process.env['OWENLOOP_COMMAND_SANDBOX'] === '1' ? tmpdir() : '/tmp';
+  root = mkdtempSync(join(tmpBase, 'ol-scm-'));
   home = join(root, 'h');
   stateBase = join(root, 's');
   cacheDir = join(root, 'c');
