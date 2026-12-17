@@ -6,6 +6,8 @@
  */
 import { discoverCrewRosterFiles, effectiveRosterLayers, mergeRosterLayers } from './roster.ts';
 import { readHubRosterCache } from './hub-roster-cache.ts';
+import { isCapabilityAllowedByPolicy } from '../host/policy.ts';
+import { readHostPolicySnapshot } from '../host/snapshot.ts';
 
 type Env = NodeJS.ProcessEnv;
 type Hub = { origin: string | undefined; account: string };
@@ -27,7 +29,10 @@ function reportWarning(warn: ((message: string) => void) | undefined, message: s
 }
 
 function servingSetForCrewUnsafe(env: Env, crew: string | undefined, hub: Hub): string[] {
-	return Object.keys(mergeRosterLayers(effectiveRosterLayers(env, crew, hub)));
+	const snapshot = readHostPolicySnapshot(env);
+	const keys = Object.keys(mergeRosterLayers(effectiveRosterLayers(env, crew, hub)));
+	if (snapshot === undefined) return keys;
+	return keys.filter((cap) => isCapabilityAllowedByPolicy(cap, snapshot.policy.allowedCapabilities));
 }
 
 /** The capability keys one crew's effective merged roster serves. Never throws. */
