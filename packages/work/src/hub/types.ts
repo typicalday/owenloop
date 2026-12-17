@@ -792,6 +792,101 @@ export interface ListHarnessModelsResponse extends HubResponse {
   models: Array<{ harness: string; model: string; efforts: string[]; updatedAt: number; updatedBy: string }>;
 }
 
+// ---- standing host supervisor -----------------------------------------------
+
+export type HostPermissionModeCeiling = 'ask' | 'auto-safe' | 'full-access';
+
+export type HostDefApprovalMode = 'signers' | 'pinned' | 'signers+pinned';
+
+export interface HostEnvelopeHarnessRule {
+  models: string[] | '*';
+  maxEffort: string;
+}
+
+export interface HostEnvelopePolicy {
+  remoteControl: boolean;
+  allowedCrews: string[];
+  allowedCapabilities?: string[];
+  allowedHarnesses?: Record<string, HostEnvelopeHarnessRule>;
+  installedHarnesses: string[];
+  maxConcurrentAgents?: number;
+  dispatchCap?: number;
+  allowCommandLane: false;
+  defPolicy: 'enforce';
+  artifactPolicy: 'enforce';
+  permissionModeCeiling: HostPermissionModeCeiling;
+  allowedWorkdirRootsConfigured: boolean;
+  defApprovalMode: HostDefApprovalMode;
+  approvedSignerKeyIds: string[];
+  pinnedDefDigests: string[];
+  allowHubAutoFetch: boolean;
+  localAllowedOperators?: string[];
+}
+
+export interface HostEnvelope {
+  hostId?: string;
+  hostname: string;
+  platform: string;
+  cliVersion: string;
+  policy: HostEnvelopePolicy;
+}
+
+export interface HostEnvelopeResponse {
+  ok: true;
+  hostId?: string;
+  [key: string]: unknown;
+}
+
+export type DesiredShiftState = 'running' | 'draining' | 'stopped';
+
+export interface DesiredShift {
+  id: string;
+  name: string;
+  desiredState: DesiredShiftState;
+  crews: string[];
+  rosterOverrides?: Record<string, RosterCandidateWire[]>;
+  presetId?: string | null;
+  maxConcurrentAgents?: number | null;
+  dispatchCap?: number | null;
+  revision: number;
+  updatedBy?: string | null;
+  updatedAt?: string | number | null;
+}
+
+export interface DesiredShiftsResponse {
+  ok: true;
+  agentId: string;
+  revision: number;
+  shifts: DesiredShift[];
+}
+
+export type ObservedShiftState = 'running' | 'draining' | 'stopped' | 'policy_denied' | 'error';
+
+export interface ObservedShiftViolation {
+  dimension: string;
+  detail: string;
+}
+
+export interface ObservedShiftReport {
+  id: string;
+  observedState: ObservedShiftState;
+  appliedRevision: number;
+  activeAgents: number;
+  inFlight: number;
+  violations?: ObservedShiftViolation[];
+  error?: string;
+  updatedAt: string;
+}
+
+export interface ReportHostStateRequest {
+  shifts: ObservedShiftReport[];
+}
+
+export interface ReportHostStateResponse {
+  ok: true;
+  [key: string]: unknown;
+}
+
 // ---- errors -----------------------------------------------------------------
 
 /**
