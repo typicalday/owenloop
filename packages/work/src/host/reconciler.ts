@@ -13,7 +13,7 @@
  *  - Any running child shift under `h/*` not in the desired set is ended.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { Roster } from '../agent/capability-model.ts';
@@ -374,7 +374,12 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
         ...baseEnv,
         [HOST_POLICY_SNAPSHOT_ENV]: params.snapshotPath,
       };
+      // Ensure stateDir exists and launch the managed child shift with cwd = stateDir
+      // so relative socket paths (`shift.sock` / `shift.sock.lock`) always stay well
+      // under macOS's 104-byte Unix-domain socket limit regardless of baseStateDir depth.
+      mkdirSync(params.stateDir, { recursive: true, mode: 0o700 });
       const child = spawn(process.execPath, args, {
+        cwd: params.stateDir,
         detached: true,
         stdio: 'ignore',
         env: childEnv,

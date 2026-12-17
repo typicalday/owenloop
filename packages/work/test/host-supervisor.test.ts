@@ -50,15 +50,16 @@ let children: SpawnedCmd[];
 
 function shortTmpRoot(): string {
   const base = process.env['OWENLOOP_COMMAND_SANDBOX'] === '1' ? tmpdir() : '/tmp';
-  return mkdtempSync(join(base, 'ol-hst-'));
+  return mkdtempSync(join(base, 'ol-h-'));
 }
 
 function makeEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return {
     ...strippedOwenloopEnv(),
     HOME: home,
+    OWENLOOP_STATE_DIR: stateBase,
     XDG_STATE_HOME: stateBase,
-    XDG_CACHE_HOME: join(root, 'cache'),
+    XDG_CACHE_HOME: join(root, 'c'),
     OWENLOOP_TOKEN: TOKEN,
     OWENLOOP_HOST_POLL_MS: '60',
     OWENLOOP_HOST_FALLBACK_MS: '5000',
@@ -69,6 +70,7 @@ function makeEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 
 function spawnCli(args: string[], extraEnv: Record<string, string> = {}): SpawnedCmd {
   const child = spawn(process.execPath, [BIN, ...args], {
+    cwd: root,
     env: makeEnv(extraEnv),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -293,9 +295,9 @@ async function stopAllManagedChildShifts(execStateDir: string): Promise<void> {
 
 beforeEach(() => {
   root = shortTmpRoot();
-  home = join(root, 'home');
-  stateBase = join(root, 'state');
-  workRoot = join(root, 'work');
+  home = join(root, 'h');
+  stateBase = join(root, 's');
+  workRoot = join(root, 'w');
   mkdirSync(home, { recursive: true });
   mkdirSync(stateBase, { recursive: true });
   mkdirSync(workRoot, { recursive: true });
@@ -318,7 +320,7 @@ afterEach(async () => {
     }
   }
   await Promise.allSettled(children.map((c) => c.done));
-  await stopAllManagedChildShifts(join(stateBase, 'owenloop', 'exec'));
+  await stopAllManagedChildShifts(stateBase);
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -430,8 +432,7 @@ test('host-e2e: out-of-ceiling directive is reported policy_denied and spawns no
     assert.ok(firstReport[0]!.violations?.some((v) => v.dimension === 'harness'));
 
     // Confirm NO child shift was spawned under h/.
-    const execStateDir = join(stateBase, 'owenloop', 'exec');
-    const hRoot = hostManagedShiftsRoot(execStateDir);
+    const hRoot = hostManagedShiftsRoot(stateBase);
     const spawnedDirs = existsSync(hRoot) ? readdirSync(hRoot) : [];
     assert.equal(spawnedDirs.length, 0, 'no child shift may be spawned for a denied directive');
 
@@ -455,9 +456,8 @@ test('host-e2e: managed child shift starts reconfigures drains and stops over re
   const hub = await startMockHostHub();
   const policyPath = join(root, 'policy.json');
   writeValidPolicy(policyPath);
-  const execStateDir = join(stateBase, 'owenloop', 'exec');
   const shiftId = 'shift-live-1';
-  const shiftDir = hostShiftDir(execStateDir, shiftId);
+  const shiftDir = hostShiftDir(stateBase, shiftId);
   const childSock = shiftSocketPath(shiftDir);
 
   hub.setDesired(
@@ -493,7 +493,7 @@ test('host-e2e: managed child shift starts reconfigures drains and stops over re
       'child shift running at revision 1',
     );
 
-    const snapPath = hostPolicySnapshotPath(execStateDir, shiftId);
+    const snapPath = hostPolicySnapshotPath(stateBase, shiftId);
     assert.ok(snapPath.includes(HOST_POLICY_SNAPSHOT_DIR_NAME));
     assert.equal(lstatSync(snapPath).mode & 0o777, 0o600);
     assert.equal(deriveHostShiftId6(shiftId).length, 6);
