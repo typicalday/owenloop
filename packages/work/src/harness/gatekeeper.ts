@@ -52,7 +52,8 @@
 
 import { isAbsolute, relative, resolve } from 'node:path';
 
-import type { FilesystemPermission } from './contract.ts';
+import type { FilesystemPermission, NeutralPermissionMode } from './contract.ts';
+import { NEUTRAL_PERMISSION_RANK } from './permissions.ts';
 
 /**
  * How much the gatekeeper escalates, derived by the adapter from the step's
@@ -75,6 +76,22 @@ import type { FilesystemPermission } from './contract.ts';
  *   statement of intent more than a live path.
  */
 export type GatePolicy = 'human-gate' | 'classifier' | 'deny-unapproved';
+
+/**
+ * Clamp a gatekeeper policy so no tool call auto-approves beyond `ceiling`.
+ * Under `ask`, classifier auto-allows are tightened to `human-gate`; under
+ * `auto-safe`, containment and dangerous-command checks remain mandatory.
+ */
+export function enforceGatePolicyCeiling(
+  policy: GatePolicy,
+  ceiling?: NeutralPermissionMode,
+): GatePolicy {
+  if (ceiling === undefined || ceiling === 'full-access') return policy;
+  if (ceiling === 'ask') {
+    return policy === 'classifier' ? 'human-gate' : policy;
+  }
+  return policy;
+}
 
 /** One tool call, as much as the gatekeeper needs to judge it. */
 export interface GateCall {
@@ -106,6 +123,8 @@ export interface GateCall {
    * be widened by an approval or an SDK shortcut.
    */
   exactWorkdir?: boolean;
+  /** Optional host-imposed upper bound on gatekeeper auto-approval. */
+  permissionModeCeiling?: NeutralPermissionMode;
 }
 
 /** The gatekeeper's answer. `reason` is written to be shown to a person and to
@@ -274,8 +293,20 @@ export function dangerousCommand(command: string): string | undefined {
  * filesystem reads but escalates writes and network operations; `classifier`
  * runs the two checks it can actually decide.
  */
-export function classifyToolCall(call: GateCall, policy: GatePolicy): GateVerdict {
+export function classifyToolCall(
+  call: GateCall,
+  policy: GatePolicy,
+  ceiling?: NeutralPermissionMode,
+): GateVerdict {
   if (call.toolName.startsWith(OWENLOOP_MCP_PREFIX)) return ALLOW;
+
+  const activeCeiling =
+    ceiling !== undefined && call.permissionModeCeiling !== undefined
+      ? NEUTRAL_PERMISSION_RANK[ceiling] <= NEUTRAL_PERMISSION_RANK[call.permissionModeCeiling]
+        ? ceiling
+        : call.permissionModeCeiling
+      : (ceiling ?? call.permissionModeCeiling);
+  const effectivePolicy = enforceGatePolicyCeiling(policy, activeCeiling);
 
   // This host profile runs before legacy policy semantics. It is intentionally
   // not an escalation: no human approval can widen the exact snapshot boundary.
@@ -284,7 +315,7 @@ export function classifyToolCall(call: GateCall, policy: GatePolicy): GateVerdic
     if (exact.decision === 'deny') return exact;
   }
 
-  if (policy === 'deny-unapproved') {
+  if (effectivePolicy === 'deny-unapproved') {
     return { decision: 'escalate', reason: `permissionMode denies unapproved tool calls` };
   }
 
@@ -315,7 +346,7 @@ export function classifyToolCall(call: GateCall, policy: GatePolicy): GateVerdic
     }
   }
 
-  if (policy === 'human-gate') {
+  if (effectivePolicy === 'human-gate') {
     // Every path this tool named is contained, or it was an explicitly
     // unrestricted audited read. A declared-safe filesystem read is the one
     // thing `ask` lets through; anything that can mutate or reach the network

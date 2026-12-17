@@ -31,6 +31,7 @@ import type {
   FilesystemPermission,
   HarnessAdapter,
   HarnessSessionRef,
+  NeutralPermissionMode,
   NeutralPermissionModeMap,
   PermissionIssue,
   StartArgs,
@@ -41,7 +42,12 @@ import { ADMITTED_OWENLOOP_KEYS, filterOwenloopEnv } from './child-env.ts';
 import { findExecutableOnPath } from './executable.ts';
 import { dangerousCommand, isInside } from './gatekeeper.ts';
 import { startStdioRpc, type StdioRpcClient } from './jsonrpc-stdio.ts';
-import { normalizeStepPermissions, validateHarnessOptions } from './permissions.ts';
+import {
+  normalizeStepPermissions,
+  preflightPermissionCeiling,
+  resolvePermissionModeCeiling,
+  validateHarnessOptions,
+} from './permissions.ts';
 
 /** ACP protocol major version spoken by this transport. */
 export const ACP_PROTOCOL_VERSION = 1;
@@ -186,6 +192,8 @@ export interface AcpAdapterConfig {
   resolveSessionMode(permissions: StepPermissions): string | undefined;
   /** Map normalized permissions to the host-side ACP permission gate policy. */
   resolveGatePolicy(permissions: StepPermissions): AcpGatePolicy;
+  /** Optional mapping from authored/omitted mode onto the neutral ceiling ladder. */
+  effectivePermissionMode?(permissions: StepPermissions): NeutralPermissionMode | undefined;
   /** Optional `configId` used with `session/set_config_option` for `effort`. */
   effortConfigId?: string;
   /**
@@ -335,7 +343,11 @@ export function buildAcpMcpServers(
   return servers;
 }
 
-export function acpPreflight(config: AcpAdapterConfig, permissions: StepPermissions): PermissionIssue[] {
+export function acpPreflight(
+  config: AcpAdapterConfig,
+  permissions: StepPermissions,
+  ceiling?: NeutralPermissionMode,
+): PermissionIssue[] {
   const issues: PermissionIssue[] = [];
   const acceptedModes = new Set<string>([...config.nativeModes, ...NEUTRAL_PERMISSION_MODES]);
 
@@ -380,6 +392,19 @@ export function acpPreflight(config: AcpAdapterConfig, permissions: StepPermissi
           config.unsupportedPermissionModeReason?.(authoredMode) ??
           `permissionMode '${authoredMode}' is unsupported by this adapter`,
       });
+    }
+  }
+  const activeCeiling = resolvePermissionModeCeiling(permissions, ceiling);
+  if (activeCeiling !== undefined) {
+    const ceilingIssue = preflightPermissionCeiling(
+      permissions,
+      activeCeiling,
+      config.effectivePermissionMode
+        ? (p) => config.effectivePermissionMode!(p)
+        : undefined,
+    );
+    if (ceilingIssue !== undefined && !issues.some((i) => i.field === 'permissionMode')) {
+      issues.push(ceilingIssue);
     }
   }
   return issues;
@@ -532,6 +557,19 @@ function isTildePath(candidate: string): boolean {
 }
 
 /**
+ * Clamp an ACP gate policy against a host `permissionModeCeiling`.
+ * `allow-all` is admitted ONLY when `ceiling` is absent or `'full-access'`.
+ */
+export function enforceAcpGatePolicyCeiling(
+  policy: AcpGatePolicy,
+  ceiling?: NeutralPermissionMode,
+): AcpGatePolicy {
+  if (ceiling === undefined || ceiling === 'full-access') return policy;
+  if (ceiling === 'ask') return 'human-gate';
+  return policy === 'allow-all' ? 'classifier' : policy;
+}
+
+/**
  * Decide whether an ACP `session/request_permission` tool call can proceed
  * automatically under the step's gate policy or must escalate.
  */
@@ -541,9 +579,13 @@ export function classifyAcpPermissionRequest(
   policy: AcpGatePolicy,
   filesystem: FilesystemPermission | undefined,
   isOwnMcp: boolean,
+  ceiling?: NeutralPermissionMode,
 ): AcpGateVerdict {
   if (isOwnMcp) return { decision: 'allow' };
-  if (policy === 'allow-all') return { decision: 'allow' };
+  const effectivePolicy = enforceAcpGatePolicyCeiling(policy, ceiling);
+  if (effectivePolicy === 'allow-all' && (ceiling === undefined || ceiling === 'full-access')) {
+    return { decision: 'allow' };
+  }
 
   const isSafeReadKind = toolCall.kind === 'read' || toolCall.kind === 'search';
   const paths = extractCandidatePaths(toolCall);
@@ -568,7 +610,7 @@ export function classifyAcpPermissionRequest(
     }
   }
 
-  if (policy === 'human-gate') {
+  if (effectivePolicy === 'human-gate') {
     if (isSafeReadKind) {
       // Under `ask`, a `search` call with no verifiable local path (for example
       // a web search) escalates rather than bypassing the human gate.
@@ -753,8 +795,8 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
   const lintStep = (bag: Record<string, unknown>, step: string): LintFinding[] =>
     acpLintStep(config, bag, step);
 
-  function assertPreflight(permissions: StepPermissions): void {
-    const issues = preflight(permissions);
+  function assertPreflight(permissions: StepPermissions, ceiling?: NeutralPermissionMode): void {
+    const issues = acpPreflight(config, permissions, ceiling);
     if (issues.length > 0) {
       throw new Error(issues.map((i) => i.message).join('; '));
     }
@@ -839,7 +881,11 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
     const signal = args.streamRecoverySignal;
     signal?.throwIfAborted();
 
-    const gatePolicy = config.resolveGatePolicy(args.permissions);
+    const activeCeiling = resolvePermissionModeCeiling(args.permissions, args.permissionModeCeiling);
+    const gatePolicy = enforceAcpGatePolicyCeiling(
+      config.resolveGatePolicy(args.permissions),
+      activeCeiling,
+    );
     const sessionAbort = new AbortController();
     const seenToolCalls = new Map<string, AcpToolCallInfo>();
     let exited = false;
@@ -901,6 +947,7 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
             gatePolicy,
             args.permissions.filesystem,
             isOwnMcp,
+            activeCeiling,
           );
           if (verdict.decision === 'allow') {
             return pickPermissionResponse(options, true);
@@ -1160,12 +1207,15 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
     id: config.id,
     resumeTier: 'native-token',
     installed: (env = process.env) => findExecutableOnPath(config.resolveBin(env), env) !== undefined,
+    ...(config.effectivePermissionMode !== undefined
+      ? { effectivePermissionMode: (p: StepPermissions) => config.effectivePermissionMode!(p) }
+      : {}),
     preflight,
     lintStep,
     resumeCommand: (ref: HarnessSessionRef) => config.resumeCommand(ref),
 
     async start(args: StartArgs, onEvent: (e: AgentEvent) => void): Promise<HarnessSessionRef> {
-      assertPreflight(args.permissions);
+      assertPreflight(args.permissions, args.permissionModeCeiling);
       const allowedOwnTools = new Set(readOwnMcpTools(args.owenloopMcp.args));
       const mcpServers = buildAcpMcpServers(args.owenloopMcp, args.permissions.extensions);
 
@@ -1244,7 +1294,7 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
       args: DeliverArgs,
       onEvent: (e: AgentEvent) => void,
     ): Promise<void> {
-      assertPreflight(args.permissions);
+      assertPreflight(args.permissions, args.permissionModeCeiling);
       const allowedOwnTools = new Set(readOwnMcpTools(args.owenloopMcp.args));
       const mcpServers = buildAcpMcpServers(args.owenloopMcp, args.permissions.extensions);
 

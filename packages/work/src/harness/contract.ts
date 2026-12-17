@@ -138,6 +138,8 @@ export interface StepPermissions {
    * `NEUTRAL_PERMISSION_MODES`.
    */
   permissionMode?: string;
+  /** Optional host-imposed upper bound on effective permission mode (`ask` < `auto-safe` < `full-access`). */
+  permissionModeCeiling?: NeutralPermissionMode;
   /** Only ever a positive integer; anything else was dropped in normalization. */
   maxTurns?: number;
   model?: string;
@@ -338,6 +340,8 @@ export interface StartArgs {
   owenloopMcp: { command: string; args: string[] };
   /** Normalized from the step def by `normalizeStepPermissions`. */
   permissions: StepPermissions;
+  /** Optional host-imposed permission ceiling overriding/clamping the step's effective permission mode. */
+  permissionModeCeiling?: NeutralPermissionMode;
   /**
    * The human approval channel for escalated tool calls, when this deployment
    * has one. ABSENT means the adapter's existing refuse-and-route-to-`ask`
@@ -377,7 +381,7 @@ export interface StartArgs {
  * miss.
  */
 export type DeliverArgs = Pick<StartArgs, 'cwd' | 'owenloopMcp' | 'permissions'> &
-  Pick<StartArgs, 'model' | 'effort' | 'approvals' | 'recoveryPolicy' | 'streamRecoverySignal'>;
+  Pick<StartArgs, 'model' | 'effort' | 'permissionModeCeiling' | 'approvals' | 'recoveryPolicy' | 'streamRecoverySignal'>;
 
 /** The issuing provider confirmed this turn ended after its response stream dropped. */
 export class HarnessStreamDisconnectedError extends Error {
@@ -480,6 +484,13 @@ export interface HarnessAdapter {
    * every provider dispatch.
    */
   recoveryPolicy?(): HarnessRecoveryPolicy | undefined;
+  /**
+   * OPTIONAL — map a step's authored (neutral or adapter-native) or omitted
+   * permissionMode onto the neutral security ladder (`ask` < `auto-safe` <
+   * `full-access`). Returns `undefined` when the mode cannot be ranked safely
+   * (causing ceiling preflight to fail closed).
+   */
+  effectivePermissionMode?(permissions: StepPermissions): NeutralPermissionMode | undefined;
   /**
    * Mandatory permission preflight. Returns every restriction this adapter cannot
    * enforce exactly. The worker calls this before start or resume; a non-empty

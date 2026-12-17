@@ -122,6 +122,11 @@ export const ADMITTED_OWENLOOP_KEYS: ReadonlySet<string> = new Set([
   // (`readStoredCredential` → `configDir` → src/hub.ts), so a mount that does
   // not see this variable reads a different credential store than its shift.
   'OWENLOOP_CONFIG_DIR',
+  // `readHostPolicySnapshot` — src/host/snapshot.ts. Path to the sealed 0600
+  // per-shift host policy snapshot consumed by `hold --mcp` and managed child
+  // workers to enforce pinning, signer trust, auto-fetch gating, and ceilings.
+  // A filesystem path, not credential material.
+  'OWENLOOP_HOST_POLICY_SNAPSHOT',
 ]);
 
 /** The namespace this filter governs. Nothing outside it is ever touched. */
