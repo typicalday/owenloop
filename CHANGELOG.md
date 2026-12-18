@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.76](https://github.com/typicalday/owenloop/compare/v0.5.75...v0.5.76) (2026-12-18)
+
+
+### Bug Fixes
+
+* **shift,acp:** release unverified claims with cooldown, raise prompt timeout, fix DriftAlpha test cleanup ([#480](https://github.com/typicalday/owenloop/issues/480)) ([8d18b7a](https://github.com/typicalday/owenloop/commit/8d18b7aa49587278d61110d7948eef68af95c4c2))
+
 ## [0.5.75](https://github.com/typicalday/owenloop/compare/v0.5.74...v0.5.75) (2026-12-18)
 
 
