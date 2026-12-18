@@ -82,6 +82,8 @@ require stronger evidence under their own explicit policies.
 | `start <defName> [--provide name=json …] [--crew <name>] [--title <text>] [--modifier <name>] [--scope <label>] [--priority <low\|normal\|high>] [--hub <url>]` | start a published workflow on the bound hub with the human credential |
 | `pending-gates --hub <url>` | list human-input gates currently blocking hub-hosted workflows; there is no local-engine form |
 | `publish <source-dir> [--output <bundle.wnlp>] [--source <json>] [--unsigned] [--hub <url>]` | pack a canonical workflow bundle and publish a signed publication sidecar, with an optional signed origin sidecar, or an explicitly unsigned marker |
+| `approve-pr --repo <owner/repo> --pr <n> --base <sha> --head <sha> --tree <sha> --reason <text>… [--protected-path <path>…] [--workflow <wf>] [--output <file>] [--hub <origin>] [--gate <name>]` | sign a human PR approval (`owenloop-pr-approval.v1` DSSEv1) using the enrolled local human key; optionally write `--output` atomically or submit the raw envelope to a Hub `--gate` — see [`approve-pr` and `verify-pr-approval`](#approve-pr-and-verify-pr-approval--human-signed-pr-approvals) |
+| `verify-pr-approval <approval.dsse\|-> (--allowed-signers <file> \| --allowed-key <pubkey-path\|line>)… [--repo <owner/repo>] [--pr <n>] [--base <sha>] [--head <sha>] [--tree <sha>] [--workflow <wf>] [--protected-path <path>…]` | verify a signed PR approval against explicit allowed signer keys and optional PR expectations (never reads ambient `~/.owenloop/allowed_signers`) — see [`approve-pr` and `verify-pr-approval`](#approve-pr-and-verify-pr-approval--human-signed-pr-approvals) |
 | `logout [--hub <url>] [--as <slot>]` | delete the stored credential for a hub |
 | `agent new <name> [--crews <a,b>] [--scopes <a,b>] [--shift] [--hub <url>]` | mint a new Scoped Identity on the hub and store its token in slot `agent:<name>` — the token is never printed; `--shift` = `--scopes work,run` — see [Hub](#hub-login--connect--push--logout) |
 | `capability bind <capability> <crew> [--hub <url>]` | add a crew to a workflow capability on the hub org — a capability may route to many crews (admin; human credential) — see [Capability routes](#capability-routes) |
@@ -1154,6 +1156,70 @@ owenloop trust allow-signer --key <pubkey-path|line|-> --principal <name>
   refresh when `org-root.pub` is configured.
 - `trust allow-signer` safely appends and deduplicates a trusted publisher key
   in `~/.owenloop/allowed_signers` (`0600`).
+
+## `approve-pr` and `verify-pr-approval` — human-signed PR approvals
+
+Sign and verify cryptographically bound human pull-request approvals using the
+closed `owenloop-pr-approval.v1` DSSEv1 record (`application/vnd.owenloop.pr-approval.v1+json`).
+
+### `approve-pr`
+
+```text
+owenloop approve-pr \
+  --repo <owner/repo> --pr <n> \
+  --base <sha> --head <sha> --tree <sha> \
+  --reason <text> [--reason <text>...] \
+  [--protected-path <path>...] \
+  [--workflow <wf_...>] \
+  [--output <file>] \
+  [--hub <origin>] \
+  [--gate <name>]
+```
+
+- **Human-only fail-closed signing:** resolves an already-enrolled local `human`
+  Ed25519 key via read-only `PrincipalKeyManager.resolveRef(origin, 'human')`
+  and `inspect(ref)`. Never calls `ensure()` and never signs with an `agent` or
+  `machine` key. Any missing/invalid flag, missing option value, or missing
+  human key fails closed with zero disk or network side effects.
+- **Mode-aware hub resolution:**
+  - With `--gate <name>` (requires `--workflow <wf_...>`): resolves the hub via
+    `resolveStartHub` (blocking cross-hub mismatches against `.owenloop/hub.json`)
+    and requires a stored `human` credential (exit `3` when absent).
+  - Without `--gate` (offline): resolves the hub origin via `resolvePublishingHub`
+    so `--hub <origin>` can select the local human key offline.
+- **Self-verify before side effects:** after signing, `approve-pr` immediately
+  verifies the resulting DSSEv1 envelope against the signing human public key
+  and exact PR fields before writing `--output` atomically (symlink-refusing
+  `writeTrustFileAtomic`, mode `0644`) or submitting `POST /api/provide_input`
+  with `{ workflow, name: gate, value: envelope }` (the raw DSSEv1 envelope
+  object `{ payloadType, payload, signatures }`).
+- **Stdout JSON (`exit 0`):**
+  `{ ok: true, envelope, record, payloadDigest, attesterKeyId, approvedBy, output?, hub?, workflow?, provided? }`.
+
+### `verify-pr-approval`
+
+```text
+owenloop verify-pr-approval <approval.dsse|-> \
+  (--allowed-signers <file> | --allowed-key <pubkey-path|line>)... \
+  [--repo <owner/repo>] [--pr <n>] \
+  [--base <sha>] [--head <sha>] [--tree <sha>] \
+  [--workflow <wf_...>] \
+  [--protected-path <path>...]
+```
+
+- **Explicit trust roots only:** requires at least one `--allowed-signers <file>`
+  or `--allowed-key <pubkey-path|line>` option and **never** reads ambient
+  `~/.owenloop/allowed_signers`. Omitting both prints an `unverifiable` JSON
+  verdict and exits `1`.
+- **Verify-before-schema & exact PR binding:** reads the DSSEv1 envelope from a
+  regular file (refusing symlinks) or stdin (`-`), verifies the DSSEv1 signature
+  under `application/vnd.owenloop.pr-approval.v1+json` before parsing or
+  validating payload JSON, enforces `attesterKeyId === verified.keyid` and
+  canonical sorted unique `protectedPaths`, and checks every supplied PR
+  expectation flag.
+- **Stdout JSON and exit codes:**
+  - `exit 0`: `{ ok: true, kind: "verified", record, attesterKeyId, principal, payloadDigest }`
+  - `exit 1`: `{ ok: false, kind: "invalid" | "unverifiable", reason }` (or stderr error on malformed CLI usage)
 
 ## `add` — installing shared workflow defs from GitHub
 

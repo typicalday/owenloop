@@ -1,0 +1,240 @@
+{
+  "valid": {
+    "repository": "typicalday/owenloop",
+    "pullRequest": 42,
+    "baseSha": "0123456789abcdef0123456789abcdef01234567",
+    "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+    "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+    "protectedPaths": [".github/workflows/ci.yml", "src/crypto/dsse.ts"],
+    "reasons": ["Reviewed cryptographic boundary and CI permissions."],
+    "approvedBy": "usr_owner_1",
+    "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "approvedAt": 1785800000000,
+    "workflowId": "wf_0123456789abcdef01234567"
+  },
+  "additionalValid": [
+    {
+      "repository": "typicalday/owenloop.core-1",
+      "pullRequest": 1,
+      "baseSha": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "headSha": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      "treeSha": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+      "protectedPaths": [],
+      "reasons": ["Approved clean diff."],
+      "approvedBy": "owner@example.com",
+      "attesterKeyId": "SHA256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "approvedAt": 0
+    }
+  ],
+  "invalid": [
+    {
+      "name": "unexpected-property",
+      "value": {
+        "repository": "typicalday/owenloop",
+        "pullRequest": 42,
+        "baseSha": "0123456789abcdef0123456789abcdef01234567",
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+        "protectedPaths": [],
+        "reasons": ["Looks good."],
+        "approvedBy": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "approvedAt": 1785800000000,
+        "version": 1
+      },
+      "keyword": "additionalProperties"
+    },
+    {
+      "name": "missing-tree-sha",
+      "value": {
+        "repository": "typicalday/owenloop",
+        "pullRequest": 42,
+        "baseSha": "0123456789abcdef0123456789abcdef01234567",
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "protectedPaths": [],
+        "reasons": ["Looks good."],
+        "approvedBy": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "approvedAt": 1785800000000
+      },
+      "keyword": "required"
+    },
+    {
+      "name": "invalid-repository",
+      "value": {
+        "repository": "not-a-repo-slug",
+        "pullRequest": 42,
+        "baseSha": "0123456789abcdef0123456789abcdef01234567",
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+        "protectedPaths": [],
+        "reasons": ["Looks good."],
+        "approvedBy": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "approvedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "pull-request-zero",
+      "value": {
+        "repository": "typicalday/owenloop",
+        "pullRequest": 0,
+        "baseSha": "0123456789abcdef0123456789abcdef01234567",
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+        "protectedPaths": [],
+        "reasons": ["Looks good."],
+        "approvedBy": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "approvedAt": 1785800000000
+      },
+      "keyword": "minimum"
+    },
+    {
+      "name": "uppercase-head-sha",
+      "value": {
+        "repository": "typicalday/owenloop",
+        "pullRequest": 42,
+        "baseSha": "0123456789abcdef0123456789abcdef01234567",
+        "headSha": "FEDCBA9876543210FEDCBA9876543210FEDCBA98",
+        "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+        "protectedPaths": [],
+        "reasons": ["Looks good."],
+        "approvedBy": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "approvedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "short-base-sha",
+      "value": {
+        "repository": "typicalday/owenloop",
+        "pullRequest": 42,
+        "baseSha": "0123456789abcdef",
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+        "protectedPaths": [],
+        "reasons": ["Looks good."],
+        "approvedBy": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "approvedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "empty-reasons",
+      "value": {
+        "repository": "typicalday/owenloop",
+        "pullRequest": 42,
+        "baseSha": "0123456789abcdef0123456789abcdef01234567",
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+        "protectedPaths": [],
+        "reasons": [],
+        "approvedBy": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "approvedAt": 1785800000000
+      },
+      "keyword": "minItems"
+    },
+    {
+      "name": "blank-reason",
+      "value": {
+        "repository": "typicalday/owenloop",
+        "pullRequest": 42,
+        "baseSha": "0123456789abcdef0123456789abcdef01234567",
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+        "protectedPaths": [],
+        "reasons": ["   "],
+        "approvedBy": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "approvedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "blank-approved-by",
+      "value": {
+        "repository": "typicalday/owenloop",
+        "pullRequest": 42,
+        "baseSha": "0123456789abcdef0123456789abcdef01234567",
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+        "protectedPaths": [],
+        "reasons": ["Looks good."],
+        "approvedBy": "\t ",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "approvedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "duplicate-protected-paths",
+      "value": {
+        "repository": "typicalday/owenloop",
+        "pullRequest": 42,
+        "baseSha": "0123456789abcdef0123456789abcdef01234567",
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+        "protectedPaths": ["src/crypto/dsse.ts", "src/crypto/dsse.ts"],
+        "reasons": ["Looks good."],
+        "approvedBy": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "approvedAt": 1785800000000
+      },
+      "keyword": "uniqueItems"
+    },
+    {
+      "name": "bad-attester-key-id",
+      "value": {
+        "repository": "typicalday/owenloop",
+        "pullRequest": 42,
+        "baseSha": "0123456789abcdef0123456789abcdef01234567",
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+        "protectedPaths": [],
+        "reasons": ["Looks good."],
+        "approvedBy": "usr_owner_1",
+        "attesterKeyId": "not-a-key-id",
+        "approvedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "negative-approved-at",
+      "value": {
+        "repository": "typicalday/owenloop",
+        "pullRequest": 42,
+        "baseSha": "0123456789abcdef0123456789abcdef01234567",
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+        "protectedPaths": [],
+        "reasons": ["Looks good."],
+        "approvedBy": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "approvedAt": -1
+      },
+      "keyword": "minimum"
+    },
+    {
+      "name": "malformed-workflow-id",
+      "value": {
+        "repository": "typicalday/owenloop",
+        "pullRequest": 42,
+        "baseSha": "0123456789abcdef0123456789abcdef01234567",
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "treeSha": "abcdef0123456789abcdef0123456789abcdef01",
+        "protectedPaths": [],
+        "reasons": ["Looks good."],
+        "approvedBy": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "approvedAt": 1785800000000,
+        "workflowId": "wf_invalid"
+      },
+      "keyword": "pattern"
+    }
+  ]
+}

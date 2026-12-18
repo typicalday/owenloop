@@ -13,6 +13,7 @@ import {
   PAYLOAD_TYPE_ENROLLMENT_GRANT,
   PAYLOAD_TYPE_ORIGIN,
   PAYLOAD_TYPE_POLICY_FLOOR,
+  PAYLOAD_TYPE_PR_APPROVAL,
   PAYLOAD_TYPE_PUBLICATION,
   PAYLOAD_TYPE_REVOCATION,
   PAYLOAD_TYPE_SUBMISSION,
@@ -403,6 +404,35 @@ export const ORDER_REASON_FIELDS = {
   requested: 'optional',
 } as const satisfies FieldManifest<Order['owes'][number]['reasons'][number]>;
 
+/** A human-signed pull-request approval bound to an exact commit tree and protected paths. */
+export interface PrApprovalRecord {
+  repository: string;
+  pullRequest: number;
+  baseSha: string;
+  headSha: string;
+  treeSha: string;
+  protectedPaths: string[];
+  reasons: string[];
+  approvedBy: string;
+  attesterKeyId: string;
+  approvedAt: number;
+  workflowId?: string;
+}
+
+export const PR_APPROVAL_FIELDS = {
+  repository: 'required',
+  pullRequest: 'required',
+  baseSha: 'required',
+  headSha: 'required',
+  treeSha: 'required',
+  protectedPaths: 'required',
+  reasons: 'required',
+  approvedBy: 'required',
+  attesterKeyId: 'required',
+  approvedAt: 'required',
+  workflowId: 'optional',
+} as const satisfies FieldManifest<PrApprovalRecord>;
+
 /** Bind every record definition in this package to a frozen DSSE media type. */
 export const RECORD_PAYLOAD_TYPES = {
   enrollmentGrant: PAYLOAD_TYPE_ENROLLMENT_GRANT,
@@ -411,7 +441,8 @@ export const RECORD_PAYLOAD_TYPES = {
   policyFloor: PAYLOAD_TYPE_POLICY_FLOOR,
   origin: PAYLOAD_TYPE_ORIGIN,
   publication: PAYLOAD_TYPE_PUBLICATION,
+  prApproval: PAYLOAD_TYPE_PR_APPROVAL,
 } as const satisfies Record<
-  'enrollmentGrant' | 'revocation' | 'submission' | 'policyFloor' | 'origin' | 'publication',
+  'enrollmentGrant' | 'revocation' | 'submission' | 'policyFloor' | 'origin' | 'publication' | 'prApproval',
   DsseRecordPayloadType
 >;

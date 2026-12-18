@@ -415,8 +415,15 @@ storage](crypto.md) is the full reference):
 - `SshSigner` / `createSshSigner` (behind the format-neutral `Signer`
   interface) — SSHSIG signing/verification through stock `ssh-keygen -Y`.
 - `dsseSignEnvelope` / `dsseVerifyEnvelope` plus the record-class wrappers and
-  the six `PAYLOAD_TYPE_*` constants — DSSE envelopes with strict Base64 and
+  the seven `PAYLOAD_TYPE_*` constants — DSSE envelopes with strict Base64 and
   exact-byte payload return.
+- `buildPrApprovalRecord`, `normalizeProtectedPaths`, `validateProtectedPath`,
+  `signPrApprovalRecord`, `signPrApprovalWithHumanKey`, and `verifyPrApproval`
+  (plus `PR_APPROVAL_FIELDS`, `prApprovalSchema`, `PAYLOAD_TYPE_PR_APPROVAL`,
+  `dsseSignPrApproval`, `dsseVerifyPrApproval`, and `PrApprovalRecord` /
+  `PrApprovalVerdict` types) — construct, sign with an already-enrolled local
+  human Ed25519 key, and verify `owenloop-pr-approval.v1` DSSEv1 envelopes
+  against explicit allowed signer keys.
 - `canonicalValueBytes` / `valueDigestHex` — deterministic JSON value bytes and
   lowercase SHA-256 value digests for submission records. The canonicalizer
   rejects values that JSON transport cannot represent faithfully.
