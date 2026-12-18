@@ -27,7 +27,7 @@ import type { HostStatusResponse } from '../src/host/server.ts';
 import { deriveHostShiftId6 } from '../src/host/validator.ts';
 import type { DesiredShift, HostEnvelope, ObservedShiftReport } from '../src/hub/types.ts';
 import { requestShift, shiftSocketPath } from '../src/shift/client.ts';
-import type { ShiftStatus } from '../src/shift/protocol.ts';
+import { isShiftError, type ShiftStatus } from '../src/shift/protocol.ts';
 import { hostManagedShiftsRoot, hostShiftDir } from '../src/shift/state.ts';
 import { strippedOwenloopEnv } from './helpers/ambient-env.ts';
 
@@ -278,16 +278,34 @@ async function stopAllManagedChildShifts(execStateDir: string): Promise<void> {
     if (!entry.isDirectory()) continue;
     const sock = shiftSocketPath(join(hRoot, entry.name));
     if (!existsSync(sock)) continue;
+    const tokenPath = join(execStateDir, 'h-control', `${entry.name}.token`);
+    let controlToken: string | undefined;
     try {
-      const st = await requestShift(sock, { op: 'status' }, { timeoutMs: 1_000 });
-      await requestShift(sock, { op: 'end' }, { timeoutMs: 1_000 }).catch(() => undefined);
-      if ('pid' in st && typeof st.pid === 'number') {
-        await new Promise<void>((r) => setTimeout(r, 100));
+      const raw = readFileSync(tokenPath, 'utf8').trim();
+      if (raw.length > 0) controlToken = raw;
+    } catch {
+      // Unmanaged or token already removed.
+    }
+    try {
+      const endRes = await requestShift(
+        sock,
+        { op: 'end', ...(controlToken !== undefined ? { controlToken } : {}) },
+        { timeoutMs: 2_000 },
+      );
+      if (isShiftError(endRes)) {
+        // Shift rejected `end` (e.g. missing/mismatched control token); skip waiting for socket close.
+        continue;
+      }
+      // Wait for the managed child shift to close its socket and exit cleanly
+      // before `afterEach` removes the temp state directory.
+      const closeDeadline = Date.now() + 5_000;
+      while (Date.now() < closeDeadline) {
         try {
-          process.kill(st.pid, 'SIGKILL');
+          await requestShift(sock, { op: 'status' }, { timeoutMs: 250 });
         } catch {
-          // Already exited.
+          break;
         }
+        await new Promise<void>((r) => setTimeout(r, 25));
       }
     } catch {
       // Already dead.
@@ -761,7 +779,23 @@ test('host-e2e: supervisor restart applies revoked digest and tightened policy a
 
     sup3.child.kill('SIGTERM');
     assert.equal((await sup3.done).code, 0, sup3.stderr());
+
+    // Stop the surviving managed child shift explicitly and confirm its socket closes.
+    await stopAllManagedChildShifts(stateBase);
+    await waitFor(
+      async () => {
+        try {
+          await requestShift(childSock, { op: 'status' }, { timeoutMs: 300 });
+          return undefined;
+        } catch {
+          return true;
+        }
+      },
+      5_000,
+      'DriftAlpha child shift shut down cleanly',
+    );
   } finally {
+    await stopAllManagedChildShifts(stateBase);
     await hub.close();
   }
 });

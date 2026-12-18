@@ -5,16 +5,22 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import {
+  ACP_PROMPT_TIMEOUT_ENV,
   acpLintStep,
   acpPreflight,
   buildAcpMcpServers,
   classifyAcpPermissionRequest,
+  DEFAULT_ACP_PROMPT_TIMEOUT_MS,
   mapAcpNotification,
+  MAX_ACP_PROMPT_TIMEOUT_MS,
   mergeAcpToolCall,
+  MIN_ACP_PROMPT_TIMEOUT_MS,
   parseAcpPermissionParams,
   pickPermissionResponse,
   readOwnMcpTools,
+  resolveAcpPromptTimeoutMs,
 } from '../src/harness/acp-transport.ts';
+import { filterOwenloopEnv } from '../src/harness/child-env.ts';
 import {
   antigravityAdapter,
   isAntigravityOwnMcpToolCall,
@@ -1458,6 +1464,80 @@ test('ACP adapters propagate StartArgs.permissionModeCeiling to preflight, resol
       else process.env['OWENLOOP_ANTIGRAVITY_BIN'] = prevAgy;
       if (prevOc === undefined) delete process.env['OWENLOOP_OPENCODE_BIN'];
       else process.env['OWENLOOP_OPENCODE_BIN'] = prevOc;
+    }
+  });
+});
+
+test('resolveAcpPromptTimeoutMs defaults to 90m, honors valid OWENLOOP_PROMPT_TIMEOUT_MS, and rejects malformed/out-of-range values', () => {
+  assert.equal(DEFAULT_ACP_PROMPT_TIMEOUT_MS, 5_400_000);
+  assert.equal(resolveAcpPromptTimeoutMs({}), 5_400_000);
+  assert.equal(resolveAcpPromptTimeoutMs({}, 4_200_000), 4_200_000);
+  assert.equal(
+    resolveAcpPromptTimeoutMs({ [ACP_PROMPT_TIMEOUT_ENV]: '7200000' }, 4_200_000),
+    7_200_000,
+  );
+  assert.equal(
+    resolveAcpPromptTimeoutMs({ [ACP_PROMPT_TIMEOUT_ENV]: String(MIN_ACP_PROMPT_TIMEOUT_MS) }),
+    MIN_ACP_PROMPT_TIMEOUT_MS,
+  );
+  assert.equal(
+    resolveAcpPromptTimeoutMs({ [ACP_PROMPT_TIMEOUT_ENV]: String(MAX_ACP_PROMPT_TIMEOUT_MS) }),
+    MAX_ACP_PROMPT_TIMEOUT_MS,
+  );
+
+  // Invalid / out-of-range values fall back safely (never 0, negative, NaN, or 32-bit timer overflow).
+  for (const bad of ['', '   ', 'abc', '0', '-1000', '999', '1.5', '0x1000', '1e6', String(MAX_ACP_PROMPT_TIMEOUT_MS + 1), '999999999999']) {
+    assert.equal(
+      resolveAcpPromptTimeoutMs({ [ACP_PROMPT_TIMEOUT_ENV]: bad }, 4_500_000),
+      4_500_000,
+      `expected fallback for invalid env value ${JSON.stringify(bad)}`,
+    );
+    assert.equal(
+      resolveAcpPromptTimeoutMs({ [ACP_PROMPT_TIMEOUT_ENV]: bad }),
+      DEFAULT_ACP_PROMPT_TIMEOUT_MS,
+    );
+  }
+
+  // OWENLOOP_PROMPT_TIMEOUT_MS is host-side only and must never leak into spawned harness children.
+  const filtered = filterOwenloopEnv({ [ACP_PROMPT_TIMEOUT_ENV]: '7200000', PATH: '/usr/bin' });
+  assert.equal(filtered[ACP_PROMPT_TIMEOUT_ENV], undefined);
+  assert.equal(filtered['PATH'], '/usr/bin');
+});
+
+test('OWENLOOP_PROMPT_TIMEOUT_MS bounds session/prompt wall-clock timeout independently of idle watchdog', async () => {
+  await withTempDir(async (dir) => {
+    const prevBin = process.env['OWENLOOP_ANTIGRAVITY_BIN'];
+    const prevIdle = process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'];
+    const prevPrompt = process.env[ACP_PROMPT_TIMEOUT_ENV];
+    try {
+      process.env['OWENLOOP_ANTIGRAVITY_BIN'] = makeFakeAcpBinary(dir, join(dir, 'prompt-timeout.log'), 'slow-prompt');
+      // Idle watchdog is much longer than prompt timeout so prompt timeout fires first.
+      process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'] = '10000';
+      process.env[ACP_PROMPT_TIMEOUT_ENV] = '1000';
+      const events: AgentEvent[] = [];
+      const startedAt = Date.now();
+      await assert.rejects(
+        () => antigravityAdapter.start(
+          {
+            cwd: dir,
+            brief: 'slow turn',
+            owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+            permissions: normalizeStepPermissions({ permissionMode: 'full-access' }),
+          },
+          (e) => events.push(e),
+        ),
+        (err) => err instanceof Error && /request 'session\/prompt' timed out after \d+ms/u.test(err.message) && !(err instanceof HarnessIdleTimeoutError),
+      );
+      const elapsedMs = Date.now() - startedAt;
+      assert.ok(elapsedMs >= 900 && elapsedMs < 8_000, `expected prompt timeout around 1000ms, got ${elapsedMs}ms`);
+      assert.ok(events.some((e) => e.kind === 'exited' && typeof e.error === 'string' && /timed out after \d+ms/u.test(e.error)));
+    } finally {
+      if (prevBin === undefined) delete process.env['OWENLOOP_ANTIGRAVITY_BIN'];
+      else process.env['OWENLOOP_ANTIGRAVITY_BIN'] = prevBin;
+      if (prevIdle === undefined) delete process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'];
+      else process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'] = prevIdle;
+      if (prevPrompt === undefined) delete process.env[ACP_PROMPT_TIMEOUT_ENV];
+      else process.env[ACP_PROMPT_TIMEOUT_ENV] = prevPrompt;
     }
   });
 });

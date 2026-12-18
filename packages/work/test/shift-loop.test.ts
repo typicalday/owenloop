@@ -11,8 +11,12 @@ import { afterEach, beforeEach, test } from 'node:test';
 import {
   createShiftLoop,
   HUB_PICKUP_WINDOW_MS,
+  INCOMPAT_COOLDOWN_BASE_MS,
+  INCOMPAT_COOLDOWN_MAX_MS,
   MAX_PENDING_CANDIDATE_AGE_MS,
   MAX_RELEASE_REASON_POINTS,
+  REFUSAL_COOLDOWN_BASE_MS,
+  REFUSAL_COOLDOWN_MAX_MS,
   STEP_BRAKE_BREAKER_COOLDOWN_MS,
   STEP_BRAKE_BREAKER_THRESHOLD,
   STEP_BRAKE_DECAY_MS,
@@ -1289,7 +1293,7 @@ test('modern command dispatches when its exact resolver recovers the missing bun
   assert.deepEqual(spawns.map((spawned) => spawned.run), ['run_recovered_digest']);
 });
 
-test('modern command verification recovery failure drops the claim without spawning or releasing it', async () => {
+test('modern command verification recovery failure immediately releases the claim and records order-dropped', async () => {
   const order = modernWo('run_verification_failed', 'cmd', 'command', 'sha256:untrusted');
   const { hub, calls } = mockHub({ wake: [{ changed: true, cursor: 1 }], perWf: { wf1: { def: 'demo', orders: [order] } } });
   const { spawner, spawns } = fakeSpawner();
@@ -1303,7 +1307,9 @@ test('modern command verification recovery failure drops the claim without spawn
   })).run();
 
   assert.equal(spawns.length, 0);
-  assert.equal(count(calls, 'release'), 0, 'verification failures remain available for manual pickup');
+  const releases = calls.filter((c) => c.verb === 'release');
+  assert.equal(releases.length, 1, 'verification failure must release immediately instead of holding the 120s pickup window');
+  assert.match(String((releases[0]!.arg as { reason?: string }).reason ?? ''), /^verification-failed:.*signature is invalid/u);
   assert.equal(
     events.some((event) =>
       event.type === 'order-dropped' &&
@@ -4947,4 +4953,367 @@ test('shift loop honors drain, reconfigure, and refreshRostersOnWake on wake cur
   assert.deepEqual(loop.getShift().serveCrews, ['crew-x']);
   await loop.iterate();
   assert.equal(syncCalls, 2);
+});
+
+test('runtime-incompatible bundle immediately releases with incompatible-engine-version, warns once, skips during finite cooldown, and never wakes on idle hub', async () => {
+  const incompatDigest = 'sha256:requires-0-5-74';
+  const compatDigest = 'sha256:compatible-0-5-72';
+  const orderIncompat1 = modernWo('run_incompat_1', 'check', 'command', incompatDigest);
+  const orderIncompat2 = modernWo('run_incompat_2', 'check', 'command', incompatDigest);
+  const orderCompat = modernWo('run_compat', 'check', 'command', compatDigest);
+
+  let monotonic = 1_000;
+  const errs: string[] = [];
+  const events: Array<{ type: string; reason?: string; run?: string; workflow?: string; message?: string }> = [];
+  let resolveCalls = 0;
+
+  const { hub, calls } = mockHub({
+    wake: [
+      { changed: true, cursor: 1 },
+      { changed: true, cursor: 2 },
+      { changed: false, cursor: 2 },
+      { changed: true, cursor: 3 },
+      { changed: true, cursor: 4 },
+    ],
+    inbox: ['wf_incompat', 'wf_compat'],
+    perWf: {
+      wf_incompat: { def: 'new-def', orders: [orderIncompat1] },
+      wf_compat: { def: 'ok-def', orders: [orderCompat] },
+      wf_incompat_second: { def: 'new-def', orders: [orderIncompat2] },
+    },
+  });
+  const { spawner, spawns } = fakeSpawner();
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    monotonicNow: () => monotonic,
+    err: (line) => errs.push(line),
+    onEvent: (event) => events.push(event),
+    resolveOrderStep: async (order) => {
+      resolveCalls++;
+      if (order.defDigest === incompatDigest) {
+        const err = new Error(
+          'bundle.yaml.runtime: incompatible with this Owenloop runtime: bundle requires Owenloop >= 0.5.74, but the running version is 0.5.72; install or upgrade Owenloop and retry',
+        );
+        (err as Error & { code?: string }).code = 'RUNTIME_INCOMPATIBLE';
+        throw err;
+      }
+      return { name: order.step, executor: 'command' };
+    },
+  }));
+
+  // Tick 1: wf_incompat hits RUNTIME_INCOMPATIBLE -> released immediately, one-time upgrade warning emitted; wf_compat dispatches.
+  await loop.iterate();
+  assert.deepEqual(spawns.map((s) => s.run), ['run_compat']);
+  assert.equal(resolveCalls, 2);
+
+  const releases1 = calls.filter((c) => c.verb === 'release');
+  assert.equal(releases1.length, 1);
+  assert.equal((releases1[0]!.arg as { workflow: string; run: string; reason?: string }).workflow, 'wf_incompat');
+  assert.equal((releases1[0]!.arg as { workflow: string; run: string; reason?: string }).run, 'run_incompat_1');
+  assert.match(
+    String((releases1[0]!.arg as { reason?: string }).reason ?? ''),
+    /^verification-failed: incompatible-engine-version:.*bundle requires Owenloop >= 0\.5\.74/u,
+  );
+  assert.equal(
+    errs.filter((line) => line.includes('upgrade and restart this shift')).length,
+    1,
+    'one-time operator upgrade/restart warning should be emitted',
+  );
+
+  // Verify whats_next request shape contains only sanctioned fields (no unknown Hub properties).
+  const whatsNextCalls = calls.filter((c) => c.verb === 'whats_next');
+  assert.ok(whatsNextCalls.length >= 2);
+  for (const wn of whatsNextCalls) {
+    const keys = Object.keys(wn.arg as Record<string, unknown>);
+    for (const k of keys) {
+      assert.ok(
+        ['workflow', 'serve_crews', 'serve_capabilities', 'serve_commands'].includes(k),
+        `unexpected whats_next key: ${k}`,
+      );
+    }
+  }
+
+  // Tick 2 (within INCOMPAT_COOLDOWN_BASE_MS, even with cursor bump): wf_incompat is skipped without re-claiming.
+  monotonic += INCOMPAT_COOLDOWN_BASE_MS / 2;
+  const targetedBefore = calls.filter(
+    (c) => c.verb === 'whats_next' && (c.arg as { workflow?: string }).workflow === 'wf_incompat',
+  ).length;
+  assert.equal(targetedBefore, 1);
+
+  await loop.iterate();
+  const targetedAfter = calls.filter(
+    (c) => c.verb === 'whats_next' && (c.arg as { workflow?: string }).workflow === 'wf_incompat',
+  ).length;
+  assert.equal(targetedAfter, 1, 'runtime-incompatible workflow must not be re-claimed during its cooldown');
+  assert.equal(calls.filter((c) => c.verb === 'release').length, 1);
+
+  // Tick 3 (1 hour later, Hub cursor UNCHANGED): runtime-incompatible cooldowns NEVER trigger idle wakeups.
+  monotonic += 3_600_000;
+  const whatsNextBeforeIdle = calls.filter((c) => c.verb === 'whats_next').length;
+  await loop.iterate();
+  assert.equal(
+    calls.filter((c) => c.verb === 'whats_next').length,
+    whatsNextBeforeIdle,
+    'idle hub (changed: false) must cause zero wakeups or claim/release churn for runtime-incompatible workflows',
+  );
+
+  // Tick 4 (cursor changed after cooldown elapsed + a second workflow sharing the SAME incompatible defDigest):
+  // both hit incompatibleDigests in O(1) with ZERO resolveOrderStep I/O, release immediately, and emit NO duplicate warning.
+  const origWhatsNext = hub.whatsNext;
+  hub.whatsNext = async (req, signal) => {
+    if (req.workflow === undefined) {
+      return {
+        text: '',
+        instances: [
+          { workflow: 'wf_incompat', def: 'new-def', done: false, eligible: 1, blocked: 0, owedSeededInputs: [] },
+          { workflow: 'wf_incompat_second', def: 'new-def', done: false, eligible: 1, blocked: 0, owedSeededInputs: [] },
+        ],
+      };
+    }
+    return origWhatsNext(req, signal);
+  };
+  const resolveCallsBeforeProbe = resolveCalls;
+  await loop.iterate();
+  assert.equal(
+    resolveCalls,
+    resolveCallsBeforeProbe,
+    'cached incompatible digest must release immediately without re-running resolveOrderStep',
+  );
+  assert.equal(calls.filter((c) => c.verb === 'release').length, 3);
+  assert.equal(
+    errs.filter((line) => line.includes('upgrade and restart this shift')).length,
+    1,
+    'one-time upgrade warning must not spam for the same digest',
+  );
+
+  // Tick 5 (within cooldown): wf_incompat_second is now cooled down too — zero additional targeted polls.
+  const secondTargetedBefore = calls.filter(
+    (c) => c.verb === 'whats_next' && (c.arg as { workflow?: string }).workflow === 'wf_incompat_second',
+  ).length;
+  assert.equal(secondTargetedBefore, 1);
+  monotonic += INCOMPAT_COOLDOWN_BASE_MS / 2;
+  await loop.iterate();
+  const secondTargetedAfter = calls.filter(
+    (c) => c.verb === 'whats_next' && (c.arg as { workflow?: string }).workflow === 'wf_incompat_second',
+  ).length;
+  assert.equal(secondTargetedAfter, secondTargetedBefore);
+  assert.equal(INCOMPAT_COOLDOWN_MAX_MS, 600_000);
+});
+
+test('multi-digest workflow recovers after an incompatible calls: step advances to a compatible digest', async () => {
+  const incompatDigest = 'sha256:child-requires-0-5-74';
+  const compatDigest = 'sha256:parent-compatible-0-5-72';
+  const orderIncompat = modernWo('run_child_incompat', 'child-check', 'command', incompatDigest);
+  const orderCompat = modernWo('run_parent_compat', 'parent-step', 'command', compatDigest);
+
+  let monotonic = 5_000;
+  let currentOrder = orderIncompat;
+  let resolveCalls = 0;
+
+  const { hub, calls } = mockHub({
+    wake: [
+      { changed: true, cursor: 1 },
+      { changed: true, cursor: 2 },
+      { changed: false, cursor: 2 },
+      { changed: true, cursor: 3 },
+    ],
+    perWf: { wf_multi: { def: 'parent-def', orders: [] } },
+  });
+  const baseWhatsNext = hub.whatsNext;
+  hub.whatsNext = async (req, signal) => {
+    if (req.workflow === 'wf_multi') {
+      calls.push({ verb: 'whats_next', arg: req });
+      return { text: '', workflow: 'wf_multi', def: 'parent-def', orders: [currentOrder] };
+    }
+    return baseWhatsNext(req, signal);
+  };
+  const { spawner, spawns } = fakeSpawner();
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    workflow: 'wf_multi',
+    monotonicNow: () => monotonic,
+    resolveOrderStep: async (order) => {
+      resolveCalls++;
+      if (order.defDigest === incompatDigest) {
+        const err = new Error('bundle.yaml.runtime: incompatible with this Owenloop runtime: bundle requires Owenloop >= 0.5.74');
+        (err as Error & { code?: string }).code = 'RUNTIME_INCOMPATIBLE';
+        throw err;
+      }
+      return { name: order.step, executor: 'command' };
+    },
+  }));
+
+  // Tick 1: incompatible child step -> immediately released + finite cooldown armed.
+  await loop.iterate();
+  assert.equal(spawns.length, 0);
+  assert.equal(calls.filter((c) => c.verb === 'release').length, 1);
+  assert.equal(resolveCalls, 1);
+
+  // Tick 2 (within cooldown, cursor changed): skipped without claiming.
+  monotonic += INCOMPAT_COOLDOWN_BASE_MS / 2;
+  await loop.iterate();
+  assert.equal(calls.filter((c) => c.verb === 'whats_next').length, 1);
+
+  // Tick 3 (cooldown elapsed, but Hub cursor UNCHANGED): zero idle wakeup/churn.
+  monotonic += INCOMPAT_COOLDOWN_BASE_MS;
+  await loop.iterate();
+  assert.equal(calls.filter((c) => c.verb === 'whats_next').length, 1);
+
+  // Tick 4 (upgraded sibling finished the incompatible child frame; workflow advances to compatible parent step and cursor moves):
+  // shift probes wf_multi and dispatches the compatible step without restarting!
+  currentOrder = orderCompat;
+  await loop.iterate();
+  assert.equal(calls.filter((c) => c.verb === 'whats_next').length, 2);
+  assert.deepEqual(spawns.map((s) => s.run), ['run_parent_compat']);
+});
+
+test('live exec and agent-run reoffers are never released by enforceCrews, resolveOrderStep throw, or metadata-unavailable', async () => {
+  // Seed one live exec child and one live agent-run child in stateDir.
+  writeChildRecord(stateDir, {
+    workflow: 'wf_live',
+    run: 'run_live_exec',
+    step: 'cmd',
+    kind: 'exec',
+    pid: 42421,
+    spawnedAt: 1_000,
+  });
+  writeChildRecord(stateDir, {
+    workflow: 'wf_live',
+    run: 'run_live_agent',
+    step: 'builder',
+    kind: 'agent-run',
+    pid: 42422,
+    spawnedAt: 1_000,
+  });
+
+  const liveExecReoffer: WorkOrder = {
+    ...modernWo('run_live_exec', 'cmd', 'command', 'sha256:cmd-digest'),
+    crews: ['other-crew'],
+  };
+  const liveAgentReoffer: WorkOrder = {
+    ...modernWo('run_live_agent', 'builder', 'agent', 'sha256:agent-digest'),
+    crews: ['other-crew'],
+  };
+  const nonLiveDenied: WorkOrder = {
+    ...modernWo('run_new_denied', 'builder', 'agent', 'sha256:agent-digest'),
+    crews: ['other-crew'],
+  };
+
+  // Case 1: enforceCrews refuses non-live order, but NEVER releases live exec or agent-run reoffers.
+  {
+    const { hub, calls } = mockHub({
+      wake: [{ changed: true, cursor: 1 }],
+      perWf: { wf_live: { def: 'demo', orders: [liveExecReoffer, liveAgentReoffer, nonLiveDenied] } },
+    });
+    const { spawner, spawns } = fakeSpawner();
+    const events: Array<{ type: string; run?: string; reason?: string }> = [];
+    let resolveCalls = 0;
+
+    await createShiftLoop(baseOpts(hub, spawner, {
+      once: true,
+      workflow: 'wf_live',
+      serveCrews: ['my-crew'],
+      enforceCrews: true,
+      isAlive: () => true,
+      onEvent: (event) => events.push(event),
+      resolveOrderStep: async () => {
+        resolveCalls++;
+        throw new Error('should never run for live reoffer');
+      },
+    })).run();
+
+    assert.equal(spawns.length, 0);
+    assert.equal(resolveCalls, 0);
+    const releases = calls.filter((c) => c.verb === 'release').map((c) => (c.arg as { run: string }).run);
+    assert.deepEqual(releases, ['run_new_denied']);
+    assert.equal(events.some((e) => e.type === 'order-dropped' && e.run === 'run_live_exec'), false);
+    assert.equal(events.some((e) => e.type === 'order-dropped' && e.run === 'run_live_agent'), false);
+  }
+
+  // Case 2: command reoffer for live exec skips resolveOrderStep entirely (neither throw nor undefined can release it).
+  for (const mode of ['throw', 'undefined'] as const) {
+    const { hub, calls } = mockHub({
+      wake: [{ changed: true, cursor: 1 }],
+      perWf: {
+        wf_live: {
+          def: 'demo',
+          orders: [modernWo('run_live_exec', 'cmd', 'command', 'sha256:cmd-digest')],
+        },
+      },
+    });
+    const { spawner, spawns } = fakeSpawner();
+    let resolveCalls = 0;
+
+    await createShiftLoop(baseOpts(hub, spawner, {
+      once: true,
+      workflow: 'wf_live',
+      isAlive: () => true,
+      resolveOrderStep: async () => {
+        resolveCalls++;
+        if (mode === 'throw') throw new Error('verification boom');
+        return undefined;
+      },
+    })).run();
+
+    assert.equal(spawns.length, 0);
+    assert.equal(resolveCalls, 0, `resolveOrderStep must not run on live reoffer (${mode})`);
+    assert.equal(calls.filter((c) => c.verb === 'release').length, 0, `live exec reoffer must never be released (${mode})`);
+  }
+});
+
+test('metadata-unavailable and transient verification-failed release immediately and respect bounded exponential cooldown', async () => {
+  const orderMissing = modernWo('run_meta_missing', 'cmd', 'command', 'sha256:missing-bundle');
+  let monotonic = 10_000;
+  let available = false;
+
+  const { hub, calls } = mockHub({
+    wake: [
+      { changed: true, cursor: 1 },
+      { changed: true, cursor: 2 },
+      { changed: false, cursor: 2 },
+      { changed: true, cursor: 3 },
+      { changed: false, cursor: 3 },
+      { changed: false, cursor: 3 },
+    ],
+    perWf: { wf1: { def: 'demo', orders: [orderMissing] } },
+  });
+  const { spawner, spawns } = fakeSpawner();
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    workflow: 'wf1',
+    monotonicNow: () => monotonic,
+    resolveOrderStep: async () => (available ? { name: 'cmd', executor: 'command' } : undefined),
+  }));
+
+  // Tick 1: metadata-unavailable -> immediate release + 60s cooldown (streak 1).
+  await loop.iterate();
+  assert.equal(spawns.length, 0);
+  assert.equal(calls.filter((c) => c.verb === 'release').length, 1);
+  assert.match(
+    String((calls.filter((c) => c.verb === 'release')[0]!.arg as { reason?: string }).reason ?? ''),
+    /^metadata-unavailable:/u,
+  );
+  assert.equal(calls.filter((c) => c.verb === 'whats_next').length, 1);
+
+  // Tick 2 (30s later, cursor changed): still within 60s cooldown -> skipped without claiming.
+  monotonic += REFUSAL_COOLDOWN_BASE_MS / 2;
+  await loop.iterate();
+  assert.equal(calls.filter((c) => c.verb === 'whats_next').length, 1, 'must not re-claim while refusal cooldown is active');
+  assert.equal(calls.filter((c) => c.verb === 'release').length, 1);
+
+  // Tick 3 (at 60s, cursor UNCHANGED): refusalCooldownDue wakes sweep -> retries, still unavailable -> releases + arms 120s cooldown (streak 2).
+  monotonic += REFUSAL_COOLDOWN_BASE_MS / 2;
+  await loop.iterate();
+  assert.equal(calls.filter((c) => c.verb === 'whats_next').length, 2);
+  assert.equal(calls.filter((c) => c.verb === 'release').length, 2);
+
+  // Tick 4 (90s later, cursor changed): still within 120s streak-2 cooldown -> skipped!
+  monotonic += 90_000;
+  await loop.iterate();
+  assert.equal(calls.filter((c) => c.verb === 'whats_next').length, 2, 'streak-2 backoff must be 120s');
+
+  // Tick 5 (at +120s from streak 2, bundle now available): retries and dispatches cleanly!
+  monotonic += 30_000;
+  available = true;
+  await loop.iterate();
+  assert.equal(calls.filter((c) => c.verb === 'whats_next').length, 3);
+  assert.deepEqual(spawns.map((s) => s.run), ['run_meta_missing']);
+  assert.equal(REFUSAL_COOLDOWN_MAX_MS, 300_000);
 });
