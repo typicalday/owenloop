@@ -176,3 +176,78 @@ test('buildTrace: modifier-scoped judges appear only when their active deep runs
   );
   store.close();
 });
+
+test('buildTrace attaches stepTitle/stepDescription for titled steps and synthesized judges and omits absent keys', () => {
+  const titledDef = buildDef({
+    name: 'titled-trace',
+    inputs: [{ name: 'proposal', seedOwed: true }],
+    steps: [
+      {
+        name: 'planner',
+        title: 'Plan Work',
+        description: 'Creates the implementation plan.',
+        consumes: ['proposal'],
+        produces: [{
+          name: 'plan',
+          judges: [
+            {
+              name: 'quality',
+              title: 'Quality Gate',
+              description: 'Verifies plan readiness.',
+              body: 'Check plan.',
+            },
+            {
+              name: 'quick',
+              body: 'Quick check.',
+            },
+          ],
+        }],
+      },
+      {
+        name: 'builder',
+        consumes: ['plan'],
+        produces: ['pr'],
+      },
+    ],
+  });
+
+  const store = new Store(':memory:');
+  const engine = new Engine(store, () => titledDef);
+  const wf = engine.createInstance(titledDef.name, { provide: { proposal: { text: 'ship it' } } });
+
+  const planOrder = engine.tick(wf).orders[0]!;
+  engine.green(wf, planOrder.run, 'plan', { plan: 'v1' });
+  engine.close(wf, planOrder.run, 'ok');
+
+  const judgeOrders = engine.tick(wf).orders;
+  assert.equal(judgeOrders.length, 2);
+  for (const order of judgeOrders) {
+    engine.green(wf, order.run, 'plan', { ok: true });
+    engine.close(wf, order.run, 'ok');
+  }
+
+  const builderOrder = engine.tick(wf).orders[0]!;
+  engine.green(wf, builderOrder.run, 'pr', { pr: '#1' });
+  engine.close(wf, builderOrder.run, 'ok');
+
+  const trace = buildTrace(titledDef, store.listArtifacts(wf), store.listRuns(wf));
+  const byStep = new Map(trace.timeline.map((e) => [e.step, e]));
+
+  const plannerEv = byStep.get('planner')!;
+  assert.equal(plannerEv.stepTitle, 'Plan Work');
+  assert.equal(plannerEv.stepDescription, 'Creates the implementation plan.');
+
+  const qualityEv = byStep.get('planner.plan.judges.quality')!;
+  assert.equal(qualityEv.stepTitle, 'Quality Gate');
+  assert.equal(qualityEv.stepDescription, 'Verifies plan readiness.');
+
+  const quickEv = byStep.get('planner.plan.judges.quick')!;
+  assert.equal(Object.hasOwn(quickEv, 'stepTitle'), false);
+  assert.equal(Object.hasOwn(quickEv, 'stepDescription'), false);
+
+  const builderEv = byStep.get('builder')!;
+  assert.equal(Object.hasOwn(builderEv, 'stepTitle'), false);
+  assert.equal(Object.hasOwn(builderEv, 'stepDescription'), false);
+
+  store.close();
+});

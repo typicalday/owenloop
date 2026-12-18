@@ -35,7 +35,7 @@ import { parseWorkflowCoordinate } from './store/types.ts';
 import { validInvocationCall } from './invocation.ts';
 import type { InterfaceCall } from './types.ts';
 import { isCallStep } from './types.ts';
-import type { Acceptance, ConsumePattern, EffectDef, EscalationDef, FiringTrigger, GroupDef, InputDef, InvariantDef, InvariantPredicate, JsonSchema, OnCancelDef, StepDef, ProducePattern, WorkflowDef, WorkflowInterfaceClaim } from './types.ts';
+import type { Acceptance, ConsumePattern, EffectDef, EscalationDef, FiringTrigger, GroupDef, InputDef, InvariantDef, InvariantPredicate, JsonSchema, JudgeDef, OnCancelDef, StepDef, ProducePattern, WorkflowDef, WorkflowInterfaceClaim } from './types.ts';
 
 // ---- raw (pre-validation) YAML shapes ---------------------------------------
 
@@ -79,6 +79,8 @@ const RAW_GROUP_KEYS = ['group', 'mode', 'of'] as const;
 /** A single raw `judges:` list entry on a produce. */
 interface RawJudge {
   name?: unknown;
+  title?: unknown;
+  description?: unknown;
   body?: unknown;
   bodyFile?: unknown;
   model?: unknown;
@@ -93,10 +95,12 @@ interface RawJudge {
   capabilities?: unknown;
   modifiers?: unknown;
 }
-const RAW_JUDGE_KEYS = ['name', 'body', 'bodyFile', 'model', 'inputs', 'cadence', 'maxRunsPerDay', 'executor', 'command', 'spec', 'workdir', 'workdirFrom', 'capabilities', 'modifiers'] as const;
+const RAW_JUDGE_KEYS = ['name', 'title', 'description', 'body', 'bodyFile', 'model', 'inputs', 'cadence', 'maxRunsPerDay', 'executor', 'command', 'spec', 'workdir', 'workdirFrom', 'capabilities', 'modifiers'] as const;
 
 interface RawStep {
   name?: unknown;
+  title?: unknown;
+  description?: unknown;
   consumes?: unknown;
   produces?: unknown;
   generates?: unknown;
@@ -140,7 +144,7 @@ interface RawStep {
 }
 /** Keys valid on a normal (non-calls:, non-include:) step entry. */
 const RAW_STEP_KEYS = [
-  'name', 'consumes', 'produces', 'generates', 'invalidates', 'cadence',
+  'name', 'title', 'description', 'consumes', 'produces', 'generates', 'invalidates', 'cadence',
   'maxRunsPerDay', 'parallel', 'maxAttempts', 'maxSchemaFailures', 'model',
   'workdir', 'workdirFrom', 'terminal', 'effect', 'on', 'idleAfter', 'body', 'bodyFile',
   'calls', 'callsInterface', 'reapTtl', 'capabilities', 'maxLease', 'x', 'executor', 'command', 'spec',
@@ -150,6 +154,8 @@ const RAW_STEP_KEYS = [
 /** Duck-typed sniffer for a raw calls: directive (Mode 2). */
 interface RawCalls {
   name?: unknown;
+  title?: unknown;
+  description?: unknown;
   calls?: unknown;
   callsInterface?: unknown;
   inputs?: unknown;
@@ -157,7 +163,7 @@ interface RawCalls {
 }
 /** Keys valid on a calls: step entry — a DIFFERENT (smaller) shape than RawStep;
  *  the `calls:` key is what routes an entry here instead of RAW_STEP_KEYS. */
-const RAW_CALLS_KEYS = ['name', 'calls', 'callsInterface', 'inputs', 'produces'] as const;
+const RAW_CALLS_KEYS = ['name', 'title', 'description', 'calls', 'callsInterface', 'inputs', 'produces'] as const;
 
 /** Duck-typed sniffer for a raw include directive. */
 interface RawInclude {
@@ -464,7 +470,7 @@ function readBodyFileContained(baseDir: string, rel: string, ctx: string): strin
  * eagerly, exactly like a step's `bodyFile` (#38) — by the time the judge is
  * synthesized it carries a plain resolved `body`.
  */
-function parseJudges(v: unknown, ctx: string, baseDir?: string): NonNullable<ProducePattern['judges']> {
+function parseJudges(v: unknown, ctx: string, baseDir?: string): JudgeDef[] {
   if (!Array.isArray(v)) throw new DefError(`${ctx} must be a list`);
   const seen = new Set<string>();
   return v.map((entry, i) => {
@@ -496,7 +502,9 @@ function parseJudges(v: unknown, ctx: string, baseDir?: string): NonNullable<Pro
     } else {
       body = asString(raw.body, `judge '${name}'.body`);
     }
-    const judge: NonNullable<ProducePattern['judges']>[number] = { name, body };
+    const judge: JudgeDef = { name, body };
+    if (raw.title !== undefined) judge.title = asString(raw.title, `judge '${name}'.title`);
+    if (raw.description !== undefined) judge.description = asString(raw.description, `judge '${name}'.description`);
     if (raw.model !== undefined) judge.model = asString(raw.model, `judge '${name}'.model`);
     if (raw.inputs !== undefined) judge.inputs = asBool(raw.inputs, false, `judge '${name}'.inputs`);
     if (raw.cadence !== undefined) judge.cadence = asString(raw.cadence, `judge '${name}'.cadence`);
@@ -1262,6 +1270,8 @@ function synthesizeJudgeSteps(
       maxSchemaFailures: DEFAULTS.maxSchemaFailures,
       body: j.body,
     };
+    if (j.title !== undefined) step.title = j.title;
+    if (j.description !== undefined) step.description = j.description;
     // Every native judge executes under the producer's complete opaque extension
     // carrier. Clone per judge so neither producer nor sibling mutations can
     // alter another synthesized step. Absence stays absence: no empty x bag.
@@ -1346,6 +1356,8 @@ function buildStep(rl: RawStep, i: number, baseDir?: string): StepDef[] {
       maxSchemaFailures: DEFAULTS.maxSchemaFailures,
       body: '',              // machine-handled: no prompt body
     };
+    if (rawCalls.title !== undefined) step.title = asString(rawCalls.title, `step '${name}'.title`);
+    if (rawCalls.description !== undefined) step.description = asString(rawCalls.description, `step '${name}'.description`);
     return [step];
   }
 
@@ -1390,6 +1402,8 @@ function buildStep(rl: RawStep, i: number, baseDir?: string): StepDef[] {
     maxSchemaFailures: asNumber(rl.maxSchemaFailures, DEFAULTS.maxSchemaFailures, `step '${name}'.maxSchemaFailures`),
     body,
   };
+  if (rl.title !== undefined) step.title = asString(rl.title, `step '${name}'.title`);
+  if (rl.description !== undefined) step.description = asString(rl.description, `step '${name}'.description`);
   if (rl.workdir !== undefined) step.workdir = asString(rl.workdir, `step '${name}'.workdir`);
   if (rl.workdirFrom !== undefined) step.workdirFrom = asString(rl.workdirFrom, `step '${name}'.workdirFrom`);
   if (rl.model !== undefined) step.model = asString(rl.model, `step '${name}'.model`);
@@ -1887,6 +1901,12 @@ export function validateDef(def: WorkflowDef): string[] {
 	: actual !== undefined && expected.length === actual.length && expected.every((value, i) => value === actual[i]);
       if (!sameScope) {
 	errors.push(`judge step '${l.name}' judgeModifiers must match the scope declared for judge '${judgeName}' on '${judgedStem}'`);
+      }
+      if (l.title !== authored.title) {
+	errors.push(`judge step '${l.name}' title must match the title declared for judge '${judgeName}' on '${judgedStem}'`);
+      }
+      if (l.description !== authored.description) {
+	errors.push(`judge step '${l.name}' description must match the description declared for judge '${judgeName}' on '${judgedStem}'`);
       }
     }
   }

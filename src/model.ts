@@ -1644,18 +1644,24 @@ export function buildTrace(
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; // id tiebreak (lexicographic, stable)
   });
 
-  const timeline: TimelineEvent[] = sortedRuns.map((run, idx) => ({
-    seq: idx + 1,
-    at: run.createdAt,
-    endedAt: run.updatedAt,
-    step: run.step,
-    key: run.key ?? '',
-    outcome: run.outcome,
-    summary: run.summary,
-    sessionId: run.sessionId,
-    consumedInputs: run.fingerprint,
-    producedStems: stepProducedStems.get(run.step) ?? [],
-  }));
+  const stepByName = new Map<string, StepDef>(def.steps.map((s) => [s.name, s]));
+  const timeline: TimelineEvent[] = sortedRuns.map((run, idx) => {
+    const stepDef = stepByName.get(run.step);
+    return {
+      seq: idx + 1,
+      at: run.createdAt,
+      endedAt: run.updatedAt,
+      step: run.step,
+      ...(stepDef?.title !== undefined ? { stepTitle: stepDef.title } : {}),
+      ...(stepDef?.description !== undefined ? { stepDescription: stepDef.description } : {}),
+      key: run.key ?? '',
+      outcome: run.outcome,
+      summary: run.summary,
+      sessionId: run.sessionId,
+      consumedInputs: run.fingerprint,
+      producedStems: stepProducedStems.get(run.step) ?? [],
+    };
+  });
 
   // --- step 4: build artifact biographies ---
   // Count actions across all artifact reason threads for the summary.
@@ -1794,8 +1800,10 @@ export function buildGraph(
     const node: GraphNode = {
       id: l.name,
       kind: 'step',
-      label: l.name,
+      label: l.title ?? l.name,
     };
+    if (l.title !== undefined) node.title = l.title;
+    if (l.description !== undefined) node.description = l.description;
     if (l.terminal) node.terminal = true;
     if (l.parallel !== undefined) node.parallel = l.parallel;
     if (l.model !== undefined) node.model = l.model;
@@ -1942,7 +1950,7 @@ const STATE_FILL_COLORS: Record<string, string> = {
 };
 
 function dotEscape(s: string): string {
-  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r\n|\r|\n/g, '\\n');
 }
 
 /**
@@ -2016,7 +2024,7 @@ function mmdSafeId(id: string): string {
 }
 
 function mmdEscape(s: string): string {
-  return s.replace(/"/g, '#quot;');
+  return s.replace(/"/g, '#quot;').replace(/\r\n|\r|\n/g, '<br/>');
 }
 
 /**

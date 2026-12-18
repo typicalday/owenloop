@@ -1317,11 +1317,14 @@ bounded — it only loads folders named by the fail-closed-validated
 
 **Definition listing.** The default JSON from `owenloop defs` retains each
 definition's `name`, nullable `title`, ordered input-name `inputs`, and ordered
-`steps`. It additively includes ordered `inputSchemas` entries (always `name`,
-with complete `schema` when declared) and a present-only opaque `x` extension
-bag. Schemas and extension bags are returned in full, never truncated; the
-larger default terminal payload is the intentional tradeoff for making this the
-discovery surface without requiring prior knowledge of a flag.
+`steps`. It additively includes present-only workflow `description`, ordered
+`stepDetails` entries (`{ name, title?, description? }[]`, mirroring `steps`
+including synthesized judge steps and omitting absent metadata keys), ordered
+`inputSchemas` entries (always `name`, with complete `schema` when declared),
+and a present-only opaque `x` extension bag. Schemas and extension bags are
+returned in full, never truncated; the larger default terminal payload is the
+intentional tradeoff for making this the discovery surface without requiring
+prior knowledge of a flag.
 
 - **Only under the default defs dir.** An explicit `--defs`/`OWENLOOP_DEFS` is
   operator intent to target a literal dir and keeps the pure-scan behavior with
@@ -3677,7 +3680,7 @@ and makes no hub request.
 | `provide_input` | relay a human answer into a seeded/owed gate |
 | `start_run` | start a fitting multi-step playbook and let its crews execute; optional `scope` (free routing label, defaults to the session's repo name) and `priority` (`low\|normal\|high`) |
 | `create_workflow` | parse + load a workflow def YAML when no catalog entry fits and the human chooses authoring; optional `bundle_digest` identifies the content-addressed bundle for reference orders; optional `ephemeral` publishes a retireable one-off only after remote-hub capability attestation |
-| `get_workflow` | inspect a promising loaded definition before selecting it |
+| `get_workflow` | inspect a promising loaded definition before selecting it (including optional workflow, step, and judge `title` and `description` metadata) |
 | `list_workflows` | discover published workflow definitions and decide which one fits a task; optional `include_ephemeral` includes definitions hidden from the default catalog |
 | `search_workflows` | context-smaller ranked read of the same published catalog when it is too large to read whole or the host cannot spend the full-list context; requires string `query`, accepts optional positive-integer `limit` and boolean `include_ephemeral`, and returns flattened ranked `{ text, results }`; for smaller catalogs (roughly below 75 definitions), the full listing can support better selection |
 | `delete_workflow` | retire an ephemeral workflow's live name; the hub refuses while an active root references its exact pinned definition closure |

@@ -49,6 +49,10 @@ import type { StepPermissions } from '../harness/contract.ts';
 /** A single step as served in the fetched workflow def. */
 export interface FetchedStep {
   name: string;
+  /** Optional short human-readable label for display projections. */
+  title?: string;
+  /** Optional plain-English summary of what this step does. */
+  description?: string;
   consumes?: unknown[];
   produces?: unknown[];
   terminal?: boolean;
@@ -101,6 +105,10 @@ export interface FetchedPin {
 /** The fetched workflow def envelope (`data` from `GET /api/workflows/:name`). */
 export interface FetchedDef {
   name: string;
+  /** Optional human-readable workflow title. */
+  title?: string;
+  /** Optional plain-English workflow description. */
+  description?: string;
   steps: FetchedStep[];
   /** Def content hash — the cache key (D2). */
   hash: string;
