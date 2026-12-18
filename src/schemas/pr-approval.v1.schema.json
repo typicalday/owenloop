@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:owenloop:schema:pr-approval:v1",
+  "title": "owenloop PR approval record v1",
+  "description": "A human-signed pull-request approval bound to an exact commit tree and protected paths.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "repository",
+    "pullRequest",
+    "baseSha",
+    "headSha",
+    "treeSha",
+    "protectedPaths",
+    "reasons",
+    "approvedBy",
+    "attesterKeyId",
+    "approvedAt"
+  ],
+  "properties": {
+    "repository": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "pullRequest": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "baseSha": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "headSha": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "treeSha": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "protectedPaths": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "reasons": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      }
+    },
+    "approvedBy": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "attesterKeyId": {
+      "type": "string",
+      "pattern": "^SHA256:[A-Za-z0-9+/]{43}$"
+    },
+    "approvedAt": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "workflowId": {
+      "type": "string",
+      "pattern": "^wf_[0-9a-f]{24}$"
+    }
+  }
+}

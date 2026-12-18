@@ -32,6 +32,7 @@ import {
   ORIGIN_SOURCE_GIT_FIELDS,
   POLICY_FLOOR_FIELDS,
   POLICY_FLOOR_RECORD_FIELDS,
+  PR_APPROVAL_FIELDS,
   PRINCIPAL_REFERENCE_FIELDS,
   PUBLICATION_FIELDS,
   RECORD_PAYLOAD_TYPES,
@@ -44,6 +45,7 @@ import {
   orderSchema,
   originSchema,
   policyFloorSchema,
+  prApprovalSchema,
   publicationSchema,
   revocationSchema,
   submissionSchema,
@@ -53,6 +55,7 @@ import enrollmentGrantFixtures from './fixtures/wire/enrollment-grant.json' with
 import orderFixtures from './fixtures/wire/order.json' with { type: 'json' };
 import originFixtures from './fixtures/wire/origin.json' with { type: 'json' };
 import policyFloorFixtures from './fixtures/wire/policy-floor.json' with { type: 'json' };
+import prApprovalFixtures from './fixtures/wire/pr-approval.json' with { type: 'json' };
 import publicationFixtures from './fixtures/wire/publication.json' with { type: 'json' };
 import revocationFixtures from './fixtures/wire/revocation.json' with { type: 'json' };
 import submissionFixtures from './fixtures/wire/submission.json' with { type: 'json' };
@@ -115,6 +118,12 @@ const contracts: Contract[] = [
     schema: originSchema,
     manifest: ORIGIN_FIELDS,
     fixtures: originFixtures as FixtureSet,
+  },
+  {
+    name: 'pr approval',
+    schema: prApprovalSchema,
+    manifest: PR_APPROVAL_FIELDS,
+    fixtures: prApprovalFixtures as FixtureSet,
   },
   {
     name: 'order',
