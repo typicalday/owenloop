@@ -202,6 +202,11 @@ export async function reconcileDesiredShifts(
             persisted !== undefined &&
             (persisted.kind !== 'present' || shiftBootInvariantsChanged(persisted.snapshot, nextSnapshot));
 
+          const capsDrifted =
+            (effDispatchCap !== undefined && obs.status.cap !== effDispatchCap) ||
+            (effMaxAgents !== undefined &&
+              obs.status.agent_ceiling !== Math.min(effMaxAgents, effDispatchCap ?? obs.status.cap));
+
           if (bootInvariantsDrifted) {
             // Boot-time shift invariants (allowHubAutoFetch, approvedSigners,
             // allowedWorkdirRoots) changed or snapshot is missing/corrupt: end
@@ -229,7 +234,8 @@ export async function reconcileDesiredShifts(
           } else if (
             obs.status.applied_revision !== shift.revision ||
             obs.status.draining === true ||
-            snapshotDrifted
+            snapshotDrifted ||
+            capsDrifted
           ) {
             deps.writeSnapshot(nextSnapshot);
             const status = await deps.reconfigureShift(obs.socketPath, {

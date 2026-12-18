@@ -465,7 +465,13 @@ async function runStart(args: string[]): Promise<number> {
     reconcile: (desired, observed) => reconcileDesiredShifts(desired, observed, reconcilerDeps),
     syncRosters: (signal) =>
       withHubRosterSyncTimeout((s) =>
-        syncHubRosterCache({ client: hub, env, origin, account, signal: s ?? signal }),
+        syncHubRosterCache({
+          client: hub,
+          env,
+          origin,
+          account,
+          signal: signal !== undefined ? AbortSignal.any([s, signal]) : s,
+        }),
       ),
     ...(pollIntervalMs !== undefined ? { pollIntervalMs } : {}),
     ...(fallbackSyncIntervalMs !== undefined ? { fallbackSyncIntervalMs } : {}),

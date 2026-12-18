@@ -409,7 +409,18 @@ test('host reconciler: detects same-revision snapshot policy drift and respawns 
     async reconfigureShift(socketPath, params) {
       events.push(`reconfigure:${params.revision}`);
       for (const obs of live.values()) {
-        if (obs.socketPath === socketPath) return obs.status;
+        if (obs.socketPath === socketPath) {
+          const nextCap = params.dispatchCap ?? obs.status.cap;
+          const nextMaxAgents = params.maxConcurrentAgents ?? obs.status.agent_ceiling;
+          obs.status = {
+            ...obs.status,
+            serve_crews: params.crews,
+            applied_revision: params.revision,
+            cap: nextCap,
+            agent_ceiling: Math.min(nextMaxAgents, nextCap),
+          };
+          return obs.status;
+        }
       }
       throw new Error('socket not found');
     },
@@ -458,10 +469,29 @@ test('host reconciler: detects same-revision snapshot policy drift and respawns 
   assert.equal(persisted.get('shift-a')?.policy.permissionModeCeiling, 'ask');
   assert.deepEqual(Object.keys(persisted.get('shift-a')?.policy.pinnedDigests ?? {}), ['b'.repeat(64)]);
 
-  // 3. Boot-invariant drift (allowedWorkdirRoots narrowed) at SAME Hub revision ->
+  // 3. Offline tightening of policy.maxConcurrentAgents / policy.dispatchCap at SAME Hub revision
+  //    (when directive omits caps) triggers live reconfigure, and the next pass is an idempotent no-op.
+  const loweredCapsPolicy: HostPolicy = {
+    ...tightenedPolicy,
+    maxConcurrentAgents: 1,
+    dispatchCap: 2,
+  };
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(loweredCapsPolicy));
+  assert.deepEqual(events, ['snapshot:shift-a@1', 'reconfigure:1']);
+  const convergedStatus = live.get(deriveHostShiftId6('shift-a'))!.status;
+  assert.equal(convergedStatus.cap, 2);
+  assert.equal(convergedStatus.agent_ceiling, 1);
+
+  // Subsequent pass with the same tightened caps is an idempotent no-op.
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(loweredCapsPolicy));
+  assert.equal(events.length, 0);
+
+  // 4. Boot-invariant drift (allowedWorkdirRoots narrowed) at SAME Hub revision ->
   //    ends child shift, rewrites snapshot, and respawns.
   const narrowedRootsPolicy: HostPolicy = {
-    ...tightenedPolicy,
+    ...loweredCapsPolicy,
     allowedWorkdirRoots: ['/tmp/work/sub'],
   };
   events.splice(0);
@@ -577,4 +607,98 @@ test('host loop: stop aborts in-flight wake cleanly and transient discoverObserv
   const code = await runPromise;
   assert.equal(code, 0);
   assert.equal(wakeAborted, true);
+});
+
+test('host loop: stalled Hub calls time out under hubCallTimeoutMs into backoff instead of hanging', async () => {
+  let mono = 10_000;
+  let wakeTimedOutSignal = false;
+  let desiredTimedOutSignal = false;
+  let phase: 'wake-hang' | 'desired-hang' = 'wake-hang';
+  const errs: string[] = [];
+
+  const hub: HubClient = {
+    whatsNext: async () => ({ text: 'ok', orders: [] }),
+    getOrder: async () => ({ text: 'ok', workflow: 'wf', run: 'r', order: null, lease: { claimed: false } }),
+    heartbeat: async () => ({ text: 'ok', alive: true, leaseTtlMs: 30_000 }),
+    release: async () => ({ text: 'ok', released: true }),
+    submit: async () => ({ text: 'ok', closed: true }),
+    reject: async () => ({ text: 'ok', ok: true }),
+    ask: async () => ({ text: 'ok', ok: true }),
+    requestApproval: async () => ({ text: 'ok', ok: true, status: 'denied' }),
+    answerApproval: async () => ({ text: 'ok', ok: true }),
+    listPendingApprovals: async () => ({ text: 'ok', approvals: [] }),
+    reportResolution: async () => ({ text: 'ok', workflow: 'wf', run: 'r', step: 's', recorded: true, claimed: true }),
+    whoami: async () => ({
+      text: 'ok',
+      orgId: 'o',
+      orgName: 'org',
+      actor: { id: 'a', kind: 'agent', role: 'agent', scopes: [] },
+      tokenStatus: 'active',
+      authMethod: 'token',
+    }),
+    wake: async (_cursor, signal) => {
+      if (phase === 'wake-hang') {
+        signal?.addEventListener('abort', () => {
+          wakeTimedOutSignal = true;
+        }, { once: true });
+        return await new Promise(() => {}); // deliberately never settles
+      }
+      return { text: 'ok', changed: true, cursor: 1 };
+    },
+    presencePing: async () => ({ text: 'ok', ok: true, name: 'host', lastSeen: mono }),
+    putFileArtifact: async () => ({ text: 'ok', __file: 'f', hash: 'h', size: 1, contentType: 'text/plain' }),
+    postHostEnvelope: async () => ({ ok: true }),
+    getDesiredShifts: async (signal) => {
+      signal?.addEventListener('abort', () => {
+        desiredTimedOutSignal = true;
+      }, { once: true });
+      return await new Promise(() => {}); // deliberately never settles
+    },
+    reportHostState: async () => ({ ok: true }),
+  };
+
+  const envelope: HostEnvelope = {
+    hostname: 'test-host',
+    platform: process.platform,
+    cliVersion: '0.5.72',
+    policy: {
+      remoteControl: true,
+      allowedCrews: ['alpha'],
+      installedHarnesses: [],
+      allowCommandLane: false,
+      defPolicy: 'enforce',
+      artifactPolicy: 'enforce',
+      permissionModeCeiling: 'auto-safe',
+      allowedWorkdirRootsConfigured: true,
+      defApprovalMode: 'pinned',
+      approvedSignerKeyIds: [],
+      pinnedDefDigests: ['a'.repeat(64)],
+      allowHubAutoFetch: false,
+    },
+  };
+
+  const loop = createHostLoop({
+    hub,
+    envelope,
+    discoverObserved: async () => [],
+    reconcile: async () => [],
+    monotonicNow: () => mono,
+    hubCallTimeoutMs: 40,
+    pollIntervalMs: 20,
+    err: (line) => errs.push(line),
+  });
+
+  // 1. Hung wake() settles via hubCallTimeoutMs, aborts its signal, and enters transient backoff.
+  await loop.iterate();
+  assert.equal(wakeTimedOutSignal, true);
+  assert.ok(loop.getBackoffMs() > 0);
+  assert.ok(errs.some((l) => l.includes('host wake timed out after 40ms')));
+
+  // 2. Hung getDesiredShifts() settles via hubCallTimeoutMs, aborts its signal, and enters transient backoff.
+  phase = 'desired-hang';
+  mono += 60_000;
+  await loop.iterate();
+  assert.equal(desiredTimedOutSignal, true);
+  assert.ok(loop.getBackoffMs() > 0);
+  assert.ok(errs.some((l) => l.includes('host getDesiredShifts timed out after 40ms')));
 });

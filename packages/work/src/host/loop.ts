@@ -18,17 +18,20 @@ import { performance } from 'node:perf_hooks';
 
 import { computeRateLimitBackoffMs } from '../../../../src/rate-limit-backoff.ts';
 import type { HubClient } from '../hub/client.ts';
+import { withHubCallTimeout } from '../hub/deadline.ts';
 import {
   HubError,
   type HostEnvelope,
   type ObservedShiftReport,
 } from '../hub/types.ts';
+import { DEFAULT_HUB_CALL_TIMEOUT_MS } from '../shift/loop.ts';
 import type { ObservedChildShift } from './reconciler.ts';
 
 export const DEFAULT_HOST_POLL_INTERVAL_MS = 5_000;
 export const DEFAULT_HOST_FALLBACK_SYNC_MS = 60_000;
 export const DEFAULT_HOST_RATE_LIMIT_BASE_MS = 2_000;
 export const DEFAULT_HOST_RATE_LIMIT_MAX_MS = 5 * 60_000;
+export const DEFAULT_HOST_HUB_CALL_TIMEOUT_MS = DEFAULT_HUB_CALL_TIMEOUT_MS;
 const DEFAULT_TRANSIENT_ERROR_BASE_MS = 2_000;
 
 export interface HostLoopOptions {
@@ -46,6 +49,8 @@ export interface HostLoopOptions {
   random?: () => number;
   pollIntervalMs?: number;
   fallbackSyncIntervalMs?: number;
+  /** Per-call deadline for Hub HTTP verbs (Issue #300). Default 30_000ms. */
+  hubCallTimeoutMs?: number;
   rateLimitBaseMs?: number;
   rateLimitMaxMs?: number;
   out?: (line: string) => void;
@@ -100,12 +105,46 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
   const monotonicNow = opts.monotonicNow ?? (() => performance.now());
   const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_HOST_POLL_INTERVAL_MS;
   const fallbackSyncIntervalMs = opts.fallbackSyncIntervalMs ?? DEFAULT_HOST_FALLBACK_SYNC_MS;
+  const hubCallTimeoutMs = opts.hubCallTimeoutMs ?? DEFAULT_HOST_HUB_CALL_TIMEOUT_MS;
   const rateLimitBaseMs = opts.rateLimitBaseMs ?? DEFAULT_HOST_RATE_LIMIT_BASE_MS;
   const rateLimitMaxMs = opts.rateLimitMaxMs ?? DEFAULT_HOST_RATE_LIMIT_MAX_MS;
   const err = opts.err ?? (() => {});
 
   const stopAbort = new AbortController();
   let stopped = false;
+
+  async function boundedHubCall<T>(
+    label: string,
+    call: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    if (stopAbort.signal.aborted) {
+      const error = new Error(`${label} aborted`);
+      error.name = 'AbortError';
+      throw error;
+    }
+    let onStopAbort: (() => void) | undefined;
+    const stopPromise = new Promise<never>((_resolve, reject) => {
+      onStopAbort = (): void => {
+        const error = new Error(`${label} aborted`);
+        error.name = 'AbortError';
+        reject(error);
+      };
+      stopAbort.signal.addEventListener('abort', onStopAbort, { once: true });
+    });
+    const timed = withHubCallTimeout(
+      label,
+      (timeoutSignal) => call(AbortSignal.any([timeoutSignal, stopAbort.signal])),
+      hubCallTimeoutMs,
+    );
+    timed.catch(() => undefined);
+    try {
+      return await Promise.race([timed, stopPromise]);
+    } finally {
+      if (onStopAbort !== undefined) {
+        stopAbort.signal.removeEventListener('abort', onStopAbort);
+      }
+    }
+  }
   let envelopePosted = false;
   let cursor: number | undefined;
   let needsSync = true;
@@ -151,7 +190,9 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
         throw new Error('hub client does not support postHostEnvelope');
       }
       try {
-        await opts.hub.postHostEnvelope(opts.envelope, stopAbort.signal);
+        await boundedHubCall('host postHostEnvelope', (signal) =>
+          opts.hub.postHostEnvelope!(opts.envelope, signal),
+        );
         envelopePosted = true;
         rateLimitStreak = 0;
         transientErrorStreak = 0;
@@ -172,7 +213,9 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
     let wakeChanged = false;
     let nextCursor = cursor;
     try {
-      const wakeRes = await opts.hub.wake(cursor, stopAbort.signal);
+      const wakeRes = await boundedHubCall('host wake', (signal) =>
+        opts.hub.wake(cursor, signal),
+      );
       rateLimitStreak = 0;
       transientErrorStreak = 0;
       if (cursor === undefined || wakeRes.changed || wakeRes.cursor !== cursor) {
@@ -227,7 +270,9 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
     let desiredShifts: readonly unknown[];
     let desiredRevision: number;
     try {
-      const response = await opts.hub.getDesiredShifts(stopAbort.signal);
+      const response = await boundedHubCall('host getDesiredShifts', (signal) =>
+        opts.hub.getDesiredShifts!(signal),
+      );
       desiredShifts = response.shifts;
       desiredRevision = response.revision;
       rateLimitStreak = 0;
@@ -266,7 +311,9 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
 
     if (opts.hub.reportHostState !== undefined) {
       try {
-        await opts.hub.reportHostState({ shifts: reports }, stopAbort.signal);
+        await boundedHubCall('host reportHostState', (signal) =>
+          opts.hub.reportHostState!({ shifts: reports }, signal),
+        );
         rateLimitStreak = 0;
       } catch (error) {
         if (stopped || stopAbort.signal.aborted) return;
