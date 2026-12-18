@@ -15,6 +15,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Store } from '../src/store.ts';
 import { Engine } from '../src/engine.ts';
+import { buildDef } from '../src/defs.ts';
 import { buildGraph, graphToDot, graphToMermaid } from '../src/model.ts';
 import { def, input, step } from './helpers.ts';
 
@@ -283,4 +284,103 @@ test('buildGraph with no artifacts: hasOverlay=false, no node.state fields', () 
   for (const n of g.nodes) {
     assert.equal(n.state, undefined, `${n.id} should have no state in static mode`);
   }
+});
+
+test('buildGraph projects step and synthesized judge title/description with label fallback and omission parity', () => {
+  const titledDef = buildDef({
+    name: 'titled-graph',
+    inputs: [{ name: 'proposal' }],
+    steps: [
+      {
+        name: 'planner',
+        title: 'Plan Work',
+        description: 'Creates the execution plan.',
+        consumes: ['proposal'],
+        produces: [{
+          name: 'plan',
+          judges: [
+            {
+              name: 'quality',
+              title: 'Plan Quality Gate',
+              description: 'Checks plan completeness.',
+              body: 'Check plan.',
+            },
+            {
+              name: 'quick',
+              body: 'Quick check.',
+            },
+          ],
+        }],
+      },
+      {
+        name: 'builder',
+        consumes: ['plan'],
+        produces: ['pr'],
+        terminal: true,
+      },
+    ],
+  });
+
+  const g = buildGraph(titledDef);
+  const byId = new Map(g.nodes.map((n) => [n.id, n]));
+
+  const inputNode = byId.get('proposal')!;
+  assert.equal(inputNode.label, 'proposal');
+  assert.equal(Object.hasOwn(inputNode, 'title'), false);
+  assert.equal(Object.hasOwn(inputNode, 'description'), false);
+
+  const plannerNode = byId.get('planner')!;
+  assert.equal(plannerNode.id, 'planner');
+  assert.equal(plannerNode.label, 'Plan Work');
+  assert.equal(plannerNode.title, 'Plan Work');
+  assert.equal(plannerNode.description, 'Creates the execution plan.');
+
+  const titledJudgeNode = byId.get('planner.plan.judges.quality')!;
+  assert.equal(titledJudgeNode.id, 'planner.plan.judges.quality');
+  assert.equal(titledJudgeNode.label, 'Plan Quality Gate');
+  assert.equal(titledJudgeNode.title, 'Plan Quality Gate');
+  assert.equal(titledJudgeNode.description, 'Checks plan completeness.');
+
+  const untitledJudgeNode = byId.get('planner.plan.judges.quick')!;
+  assert.equal(untitledJudgeNode.id, 'planner.plan.judges.quick');
+  assert.equal(untitledJudgeNode.label, 'planner.plan.judges.quick');
+  assert.equal(Object.hasOwn(untitledJudgeNode, 'title'), false);
+  assert.equal(Object.hasOwn(untitledJudgeNode, 'description'), false);
+
+  const builderNode = byId.get('builder')!;
+  assert.equal(builderNode.id, 'builder');
+  assert.equal(builderNode.label, 'builder');
+  assert.equal(Object.hasOwn(builderNode, 'title'), false);
+  assert.equal(Object.hasOwn(builderNode, 'description'), false);
+});
+
+test('graphToDot and graphToMermaid escape quotes, backslashes, and newlines in titled labels', () => {
+  const multilineDef = buildDef({
+    name: 'multiline-graph',
+    inputs: [{ name: 'seed' }],
+    steps: [{
+      name: 'worker',
+      title: 'Line 1 "quoted"\nLine 2 \\path\r\nLine 3',
+      consumes: ['seed'],
+      produces: ['out'],
+      terminal: true,
+    }],
+  });
+
+  const g = buildGraph(multilineDef);
+  const dot = graphToDot(g);
+  const dotWorkerLine = dot.split('\n').find((line) => line.includes('"worker" ['));
+  assert.ok(dotWorkerLine, 'DOT output has a single-line worker node declaration');
+  assert.ok(
+    dotWorkerLine.includes('label="Line 1 \\"quoted\\"\\nLine 2 \\\\path\\nLine 3"'),
+    `unexpected DOT worker line: ${dotWorkerLine}`,
+  );
+
+  const mmd = graphToMermaid(g);
+  const mmdWorkerLine = mmd.split('\n').find((line) => line.trim().startsWith('worker('));
+  assert.ok(mmdWorkerLine, 'Mermaid output has a single-line worker node declaration');
+  assert.ok(
+    mmdWorkerLine.includes('Line 1 #quot;quoted#quot;<br/>Line 2 \\path<br/>Line 3'),
+    `unexpected Mermaid worker line: ${mmdWorkerLine}`,
+  );
 });
