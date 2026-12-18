@@ -190,6 +190,7 @@ export {
   PAYLOAD_TYPE_ENROLLMENT_GRANT,
   PAYLOAD_TYPE_ORIGIN,
   PAYLOAD_TYPE_POLICY_FLOOR,
+  PAYLOAD_TYPE_PR_APPROVAL,
   PAYLOAD_TYPE_PUBLICATION,
   PAYLOAD_TYPE_REVOCATION,
   PAYLOAD_TYPE_SUBMISSION,
@@ -205,6 +206,7 @@ export {
   dsseSignEnvelope,
   dsseSignOrigin,
   dsseSignPolicyFloor,
+  dsseSignPrApproval,
   dsseSignPublication,
   dsseSignRecord,
   dsseSignRevocation,
@@ -213,6 +215,7 @@ export {
   dsseVerifyEnvelope,
   dsseVerifyOrigin,
   dsseVerifyPolicyFloor,
+  dsseVerifyPrApproval,
   dsseVerifyPublication,
   dsseVerifyRecord,
   dsseVerifyRevocation,
@@ -266,6 +269,7 @@ export {
   ORIGIN_SOURCE_GIT_FIELDS,
   POLICY_FLOOR_FIELDS,
   POLICY_FLOOR_RECORD_FIELDS,
+  PR_APPROVAL_FIELDS,
   PRINCIPAL_REFERENCE_FIELDS,
   PUBLICATION_FIELDS,
   RECORD_PAYLOAD_TYPES,
@@ -329,6 +333,7 @@ export type {
   OriginSourceGit,
   PolicyFloor,
   PolicyFloorRecord,
+  PrApprovalRecord,
   PrincipalReference,
   PublicationRecord,
   RequiredKeys,
@@ -403,6 +408,7 @@ export {
   orderSchema,
   originSchema,
   policyFloorSchema,
+  prApprovalSchema,
   publicationSchema,
   RECORD_SCHEMAS,
   revocationSchema,
@@ -467,6 +473,28 @@ export type {
 // ---- WP-D2 signed submission records ----
 export { canonicalValueBytes, valueDigestHex, buildSubmissionRecord, signSubmission } from './crypto/index.ts';
 export type { BuildSubmissionRecordInput, SubmissionProducedInput } from './crypto/index.ts';
+
+// ---- human-signed PR approvals ----
+export {
+  buildPrApprovalRecord,
+  normalizeProtectedPaths,
+  signPrApprovalRecord,
+  signPrApprovalWithHumanKey,
+  validateProtectedPath,
+  verifyPrApproval,
+} from './crypto/index.ts';
+export type {
+  AllowedPublicKeyInput,
+  BuildPrApprovalRecordInput,
+  HumanSigningKeyStore,
+  PrApprovalExpectation,
+  PrApprovalVerdict,
+  SignPrApprovalWithHumanKeyInput,
+  SignedPrApproval,
+  SignedPrApprovalWithHumanKey,
+  VerifyPrApprovalInput,
+  VerifyPrApprovalOptions,
+} from './crypto/index.ts';
 
 export type { InvocationHostAuthority, DefRef, JsonValue, InvocationPolicy, InvocationCall, InterfaceCall, InvocationCandidate, CandidateInvalidCode, CandidateIneligibleCode, CandidateAssessment, AssessedCandidate, InvocationEvidence, InvocationKey, RunAdmission, DecisionSnapshot, InvocationBinding, DecisionSnapshotResult, ApplyChoiceResult, InvocationStatus, InvocationRelayKey, InvocationRelayReceipt, VerifiedInvocationReceipt, InvocationBindingSource } from './types.ts';
 export { evidenceDigest, candidateSetDigest, invocationId } from './invocation.ts';

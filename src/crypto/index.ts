@@ -8,7 +8,7 @@
  *      function here hands a caller private-key text.
  *   2. SSHSIG signing/verification — `SshSigner` (behind the format-neutral
  *      `Signer` interface) drives stock OpenSSH `ssh-keygen -Y`.
- *   3. DSSE envelopes — `dsseSignEnvelope`/`dsseVerifyEnvelope` plus the six
+ *   3. DSSE envelopes — `dsseSignEnvelope`/`dsseVerifyEnvelope` plus the seven
  *      versioned payload-type constants and record-class wrappers.
  *
  * Process/storage adapters stay internal unless a test seam needs the type.
@@ -58,6 +58,7 @@ export {
   PAYLOAD_TYPE_ENROLLMENT_GRANT,
   PAYLOAD_TYPE_POLICY_FLOOR,
   PAYLOAD_TYPE_ORIGIN,
+  PAYLOAD_TYPE_PR_APPROVAL,
   PAYLOAD_TYPE_PUBLICATION,
   PAYLOAD_TYPE_REVOCATION,
   PAYLOAD_TYPE_SUBMISSION,
@@ -67,6 +68,7 @@ export {
   dsseSignEnvelope,
   dsseSignOrigin,
   dsseSignPolicyFloor,
+  dsseSignPrApproval,
   dsseSignPublication,
   dsseSignRecord,
   dsseSignRevocation,
@@ -75,6 +77,7 @@ export {
   dsseVerifyEnvelope,
   dsseVerifyOrigin,
   dsseVerifyPolicyFloor,
+  dsseVerifyPrApproval,
   dsseVerifyPublication,
   dsseVerifyRecord,
   dsseVerifyRevocation,
@@ -100,6 +103,7 @@ export {
   ORIGIN_SOURCE_GIT_FIELDS,
   POLICY_FLOOR_FIELDS,
   POLICY_FLOOR_RECORD_FIELDS,
+  PR_APPROVAL_FIELDS,
   PRINCIPAL_REFERENCE_FIELDS,
   PUBLICATION_FIELDS,
   RECORD_PAYLOAD_TYPES,
@@ -123,6 +127,7 @@ export type {
   OriginSourceGit,
   PolicyFloor,
   PolicyFloorRecord,
+  PrApprovalRecord,
   PrincipalReference,
   PublicationRecord,
   RequiredKeys,
@@ -229,6 +234,28 @@ export type { OrgRootAbsent, OrgRootPresent, OrgRootResolution } from './org-roo
 export { canonicalValueBytes, valueDigestHex } from './canonical.ts';
 export { buildSubmissionRecord, signSubmission } from './submission.ts';
 export type { BuildSubmissionRecordInput, SubmissionProducedInput } from './submission.ts';
+
+// ---- human-signed PR approvals ----
+export {
+  buildPrApprovalRecord,
+  normalizeProtectedPaths,
+  signPrApprovalRecord,
+  signPrApprovalWithHumanKey,
+  validateProtectedPath,
+  verifyPrApproval,
+} from './pr-approval.ts';
+export type {
+  AllowedPublicKeyInput,
+  BuildPrApprovalRecordInput,
+  HumanSigningKeyStore,
+  PrApprovalExpectation,
+  PrApprovalVerdict,
+  SignPrApprovalWithHumanKeyInput,
+  SignedPrApproval,
+  SignedPrApprovalWithHumanKey,
+  VerifyPrApprovalInput,
+  VerifyPrApprovalOptions,
+} from './pr-approval.ts';
 
 // ---- WP-D3 consume-side verification ----
 export { verifyConsumed, verifyConsumedArtifact } from './verify-consumed.ts';

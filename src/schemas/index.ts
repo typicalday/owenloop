@@ -5,6 +5,7 @@ import {
   PAYLOAD_TYPE_ENROLLMENT_GRANT,
   PAYLOAD_TYPE_ORIGIN,
   PAYLOAD_TYPE_POLICY_FLOOR,
+  PAYLOAD_TYPE_PR_APPROVAL,
   PAYLOAD_TYPE_PUBLICATION,
   PAYLOAD_TYPE_REVOCATION,
   PAYLOAD_TYPE_SUBMISSION,
@@ -15,6 +16,7 @@ import enrollmentGrantDocument from './enrollment-grant.v1.schema.json' with { t
 import orderDocument from './order.v1.schema.json' with { type: 'json' };
 import policyFloorDocument from './policy-floor.v1.schema.json' with { type: 'json' };
 import originDocument from './origin.v1.schema.json' with { type: 'json' };
+import prApprovalDocument from './pr-approval.v1.schema.json' with { type: 'json' };
 import publicationDocument from './publication.v1.schema.json' with { type: 'json' };
 import revocationDocument from './revocation.v1.schema.json' with { type: 'json' };
 import submissionDocument from './submission.v1.schema.json' with { type: 'json' };
@@ -25,6 +27,7 @@ export const enrollmentGrantSchema = enrollmentGrantDocument;
 export const orderSchema = orderDocument;
 export const policyFloorSchema = policyFloorDocument;
 export const originSchema = originDocument;
+export const prApprovalSchema = prApprovalDocument;
 export const publicationSchema = publicationDocument;
 export const revocationSchema = revocationDocument;
 export const submissionSchema = submissionDocument;
@@ -37,10 +40,11 @@ export const WIRE_SCHEMAS = {
   policyFloor: policyFloorSchema,
   origin: originSchema,
   publication: publicationSchema,
+  prApproval: prApprovalSchema,
   order: orderSchema,
 } as const;
 
-/** The six bound DSSE record schemas defined by this package. */
+/** The seven bound DSSE record schemas defined by this package. */
 export const RECORD_SCHEMAS = {
   [PAYLOAD_TYPE_ENROLLMENT_GRANT]: enrollmentGrantSchema,
   [PAYLOAD_TYPE_REVOCATION]: revocationSchema,
@@ -48,6 +52,7 @@ export const RECORD_SCHEMAS = {
   [PAYLOAD_TYPE_POLICY_FLOOR]: policyFloorSchema,
   [PAYLOAD_TYPE_ORIGIN]: originSchema,
   [PAYLOAD_TYPE_PUBLICATION]: publicationSchema,
+  [PAYLOAD_TYPE_PR_APPROVAL]: prApprovalSchema,
 } as const satisfies Record<DsseRecordPayloadType, JsonSchema>;
 
 /** Alias for the bound schemas indexed by their DSSE payload type. */

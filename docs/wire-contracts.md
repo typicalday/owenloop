@@ -40,7 +40,7 @@ matters for non-ASCII payload types or payload data.
 
 ## Versioned payload types
 
-The six bound records defined here use the existing media types:
+The seven bound records defined here use the existing media types:
 
 | Record | Payload type |
 | --- | --- |
@@ -50,6 +50,7 @@ The six bound records defined here use the existing media types:
 | Policy floor | `application/vnd.owenloop.policy-floor.v1+json` |
 | Origin | `application/vnd.owenloop.origin.v1+json` |
 | Publication | `application/vnd.owenloop.publication.v1+json` |
+| PR approval | `application/vnd.owenloop.pr-approval.v1+json` |
 
 Origin is a bound record class, not a label. Its source fields are signed
 content in a separate DSSE envelope, and the hub or another relay cannot write,
@@ -201,6 +202,36 @@ The source value is not derived by the hub. A caller supplies source data (for
 example through `owenloop publish --source '<json>'`), and the signer signs the
 resulting origin record. A remote coordinator stores or relays the signed record
 but never authors, stamps, or completes the origin.
+
+## PR approval record
+
+Payload type: `application/vnd.owenloop.pr-approval.v1+json`.
+
+A PR approval record is a human-signed approval bound to an exact pull-request
+commit tree and set of protected paths. It carries no in-body `version` field;
+the v1 version is PAE-bound through `payloadType`. The record is serialized with
+`canonicalValueBytes` before DSSEv1 signing under the `owenloop-dsse-v1`
+namespace.
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `repository` | yes | Strict `owner/repo` repository slug (`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`; neither segment may be `.` or `..`). |
+| `pullRequest` | yes | Positive integer pull request number (`>= 1`). |
+| `baseSha` | yes | Lowercase 40-hex (SHA-1) or 64-hex (SHA-256) Git base commit SHA. |
+| `headSha` | yes | Lowercase 40-hex or 64-hex Git head commit SHA. |
+| `treeSha` | yes | Lowercase 40-hex or 64-hex Git tree SHA. |
+| `protectedPaths` | yes | Unique, UTF-16 code-unit sorted relative POSIX paths (may be `[]`); no leading/trailing `/`, `\`, `//`, `.` or `..` segments, or control characters. |
+| `reasons` | yes | Non-empty array of non-blank human approval reasons. |
+| `approvedBy` | yes | Non-blank human principal identifier. |
+| `attesterKeyId` | yes | Signer public-key fingerprint in `SHA256:<unpadded-base64>` form; verified against the authenticated DSSE signer after signature verification. |
+| `approvedAt` | yes | Unix epoch milliseconds (`integer >= 0`) at signing time. |
+| `workflowId` | no | Optional workflow instance identifier (`^wf_[0-9a-f]{24}$`). |
+
+The v1 PR approval object is closed (`additionalProperties: false`). Verification
+always checks the DSSEv1 cryptographic signature against explicit allowed signer
+keys before parsing or validating the payload JSON, then enforces
+`attesterKeyId === verified.keyid`, canonical sorted unique `protectedPaths`,
+and any expected PR subject fields.
 
 ## Enrollment grant
 
