@@ -3267,13 +3267,19 @@ function dispatch(command: string, io: CliIO, args: Args, writeCheckerReport?: (
         print(io, [...ctx.defs.values()].map((d) => ({
           name: d.name,
           title: d.title ?? null,
+          ...(d.description === undefined ? {} : { description: d.description }),
           inputs: d.inputs.map((i) => i.name),
           steps: d.steps.map((l) => l.name),
-	  inputSchemas: d.inputs.map((i) => ({
-	    name: i.name,
-	    ...(i.schema === undefined ? {} : { schema: i.schema }),
-	  })),
-	  ...(d.x === undefined ? {} : { x: d.x }),
+          stepDetails: d.steps.map((l) => ({
+            name: l.name,
+            ...(l.title === undefined ? {} : { title: l.title }),
+            ...(l.description === undefined ? {} : { description: l.description }),
+          })),
+          inputSchemas: d.inputs.map((i) => ({
+            name: i.name,
+            ...(i.schema === undefined ? {} : { schema: i.schema }),
+          })),
+          ...(d.x === undefined ? {} : { x: d.x }),
         })));
         return 0;
       }

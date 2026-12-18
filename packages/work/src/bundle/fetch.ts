@@ -217,6 +217,8 @@ function validateDefEnvelope(data: unknown, label: string): FetchedDef {
     }
     return {
       name: s['name'] as string,
+      ...(typeof s['title'] === 'string' ? { title: s['title'] } : {}),
+      ...(typeof s['description'] === 'string' ? { description: s['description'] } : {}),
       consumes: Array.isArray(s['consumes']) ? (s['consumes'] as unknown[]) : undefined,
       produces: Array.isArray(s['produces']) ? (s['produces'] as unknown[]) : undefined,
       terminal: typeof s['terminal'] === 'boolean' ? (s['terminal'] as boolean) : undefined,
@@ -248,6 +250,8 @@ function validateDefEnvelope(data: unknown, label: string): FetchedDef {
     hash: d['hash'] as string,
     version: typeof d['version'] === 'number' ? (d['version'] as number) : undefined,
   };
+  if (typeof d['title'] === 'string') def.title = d['title'];
+  if (typeof d['description'] === 'string') def.description = d['description'];
   const pins = parsePins(d['pins'], label);
   if (pins !== undefined) def.pins = pins;
   return def;

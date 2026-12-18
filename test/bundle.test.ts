@@ -16,6 +16,7 @@ import {
   unpackBundle,
 } from '../src/bundle/index.ts';
 import { manifestToBytes, parseManifestBytes } from '../src/bundle/manifest.ts';
+import { loadDefFile } from '../src/defs.ts';
 import { BUNDLE_GZIP_LEVEL, buildCanonicalTar, collectSourceFiles, gzipDeterministic } from '../src/bundle/tar.ts';
 import { hostileData, hostileFileEntry, hostileHeader, hostilePaxBlocks, hostilePaxPathRecord, hostileTarball } from './helpers.ts';
 
@@ -488,4 +489,78 @@ test('strict reader rejects a non-canonical manifest and a mutated file', () => 
   assert.equal(errorCode(() => inspectBundle(gzipSync(workflowTar))), 'INTEGRITY_MISMATCH');
 
   assert.equal(errorCode(() => inspectBundle(packed.bytes, { limits: { maxExpandedBytes: tar.length - 1 } })), 'BUNDLE_LIMIT');
+});
+
+test('packBundle and inspectBundle preserve step and judge title/description deterministically', () => {
+  const source = tempDir('owenloop-bundle-meta-');
+  const unpackRoot = tempDir('owenloop-bundle-meta-out-');
+  const unpacked = join(unpackRoot, 'unpacked');
+  try {
+    mkdirSync(join(source, 'workflows'), { recursive: true });
+    writeFileSync(
+      join(source, 'bundle.yaml'),
+      [
+        'formatVersion: 2',
+        'package:',
+        '  name: meta-bundle',
+        '  version: "1.0.0"',
+        'workflows:',
+        '  main: workflows/main.yaml',
+        'platforms: []',
+        'integrity:',
+        '  algorithm: sha256',
+        '  files: {}',
+        'capabilities: {}',
+        'lock: {}',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      join(source, 'workflows', 'main.yaml'),
+      [
+        'name: main',
+        'title: Main Workflow',
+        'description: Workflow exercising step and judge metadata in bundles.',
+        'inputs:',
+        '  - name: seed',
+        'steps:',
+        '  - name: draft',
+        '    title: Draft Report',
+        '    description: Produces the initial report from seed.',
+        '    consumes: [seed]',
+        '    produces:',
+        '      - name: report',
+        '        judges:',
+        '          - name: reviewer',
+        '            title: Report Reviewer',
+        '            description: Reviews report accuracy.',
+        '            body: Review the report.',
+        '    body: Draft the report.',
+        '',
+      ].join('\n'),
+    );
+
+    const packed1 = packBundle(source);
+    const packed2 = packBundle(source);
+    assert.equal(packed1.digest, packed2.digest);
+    assert.equal(Buffer.compare(packed1.bytes, packed2.bytes), 0);
+
+    const inspected = inspectBundle(packed1.bytes);
+    assert.equal(inspected.digest, packed1.digest);
+    assert.equal(inspected.manifest.workflows['main'], 'workflows/main.yaml');
+
+    unpackBundle(packed1.bytes, unpacked);
+    const loaded = loadDefFile(join(unpacked, 'workflows', 'main.yaml'));
+    const draft = loaded.steps.find((s) => s.name === 'draft')!;
+    assert.equal(draft.title, 'Draft Report');
+    assert.equal(draft.description, 'Produces the initial report from seed.');
+    assert.equal(draft.produces[0]!.judges![0]!.title, 'Report Reviewer');
+    assert.equal(draft.produces[0]!.judges![0]!.description, 'Reviews report accuracy.');
+    const judge = loaded.steps.find((s) => s.name === 'draft.report.judges.reviewer')!;
+    assert.equal(judge.title, 'Report Reviewer');
+    assert.equal(judge.description, 'Reviews report accuracy.');
+  } finally {
+    rmSync(source, { recursive: true, force: true });
+    rmSync(unpackRoot, { recursive: true, force: true });
+  }
 });

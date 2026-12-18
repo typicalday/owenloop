@@ -11,11 +11,10 @@
  *     child shift reconciliation, `POST /api/host/report_state`).
  */
 import '../harnesses.ts';
-import { existsSync, readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { isAbsolute } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
+import { packageVersion } from '../../../../src/package-version.ts';
 import { resolveBearer } from '../credentials/resolve.ts';
 import { registeredAdapters } from '../harness/registry.ts';
 import { createHostLoop } from '../host/loop.ts';
@@ -65,25 +64,6 @@ function errMsg(error: unknown): string {
 
 function printJson(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value)}\n`);
-}
-
-function readCliVersion(): string {
-  const candidates = [
-    new URL('../../../../package.json', import.meta.url),
-    new URL('../../../package.json', import.meta.url),
-  ].map((u) => fileURLToPath(u));
-  for (const path of candidates) {
-    if (!existsSync(path)) continue;
-    try {
-      const parsed = JSON.parse(readFileSync(path, 'utf8')) as { version?: unknown };
-      if (typeof parsed.version === 'string' && parsed.version.trim().length > 0) {
-        return parsed.version.trim();
-      }
-    } catch {
-      // Try next candidate.
-    }
-  }
-  return '0.0.0';
 }
 
 function resolvePolicyPathFlag(
@@ -438,7 +418,7 @@ async function runStart(args: string[]): Promise<number> {
   const envelope: HostEnvelope = {
     hostname: hostname(),
     platform: process.platform,
-    cliVersion: readCliVersion(),
+    cliVersion: packageVersion(),
     policy: hostEnvelopePolicy(policy, installedHarnesses),
   };
 

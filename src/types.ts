@@ -628,6 +628,58 @@ export interface ArtifactBind {
 }
 
 /** A parsed produce declaration. */
+/**
+ * §24 judge declaration hanging off a singleton produce entry.
+ * Resolved (`bodyFile` read eagerly) into a plain `body` at parse time — no
+ * `bodyFile` on the parsed shape, mirroring `StepDef`.
+ */
+export interface JudgeDef {
+  name: string;
+  /** Optional short human-readable label for display projections (graphs, traces, CLI/MCP). */
+  title?: string;
+  /** Optional plain-English summary of what this judge verifies. */
+  description?: string;
+  body: string;
+  model?: string;
+  inputs?: boolean; // default false: judge sees only the judged value
+  cadence?: string;
+  maxRunsPerDay?: number;
+  /** Declares which kind of executor this judge's synthesized order is for.
+   *  Same opaque-passthrough contract as StepDef.executor — default 'agent'
+   *  when omitted. */
+  executor?: string;
+  /** Required when executor is 'command'; the command string for that executor
+   *  to run. Opaque to the engine — never parsed, never shelled out. */
+  command?: string;
+  /** Optional opaque config object for a non-agent/non-command executor type
+   *  (or additionally alongside `command`). Shape-checked as a plain map
+   *  only (mirrors `x:`'s asExtension contract) — contents never read. */
+  spec?: Record<string, unknown>;
+  /** opaque location hint passed through on the judge's synthesized order.
+   *  Omitted = INHERIT the producing step's `workdir`/`workdirFrom`, so a
+   *  judge reads the same tree the work it judges was produced in. Mutually
+   *  exclusive with workdirFrom, same as StepDef. */
+  workdir?: string;
+  /**
+   * Resolve the judge order's workdir from `<consumedStem>.<dotted.path>` in a
+   * consumed artifact value. Mutually exclusive with workdir. Omitted =
+   * INHERIT the producer's. The named stem is added to the synthesized step's
+   * consumes when it is not already there, so the value passes the engine's
+   * consume-side verification gate.
+   */
+  workdirFrom?: string;
+  /** Routing capabilities for this judge's synthesized step. Omitted =
+   *  INHERIT the producing step's `capabilities`, so a judge routes to the
+   *  same grade of crew as the work it judges instead of being claimable by
+   *  anyone. Set explicitly to route a judge somewhere else; an explicit
+   *  empty list is not accepted (it would reopen the def-silent hole
+   *  deliberately, which no author means to do). */
+  capabilities?: string[];
+  /** Optional exact-match workflow-modifier scope. An omitted scope keeps
+   * this native judge unconditional. */
+  modifiers?: string[];
+}
+
 export interface ProducePattern {
   raw: string;
   kind: ProduceKind;
@@ -653,48 +705,7 @@ export interface ProducePattern {
    * (bodyFile read eagerly) into a plain `body` at parse time — no `bodyFile`
    * on the parsed shape, mirroring StepDef.
    */
-  judges?: Array<{
-    name: string;
-    body: string;
-    model?: string;
-    inputs?: boolean; // default false: judge sees only the judged value
-    cadence?: string;
-    maxRunsPerDay?: number;
-    /** Declares which kind of executor this judge's synthesized order is for.
-     *  Same opaque-passthrough contract as StepDef.executor — default 'agent'
-     *  when omitted. */
-    executor?: string;
-    /** Required when executor is 'command'; the command string for that executor
-     *  to run. Opaque to the engine — never parsed, never shelled out. */
-    command?: string;
-    /** Optional opaque config object for a non-agent/non-command executor type
-     *  (or additionally alongside `command`). Shape-checked as a plain map
-     *  only (mirrors `x:`'s asExtension contract) — contents never read. */
-    spec?: Record<string, unknown>;
-    /** opaque location hint passed through on the judge's synthesized order.
-     *  Omitted = INHERIT the producing step's `workdir`/`workdirFrom`, so a
-     *  judge reads the same tree the work it judges was produced in. Mutually
-     *  exclusive with workdirFrom, same as StepDef. */
-    workdir?: string;
-    /**
-     * Resolve the judge order's workdir from `<consumedStem>.<dotted.path>` in a
-     * consumed artifact value. Mutually exclusive with workdir. Omitted =
-     * INHERIT the producer's. The named stem is added to the synthesized step's
-     * consumes when it is not already there, so the value passes the engine's
-     * consume-side verification gate.
-     */
-    workdirFrom?: string;
-    /** Routing capabilities for this judge's synthesized step. Omitted =
-     *  INHERIT the producing step's `capabilities`, so a judge routes to the
-     *  same grade of crew as the work it judges instead of being claimable by
-     *  anyone. Set explicitly to route a judge somewhere else; an explicit
-     *  empty list is not accepted (it would reopen the def-silent hole
-     *  deliberately, which no author means to do). */
-    capabilities?: string[];
-    /** Optional exact-match workflow-modifier scope. An omitted scope keeps
-     * this native judge unconditional. */
-    modifiers?: string[];
-  }>;
+  judges?: JudgeDef[];
 }
 
 /**
@@ -763,6 +774,10 @@ export interface EscalationDef {
 
 export interface StepDef {
   name: string;
+  /** Optional short human-readable label for display projections (graphs, traces, CLI/MCP). */
+  title?: string;
+  /** Optional plain-English summary of what this step does. */
+  description?: string;
   /** Inputs this step reads — and, by the same declaration, the artifacts it has
    *  authority to judgment-`reject` (§4.1). Consuming is dual-purpose: it gates and
    *  fingerprints the step's firing (§3/§7) AND confers the right to send that
@@ -1003,6 +1018,8 @@ export interface TimelineEvent {
   at: number;                // run.createdAt (ms since epoch)
   endedAt: number;           // run.updatedAt (ms since epoch, last mutation)
   step: string;              // step name
+  stepTitle?: string;        // optional step display title (omitted when absent on StepDef)
+  stepDescription?: string;  // optional step description (omitted when absent on StepDef)
   key: string;               // binding key ("" for plain/reduce, element path for map)
   outcome: string | undefined; // 'ok' | 'no_work' | 'released' | 'failed' | 'skipped' | undefined (open)
   summary: string | undefined;
@@ -1096,7 +1113,9 @@ export type GraphNodeState =
 export interface GraphNode {
   id: string;              // stable identifier: step name or input name
   kind: 'step' | 'input';
-  label: string;              // display label (same as id for now)
+  label: string;           // display label: step.title ?? step.name for steps, input name for inputs
+  title?: string;          // steps only: optional human-readable title (omitted when absent)
+  description?: string;    // steps only: optional human-readable description (omitted when absent)
   terminal?: boolean;      // steps only: declared terminal
   parallel?: number;       // steps only: parallelism setting
   model?: string;          // steps only: model hint

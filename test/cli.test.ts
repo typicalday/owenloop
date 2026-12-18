@@ -689,6 +689,84 @@ test('defs preserves legacy fields while carrying full input schemas and opaque 
   }
 });
 
+test('defs exposes additive stepDetails and optional workflow description while preserving legacy steps and title', () => {
+  const defsDir = mkdtempSync(join(tmpdir(), 'owenloop-cli-defs-step-details-'));
+  try {
+    writeFileSync(join(defsDir, 'titled.yaml'), JSON.stringify({
+      name: 'titled',
+      title: 'Titled Workflow',
+      description: 'Workflow with titled steps and judges.',
+      inputs: [{ name: 'proposal', seedOwed: true }],
+      steps: [
+        {
+          name: 'planner',
+          title: 'Plan Work',
+          description: 'Drafts the plan.',
+          consumes: ['proposal'],
+          produces: [{
+            name: 'plan',
+            judges: [
+              {
+                name: 'quality',
+                title: 'Quality Gate',
+                description: 'Checks plan completeness.',
+                body: 'Check plan.',
+              },
+              {
+                name: 'quick',
+                body: 'Quick check.',
+              },
+            ],
+          }],
+        },
+        {
+          name: 'builder',
+          consumes: ['plan'],
+          produces: ['pr'],
+          terminal: true,
+        },
+      ],
+    }));
+    writeFileSync(join(defsDir, 'minimal.yaml'), JSON.stringify({
+      name: 'minimal',
+      inputs: [{ name: 'seed', seedOwed: true }],
+      steps: [{ name: 'work', consumes: ['seed'], produces: ['out'], terminal: true }],
+    }));
+
+    const { run } = makeCli({ defs: defsDir });
+    const result = run('defs');
+    assert.equal(result.code, 0, result.err);
+    const defs = result.json() as Array<Record<string, unknown>>;
+
+    const titled = defs.find((d) => d.name === 'titled')!;
+    assert.equal(titled.title, 'Titled Workflow');
+    assert.equal(titled.description, 'Workflow with titled steps and judges.');
+    assert.deepEqual(titled.steps, [
+      'planner',
+      'planner.plan.judges.quality',
+      'planner.plan.judges.quick',
+      'builder',
+    ]);
+    assert.deepEqual(titled.stepDetails, [
+      { name: 'planner', title: 'Plan Work', description: 'Drafts the plan.' },
+      { name: 'planner.plan.judges.quality', title: 'Quality Gate', description: 'Checks plan completeness.' },
+      { name: 'planner.plan.judges.quick' },
+      { name: 'builder' },
+    ]);
+
+    const minimal = defs.find((d) => d.name === 'minimal')!;
+    assert.equal(minimal.title, null);
+    assert.equal(Object.hasOwn(minimal, 'description'), false);
+    assert.deepEqual(minimal.steps, ['work']);
+    assert.deepEqual(minimal.stepDetails, [{ name: 'work' }]);
+    const minimalStep = (minimal.stepDetails as Array<Record<string, unknown>>)[0]!;
+    assert.equal(Object.hasOwn(minimalStep, 'title'), false);
+    assert.equal(Object.hasOwn(minimalStep, 'description'), false);
+  } finally {
+    rmSync(defsDir, { recursive: true, force: true });
+  }
+});
+
 // ---- WP-B1: tick/order are reference packets ---------------------------------
 
 test('CLI tick and order read-back are identical reference packets — no authored prompt/command text', () => {

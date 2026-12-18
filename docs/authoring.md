@@ -32,6 +32,8 @@ outputs:               # optional; the workflow's public outputs (its interface 
 
 steps:
   - name: planner
+    title: Plan Work           # optional; short human-readable label (graph label falls back to name)
+    description: …             # optional; plain-English summary of what this step does
     consumes: [proposal]       # plain | map (src[$i]) | reduce (src[*])
     produces:                  # singleton | collection (src[]) | map (src[$i].x)
       - name: plan             # a produce can be a bare name, or {name, schema, ...}:
@@ -552,6 +554,8 @@ steps:
         schema: { type: object, required: [sections] }  # existing, optional
         judges:                                          # NEW, optional list
           - name: completeness
+            title: Completeness Check                    # optional; human-readable label (copied to synthesized judge step)
+            description: Verify every section and claim. # optional; plain-English summary
             body: |
               Evaluate `report`: every section present, no placeholder or TODO
               text, every claim carries a citation. If it falls short, reject
@@ -573,10 +577,16 @@ steps:
                       # above could set its own maxAttempts: to override it
 ```
 
-A judge entry accepts the same `executor:`/`command:`/`spec:` fields as a
-normal step (see [`executor:` above](#executor--declaring-the-executor)) — a
+A judge entry accepts the same `title:`, `description:`, `executor:`, `command:`,
+and `spec:` fields as a normal step (see [`executor:` above](#executor--declaring-the-executor)) — a
 judge can be a deterministic check (a script's exit status) instead of an
-LLM verdict. Note `body:`/`bodyFile:` is still required on every judge
+LLM verdict. Optional string `title:` and `description:` metadata are also
+accepted on normal steps and `calls:`/`callsInterface:` steps; omitting them
+leaves parsed definitions, `hashDef`, and bundles unchanged (no `undefined`
+keys emitted). When present, display projections surface them without altering
+stable step ids — for example, graph nodes use `title ?? name` as their display
+label while keeping `id: name`, and synthesized judge steps mirror their
+authored judge's `title` and `description`. Note `body:`/`bodyFile:` is still required on every judge
 regardless of `executor:` — that requirement is orthogonal to this feature and
 applies even to a `executor: command` judge (the field just goes unread by a
 non-agent dispatcher).
@@ -752,6 +762,8 @@ steps:
     produces: [sandbox]
     body: Provision environment.
   - name: deliver
+    title: Run Delivery      # optional; human-readable label for display projections
+    description: …           # optional; plain-English summary
     calls: delivery          # bare local name; use <package>/<workflow> for a CAS target
     inputs:                  # child input → parent artifact (gate: sandbox green)
       proposal: proposal

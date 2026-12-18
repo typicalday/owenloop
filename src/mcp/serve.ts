@@ -836,7 +836,7 @@ function buildBaselineTools(deps: McpDeps): ToolRegistration[] {
     {
       name: 'get_workflow',
       description:
-		'Inspect a promising catalog entry in full before selecting it: def summary and bundle with steps, consumes/produces, schemas, judges, each step\'s prompt body, model/executor/command, and x extension bags, plus mermaid source and the def content hash/version.',
+		'Inspect a promising catalog entry in full before selecting it: def summary and bundle with optional workflow, step, and judge title/description metadata, steps, consumes/produces, schemas, judges, each step\'s prompt body, model/executor/command, and x extension bags, plus mermaid source and the def content hash/version.',
       inputSchema: {
         type: 'object',
         properties: { name: { type: 'string' } },
