@@ -412,3 +412,43 @@ test('the engine default-construction adapter behaves the same way (no-source En
   const b = new OrderResolver(bare).resolve({ defDigest: digestBare, step: 'cmdstep', key: '' });
   assert.deepEqual(a, b);
 });
+
+test('defInstructionDigest ignores step and judge title/description display metadata', () => {
+  const withoutMeta = buildDef({
+    name: 'digest-meta-invariance',
+    inputs: [{ name: 'seed' }],
+    steps: [{
+      name: 'draft',
+      consumes: ['seed'],
+      body: 'Write the draft.',
+      produces: [{
+        name: 'report',
+        judges: [{ name: 'gate', body: 'Judge the draft.' }],
+      }],
+    }],
+  });
+  const withMeta = buildDef({
+    name: 'digest-meta-invariance',
+    title: 'Workflow Display Title',
+    description: 'Workflow display summary.',
+    inputs: [{ name: 'seed' }],
+    steps: [{
+      name: 'draft',
+      title: 'Draft Report',
+      description: 'Generates the initial report.',
+      consumes: ['seed'],
+      body: 'Write the draft.',
+      produces: [{
+        name: 'report',
+        judges: [{
+          name: 'gate',
+          title: 'Quality Gate',
+          description: 'Reviews the report before approval.',
+          body: 'Judge the draft.',
+        }],
+      }],
+    }],
+  });
+
+  assert.equal(defInstructionDigest(withoutMeta), defInstructionDigest(withMeta));
+});

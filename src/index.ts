@@ -450,6 +450,7 @@ export type {
   InvariantPredicate,
   InvariantViolation,
   JsonSchema,
+  JudgeDef,
   OnCancelDef,
   StepDef,
   ProducePattern,

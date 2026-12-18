@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import { Engine } from '../src/engine.ts';
 import { openStore } from '../src/store.ts';
 import type { Store } from '../src/store.ts';
-import type { ArtifactData, WorkflowDef } from '../src/types.ts';
+import type { ArtifactData, JudgeDef, WorkflowDef } from '../src/types.ts';
 import { DefError, buildDef, hashDef, validateDef } from '../src/defs.ts';
 import { modelCheck } from '../src/model.ts';
 
@@ -1088,4 +1088,84 @@ test('judges: (F29.6) the docstring inheritance guarantee now holds for every ju
       `judge '${judge.name}' cannot resolve its inherited workdirFrom stem`,
     );
   }
+});
+
+test('judges: title and description parse onto JudgeDef, copy onto synthesized StepDef, and preserve omission parity', () => {
+  const d = buildDef({
+    name: 'titledJudges',
+    inputs: [{ name: 'question', seedOwed: true }],
+    steps: [{
+      name: 'researcher',
+      consumes: ['question'],
+      produces: [{
+        name: 'report',
+        judges: [
+          {
+            name: 'completeness',
+            title: 'Completeness Check',
+            description: 'Ensures all sub-questions are answered.',
+            body: 'evaluate completeness',
+          },
+          {
+            name: 'rigor',
+            body: 'evaluate rigor',
+          },
+        ],
+      }],
+    }],
+  });
+  assert.deepEqual(validateDef(d), []);
+
+  const producer = d.steps.find((s) => s.name === 'researcher')!;
+  const authoredJudges: JudgeDef[] = producer.produces[0]!.judges!;
+  assert.equal(authoredJudges[0]!.title, 'Completeness Check');
+  assert.equal(authoredJudges[0]!.description, 'Ensures all sub-questions are answered.');
+  assert.equal(Object.hasOwn(authoredJudges[1]!, 'title'), false);
+  assert.equal(Object.hasOwn(authoredJudges[1]!, 'description'), false);
+
+  const completenessStep = d.steps.find((s) => s.name === 'researcher.report.judges.completeness')!;
+  assert.equal(completenessStep.title, 'Completeness Check');
+  assert.equal(completenessStep.description, 'Ensures all sub-questions are answered.');
+
+  const rigorStep = d.steps.find((s) => s.name === 'researcher.report.judges.rigor')!;
+  assert.equal(Object.hasOwn(rigorStep, 'title'), false);
+  assert.equal(Object.hasOwn(rigorStep, 'description'), false);
+});
+
+test('judges: validateDef rejects synthesized judge title or description mismatch against authored JudgeDef', () => {
+  const base = buildDef({
+    name: 'judgeParity',
+    inputs: [{ name: 'question', seedOwed: true }],
+    steps: [{
+      name: 'researcher',
+      consumes: ['question'],
+      produces: [{
+        name: 'report',
+        judges: [{
+          name: 'completeness',
+          title: 'Completeness Check',
+          description: 'Checks coverage.',
+          body: 'evaluate completeness',
+        }],
+      }],
+    }],
+  });
+
+  const titleDrift = structuredClone(base);
+  const titleStep = titleDrift.steps.find((s) => s.name === 'researcher.report.judges.completeness')!;
+  titleStep.title = 'Different Title';
+  const titleErrors = validateDef(titleDrift);
+  assert.ok(
+    titleErrors.some((e) => e.includes("judge step 'researcher.report.judges.completeness' title must match")),
+    `expected title mismatch error, got: ${JSON.stringify(titleErrors)}`,
+  );
+
+  const descDrift = structuredClone(base);
+  const descStep = descDrift.steps.find((s) => s.name === 'researcher.report.judges.completeness')!;
+  delete descStep.description;
+  const descErrors = validateDef(descDrift);
+  assert.ok(
+    descErrors.some((e) => e.includes("judge step 'researcher.report.judges.completeness' description must match")),
+    `expected description mismatch error, got: ${JSON.stringify(descErrors)}`,
+  );
 });

@@ -4644,3 +4644,214 @@ test('parseDef rejects a non-string maxLease:', () => {
     (e: unknown) => e instanceof DefError && /run'\.maxLease must be a string/.test((e as Error).message),
   );
 });
+
+test('parseDef parses optional step title and description with omission parity on normal and calls steps', () => {
+  const d = parseDef({
+    name: 'titled-steps',
+    inputs: [{ name: 'seed' }],
+    steps: [
+      {
+        name: 'both',
+        title: 'Plan Work',
+        description: 'Drafts the execution plan from the seed input.',
+        consumes: ['seed'],
+        produces: ['plan'],
+      },
+      {
+        name: 'title-only',
+        title: 'Build Artifact',
+        consumes: ['plan'],
+        produces: ['artifact'],
+      },
+      {
+        name: 'desc-only',
+        description: 'Reviews the built artifact.',
+        consumes: ['artifact'],
+        produces: ['review'],
+      },
+      {
+        name: 'neither',
+        consumes: ['review'],
+        produces: ['checked'],
+      },
+      {
+        name: 'delegate-both',
+        title: 'Run Child',
+        description: 'Delegates release to child workflow.',
+        calls: 'child',
+        inputs: { seed: 'checked' },
+        produces: ['released'],
+      },
+      {
+        name: 'delegate-neither',
+        calls: 'child',
+        inputs: { seed: 'released' },
+        produces: ['done'],
+      },
+    ],
+  });
+
+  const byName = new Map(d.steps.map((s) => [s.name, s]));
+  assert.equal(byName.get('both')!.title, 'Plan Work');
+  assert.equal(byName.get('both')!.description, 'Drafts the execution plan from the seed input.');
+
+  assert.equal(byName.get('title-only')!.title, 'Build Artifact');
+  assert.equal(Object.hasOwn(byName.get('title-only')!, 'description'), false);
+
+  assert.equal(Object.hasOwn(byName.get('desc-only')!, 'title'), false);
+  assert.equal(byName.get('desc-only')!.description, 'Reviews the built artifact.');
+
+  assert.equal(Object.hasOwn(byName.get('neither')!, 'title'), false);
+  assert.equal(Object.hasOwn(byName.get('neither')!, 'description'), false);
+
+  assert.equal(byName.get('delegate-both')!.title, 'Run Child');
+  assert.equal(byName.get('delegate-both')!.description, 'Delegates release to child workflow.');
+
+  assert.equal(Object.hasOwn(byName.get('delegate-neither')!, 'title'), false);
+  assert.equal(Object.hasOwn(byName.get('delegate-neither')!, 'description'), false);
+});
+
+test('parseDef rejects non-string title and description on normal steps, calls steps, and judges', () => {
+  const badValues: unknown[] = [123, true, null, ['a'], { text: 'a' }];
+  for (const bad of badValues) {
+    for (const field of ['title', 'description'] as const) {
+      assert.throws(
+        () =>
+          parseDef({
+            name: 'bad-step',
+            inputs: [{ name: 'seed' }],
+            steps: [{ name: 'worker', consumes: ['seed'], produces: ['out'], [field]: bad }],
+          }),
+        (e: unknown) => e instanceof DefError && new RegExp(`step 'worker'\\.${field} must be a string`).test((e as Error).message),
+      );
+
+      assert.throws(
+        () =>
+          parseDef({
+            name: 'bad-calls',
+            inputs: [{ name: 'seed' }],
+            steps: [{ name: 'sub', calls: 'child', inputs: { a: 'seed' }, produces: ['out'], [field]: bad }],
+          }),
+        (e: unknown) => e instanceof DefError && new RegExp(`step 'sub'\\.${field} must be a string`).test((e as Error).message),
+      );
+
+      assert.throws(
+        () =>
+          parseDef({
+            name: 'bad-judge',
+            inputs: [{ name: 'seed' }],
+            steps: [{
+              name: 'worker',
+              consumes: ['seed'],
+              produces: [{ name: 'out', judges: [{ name: 'gate', body: 'check', [field]: bad }] }],
+            }],
+          }),
+        (e: unknown) => e instanceof DefError && new RegExp(`judge 'gate'\\.${field} must be a string`).test((e as Error).message),
+      );
+    }
+  }
+});
+
+test('expandIncludes preserves step and judge title and description verbatim without alias prefixing', () => {
+  const child = parseDef({
+    name: 'review-cycle',
+    inputs: [{ name: 'input' }],
+    steps: [{
+      name: 'author',
+      title: 'Author Draft',
+      description: 'Writes the initial draft.',
+      consumes: ['input'],
+      produces: [{
+        name: 'draft',
+        judges: [{
+          name: 'quality',
+          title: 'Quality Gate',
+          description: 'Checks draft clarity and accuracy.',
+          body: 'Verify quality',
+        }],
+      }],
+    }],
+  });
+
+  const parent = parseDef({
+    name: 'outer',
+    inputs: [{ name: 'proposal' }],
+    steps: [{
+      include: 'review-cycle',
+      as: 'phase1',
+      inputs: { input: 'proposal' },
+    }],
+  });
+
+  const expanded = expandIncludes(parent, (name) => (name === 'review-cycle' ? child : undefined));
+  assert.deepEqual(validateDef(expanded), []);
+
+  const authorStep = expanded.steps.find((s) => s.name === 'phase1.author')!;
+  assert.equal(authorStep.title, 'Author Draft');
+  assert.equal(authorStep.description, 'Writes the initial draft.');
+  assert.equal(authorStep.produces[0]!.judges![0]!.title, 'Quality Gate');
+  assert.equal(authorStep.produces[0]!.judges![0]!.description, 'Checks draft clarity and accuracy.');
+
+  const judgeStep = expanded.steps.find((s) => s.name === 'phase1.author.draft.judges.quality')!;
+  assert.equal(judgeStep.title, 'Quality Gate');
+  assert.equal(judgeStep.description, 'Checks draft clarity and accuracy.');
+});
+
+test('hashDef stays byte-identical when step/judge metadata is omitted and changes deterministically when set', () => {
+  const baselineA = parseDef({
+    name: 'hashed',
+    inputs: [{ name: 'seed' }],
+    steps: [{
+      name: 'worker',
+      consumes: ['seed'],
+      produces: [{ name: 'out', judges: [{ name: 'gate', body: 'check it' }] }],
+    }],
+  });
+  const baselineB = parseDef({
+    name: 'hashed',
+    inputs: [{ name: 'seed' }],
+    steps: [{
+      name: 'worker',
+      consumes: ['seed'],
+      produces: [{ name: 'out', judges: [{ name: 'gate', body: 'check it' }] }],
+    }],
+  });
+  const withStepTitle = parseDef({
+    name: 'hashed',
+    inputs: [{ name: 'seed' }],
+    steps: [{
+      name: 'worker',
+      title: 'Worker Step',
+      consumes: ['seed'],
+      produces: [{ name: 'out', judges: [{ name: 'gate', body: 'check it' }] }],
+    }],
+  });
+  const withStepTitleRepeat = parseDef({
+    name: 'hashed',
+    inputs: [{ name: 'seed' }],
+    steps: [{
+      name: 'worker',
+      title: 'Worker Step',
+      consumes: ['seed'],
+      produces: [{ name: 'out', judges: [{ name: 'gate', body: 'check it' }] }],
+    }],
+  });
+  const withJudgeMeta = parseDef({
+    name: 'hashed',
+    inputs: [{ name: 'seed' }],
+    steps: [{
+      name: 'worker',
+      title: 'Worker Step',
+      consumes: ['seed'],
+      produces: [{
+        name: 'out',
+        judges: [{ name: 'gate', title: 'Gate Review', description: 'Checks output', body: 'check it' }],
+      }],
+    }],
+  });
+
+  assert.equal(hashDef(baselineA), hashDef(baselineB));
+  assert.notEqual(hashDef(baselineA), hashDef(withStepTitle));
+  assert.equal(hashDef(withStepTitle), hashDef(withStepTitleRepeat));
+  assert.notEqual(hashDef(withStepTitle), hashDef(withJudgeMeta));
+});
