@@ -867,10 +867,21 @@ export interface ObservedShiftViolation {
   detail: string;
 }
 
+export interface BlockedDefDigestRecord {
+  workflow: string;
+  defDigest: string;
+  step: string;
+  reason: string;
+  at: number;
+}
+
 export interface ObservedShiftReport {
   id: string;
   observedState: ObservedShiftState;
   appliedRevision: number;
+  shiftId?: string | null;
+  reason?: string | null;
+  blockedDefDigests?: BlockedDefDigestRecord[];
   activeAgents: number;
   inFlight: number;
   violations?: ObservedShiftViolation[];

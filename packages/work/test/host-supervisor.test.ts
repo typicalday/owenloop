@@ -429,8 +429,8 @@ test('host-e2e: out-of-ceiling directive is reported policy_denied and spawns no
     assert.equal(firstReport.length, 1);
     assert.equal(firstReport[0]!.id, 'shift-denied-1');
     assert.equal(firstReport[0]!.observedState, 'policy_denied');
-    assert.ok(firstReport[0]!.violations?.some((v) => v.dimension === 'crew'));
-    assert.ok(firstReport[0]!.violations?.some((v) => v.dimension === 'harness'));
+    assert.match(firstReport[0]!.reason ?? '', /\bcrew:/);
+    assert.match(firstReport[0]!.reason ?? '', /\bharness:/);
 
     // Confirm NO child shift was spawned under h/.
     const hRoot = hostManagedShiftsRoot(stateBase);

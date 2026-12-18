@@ -555,7 +555,16 @@ test('hub client: api/host envelope desired_shifts and report_state wire shapes'
   assert.equal(captured[0]!.url, 'https://hub.example/api/host/envelope');
   assert.equal(captured[0]!.headers['authorization'], 'Bearer tok-123');
   assert.equal(captured[0]!.headers['content-type'], 'application/json');
-  assert.deepEqual(captured[0]!.body, envelopeReq);
+  assert.deepEqual(captured[0]!.body, {
+    ...envelopeReq,
+    policy: {
+      ...envelopeReq.policy,
+      allowedCapabilities: [],
+      allowedHarnesses: {},
+      maxConcurrentAgents: 4,
+      dispatchCap: 4,
+    },
+  });
 
   // GET /api/host/desired_shifts
   const desiredPayload = {
@@ -608,7 +617,19 @@ test('hub client: api/host envelope desired_shifts and report_state wire shapes'
   assert.equal(captured[2]!.method, 'POST');
   assert.equal(captured[2]!.url, 'https://hub.example/api/host/report_state');
   assert.equal(captured[2]!.headers['authorization'], 'Bearer tok-123');
-  assert.deepEqual(captured[2]!.body, reportReq);
+  assert.deepEqual(captured[2]!.body, {
+    shifts: [
+      {
+        id: 'shift-1',
+        observedState: 'policy_denied',
+        appliedRevision: 7,
+        shiftId: null,
+        reason: "crew: crew 'bad' denied",
+        blockedDefDigests: [],
+        updatedAt: Date.parse('2026-12-17T00:00:01Z'),
+      },
+    ],
+  });
 
   // Malformed response rejections (non-object, ok !== true, missing desired_shifts fields)
   const badEnvelope = client(fakeFetch(captured, { body: { ok: false } }));
