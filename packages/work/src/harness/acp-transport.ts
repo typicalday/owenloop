@@ -55,7 +55,59 @@ export const ACP_PROTOCOL_VERSION = 1;
 const OWENLOOP_MCP_NAME = 'owenloop';
 const CLIENT_INFO = { name: 'owenloop', version: '0.1.0' } as const;
 const SETUP_TIMEOUT_MS = 30_000;
-const PROMPT_TIMEOUT_MS = 60 * 60_000;
+/**
+ * Default wall-clock ceiling for one ACP `session/prompt` turn (90 minutes).
+ * Bounded liveness is enforced independently by the 3m/10m inactivity watchdog
+ * (`DEFAULT_ACP_IDLE_TIMEOUT_MS` / `DEFAULT_ACP_TOOL_IDLE_TIMEOUT_MS`), so
+ * long, actively progressing build/test turns are not killed at 60m right
+ * before submitting.
+ */
+export const DEFAULT_ACP_PROMPT_TIMEOUT_MS = 90 * 60_000;
+export const MIN_ACP_PROMPT_TIMEOUT_MS = 1_000;
+/** 6 hours — safely below Node's 32-bit `setTimeout` limit (~24.8 days). */
+export const MAX_ACP_PROMPT_TIMEOUT_MS = 6 * 60 * 60_000;
+export const ACP_PROMPT_TIMEOUT_ENV = 'OWENLOOP_PROMPT_TIMEOUT_MS';
+
+function parseBoundedPromptTimeoutMs(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^[0-9]+$/u.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < MIN_ACP_PROMPT_TIMEOUT_MS ||
+    parsed > MAX_ACP_PROMPT_TIMEOUT_MS
+  ) {
+    return undefined;
+  }
+  return parsed;
+}
+
+/**
+ * Resolve the effective ACP `session/prompt` wall-clock timeout (ms).
+ * Precedence: valid `OWENLOOP_PROMPT_TIMEOUT_MS` env var → `configPromptTimeoutMs`
+ * → `DEFAULT_ACP_PROMPT_TIMEOUT_MS` (90 minutes).
+ *
+ * Only canonical base-10 integer strings within
+ * `[MIN_ACP_PROMPT_TIMEOUT_MS, MAX_ACP_PROMPT_TIMEOUT_MS]` are accepted;
+ * malformed or out-of-range values fall back to the configured default.
+ */
+export function resolveAcpPromptTimeoutMs(
+  env: Record<string, string | undefined> = process.env,
+  configPromptTimeoutMs?: number,
+): number {
+  const envPrompt = parseBoundedPromptTimeoutMs(env[ACP_PROMPT_TIMEOUT_ENV]);
+  if (envPrompt !== undefined) return envPrompt;
+  if (
+    configPromptTimeoutMs !== undefined &&
+    Number.isSafeInteger(configPromptTimeoutMs) &&
+    configPromptTimeoutMs >= MIN_ACP_PROMPT_TIMEOUT_MS &&
+    configPromptTimeoutMs <= MAX_ACP_PROMPT_TIMEOUT_MS
+  ) {
+    return configPromptTimeoutMs;
+  }
+  return DEFAULT_ACP_PROMPT_TIMEOUT_MS;
+}
 /**
  * Default inactivity ceiling during an active `session/prompt` turn when no
  * tool call is currently in progress. Catches deadlocked ACP servers (e.g. an
@@ -214,6 +266,8 @@ export interface AcpAdapterConfig {
   idleTimeoutMs?: number;
   /** Optional silence timeout (ms) while at least one tool call is in progress. */
   toolIdleTimeoutMs?: number;
+  /** Optional wall-clock timeout (ms) for one `session/prompt` turn. */
+  promptTimeoutMs?: number;
 }
 
 function isPlainMap(v: unknown): v is Record<string, unknown> {
@@ -843,7 +897,12 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
     resume(): void;
   }
 
-  function resolveIdleTimeouts(args: DeliverArgs): { idleTimeoutMs: number; toolIdleTimeoutMs: number } {
+  function resolveTurnTimeouts(args: DeliverArgs): {
+    idleTimeoutMs: number;
+    toolIdleTimeoutMs: number;
+    promptTimeoutMs: number;
+    invalidPromptEnv: boolean;
+  } {
     const parsePositiveMs = (raw: string | undefined): number | undefined => {
       if (raw === undefined || raw.trim() === '') return undefined;
       const n = Number(raw);
@@ -860,7 +919,13 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
       envToolIdle ??
       config.toolIdleTimeoutMs ??
       Math.max(idleTimeoutMs, DEFAULT_ACP_TOOL_IDLE_TIMEOUT_MS);
-    return { idleTimeoutMs, toolIdleTimeoutMs };
+    const rawPromptEnv = process.env[ACP_PROMPT_TIMEOUT_ENV];
+    const invalidPromptEnv =
+      rawPromptEnv !== undefined &&
+      rawPromptEnv.trim() !== '' &&
+      parseBoundedPromptTimeoutMs(rawPromptEnv) === undefined;
+    const promptTimeoutMs = resolveAcpPromptTimeoutMs(process.env, config.promptTimeoutMs);
+    return { idleTimeoutMs, toolIdleTimeoutMs, promptTimeoutMs, invalidPromptEnv };
   }
 
   async function openClient(
@@ -1118,9 +1183,20 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
     reportExit: (exitCode: number | null, error: string | undefined) => void,
     clearAbortListener: () => void,
     bindActivityTracker: (tracker: AcpActivityTracker | undefined) => void,
-    timeouts: { idleTimeoutMs: number; toolIdleTimeoutMs: number },
+    timeouts: {
+      idleTimeoutMs: number;
+      toolIdleTimeoutMs: number;
+      promptTimeoutMs: number;
+      invalidPromptEnv: boolean;
+    },
     signal?: AbortSignal,
   ): Promise<void> {
+    if (timeouts.invalidPromptEnv) {
+      onEvent({
+        kind: 'progress',
+        text: `ignoring invalid ${ACP_PROMPT_TIMEOUT_ENV} (must be an integer between ${MIN_ACP_PROMPT_TIMEOUT_MS} and ${MAX_ACP_PROMPT_TIMEOUT_MS}); using ${timeouts.promptTimeoutMs}ms`,
+      });
+    }
     const inFlightToolCalls = new Set<string>();
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let pauseDepth = 0;
@@ -1182,7 +1258,7 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
           sessionId: session.sessionId,
           prompt: [{ type: 'text', text }],
         },
-        PROMPT_TIMEOUT_MS,
+        timeouts.promptTimeoutMs,
       );
       promptPromise.catch(noop);
       session.activePrompt = promptPromise;
@@ -1291,7 +1367,7 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
         reportExit,
         clearAbortListener,
         (tracker) => { activityTracker = tracker; },
-        resolveIdleTimeouts(args),
+        resolveTurnTimeouts(args),
         args.streamRecoverySignal,
       );
       return ref;
@@ -1380,7 +1456,7 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
         reportExit,
         clearAbortListener,
         (tracker) => { activityTracker = tracker; },
-        resolveIdleTimeouts(args),
+        resolveTurnTimeouts(args),
         args.streamRecoverySignal,
       );
     },

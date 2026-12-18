@@ -585,6 +585,30 @@ const CAPACITY_RELEASE_COOLDOWN_MAX_MS = 300_000;
 type CapacityReleaseReason = 'dispatch-cap-full' | 'agent-cap-full';
 
 /**
+ * Bounded exponential backoff for non-permanent order refusals
+ * (`verification-failed` that is not a local runtime incompatibility, and
+ * `metadata-unavailable`). The claim is handed back to the hub immediately so
+ * an eligible sibling shift can pick it up, while this shift cools down
+ * targeted polls of that workflow (60s -> 120s -> 240s -> 300s) instead of
+ * hot-looping claim/release every wake.
+ */
+export const REFUSAL_COOLDOWN_BASE_MS = 60_000;
+export const REFUSAL_COOLDOWN_MAX_MS = 300_000;
+/**
+ * Bounded finite workflow-level cooldown for orders refused due to a local
+ * runtime incompatibility (`incompatible-engine-version`). Unlike transient
+ * refusals, these entries do NOT schedule `refusalCooldownDueAt` wakeups on an
+ * unchanged cursor; once the hub actually advances (`changed: true`) and the
+ * cooldown has elapsed, the shift probes the workflow once so a multi-digest
+ * (`calls:`) or sibling-advanced workflow recovers cleanly without restarting.
+ */
+export const INCOMPAT_COOLDOWN_BASE_MS = 120_000;
+export const INCOMPAT_COOLDOWN_MAX_MS = 600_000;
+const MAX_INCOMPATIBLE_DIGESTS = 500;
+const MAX_REFUSAL_COOLDOWN_ENTRIES = 1_000;
+type RefusalCooldownReason = 'verification-failed' | 'metadata-unavailable';
+
+/**
  * THE PER-STEP FAILURE BRAKE.
  *
  * Every in-flight guard in this file keys on the RUN id — `liveRuns`,
@@ -735,6 +759,33 @@ function scheduleWithInterval(fn: () => void, everyMs: number): () => void {
 /** The identity a storm repeats on. `key` is '' for an unfanned step. */
 function stepBrakeKey(workflow: string, step: string, key: string | undefined): string {
   return `${workflow}\u0000${step}\u0000${key ?? ''}`;
+}
+
+/** Per-order refusal identity for verification/metadata cooldowns. */
+function refusalCooldownKey(workflow: string, step: string, defDigest: string | undefined): string {
+  return `${workflow}\u0000${step}\u0000${defDigest ?? ''}`;
+}
+
+/**
+ * True when an order verification failure is a permanent local runtime
+ * incompatibility (bundle requires a newer Owenloop version or an unsupported
+ * runtime feature). Such bundles cannot become compatible without upgrading
+ * and restarting this shift process.
+ */
+function isRuntimeIncompatibleError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let cur: unknown = error;
+  for (let depth = 0; depth <= MAX_CAUSE_DEPTH && cur !== undefined && cur !== null; depth += 1) {
+    if (seen.has(cur)) break;
+    seen.add(cur);
+    if (typeof cur === 'object' && (cur as { code?: unknown }).code === 'RUNTIME_INCOMPATIBLE') {
+      return true;
+    }
+    cur = cur instanceof Error ? (cur as { cause?: unknown }).cause : undefined;
+  }
+  return /incompatible with this Owenloop runtime|bundle requires Owenloop >=|bundle requires unsupported Owenloop runtime feature/iu.test(
+    errMsg(error),
+  );
 }
 
 /**
@@ -888,6 +939,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 
   function servingFiltersChanged(): void {
     servingGeneration++;
+    clearTransientRefusalCooldowns();
     resetIdlePolling();
   }
   let idlePollMs = opts.pollIntervalMs;
@@ -944,9 +996,49 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
    * Drives a sweep without a hub cursor move, so a brake never waits forever. */
   let brakeSweepDueAt: number | undefined;
   function hasWorkToPoll(): boolean {
+    const refusalDue = refusalCooldownDueAt !== undefined && monotonicNow() >= refusalCooldownDueAt;
     return pendingCandidates.size > 0 || sweepOwed || sweptServingGeneration !== servingGeneration
-      || brakeSweepDueAt !== undefined || capacityCooldownDueAt !== undefined;
+      || brakeSweepDueAt !== undefined || capacityCooldownDueAt !== undefined || refusalDue;
   }
+  /**
+   * Digests proven permanently incompatible with this running Owenloop binary
+   * (e.g. `bundle requires Owenloop >= ...` or unsupported runtime feature).
+   * Remembered for the process lifetime (bounded) so the upgrade warning is
+   * emitted once per digest and redundant verification I/O is skipped.
+   */
+  const incompatibleDigests = new Map<string, string>();
+  /**
+   * Recently refused orders (`verification-failed` and `metadata-unavailable`)
+   * whose Hub claim was released immediately.
+   *
+   * - Transient refusals (`wakeOnExpiry: true`) use bounded exponential backoff
+   *   (`REFUSAL_COOLDOWN_BASE_MS` .. `REFUSAL_COOLDOWN_MAX_MS`) and schedule a
+   *   wakeup via `refusalCooldownDueAt` on expiry.
+   * - Runtime-incompatibility refusals (`wakeOnExpiry: false`) use a bounded
+   *   finite backoff (`INCOMPAT_COOLDOWN_BASE_MS` .. `INCOMPAT_COOLDOWN_MAX_MS`)
+   *   without scheduling idle wakeups: if the hub cursor never moves, this
+   *   shift causes zero wakeups/churn; once the hub advances (`changed: true`)
+   *   after expiry, the workflow is probed once so a multi-digest (`calls:`) or
+   *   sibling-advanced workflow can recover automatically.
+   */
+  const refusalCooldown = new Map<string, {
+    workflow: string;
+    step: string;
+    defDigest: string;
+    reason: RefusalCooldownReason;
+    runtimeIncompatible: boolean;
+    wakeOnExpiry: boolean;
+    retryAt: number;
+  }>();
+  const refusalCooldownStreak = new Map<string, {
+    workflow: string;
+    reason: RefusalCooldownReason;
+    runtimeIncompatible: boolean;
+    streak: number;
+    updatedAt: number;
+  }>();
+  /** Earliest transient refusal-cooldown deadline; never set by runtime-incompatible entries. */
+  let refusalCooldownDueAt: number | undefined;
   /**
    * Recently capacity-released stable orders. This is deliberately separate
    * from `stepBrake`: a worker failure leaves its claim to lapse, while a
@@ -1014,6 +1106,116 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
   /** Bumped whenever a ping starts or is forced due, so a ping that completes
    *  after a force does not stamp the cadence over that force. */
   let presenceGeneration = 0;
+
+  function refreshRefusalCooldownDueAt(): void {
+    let earliest: number | undefined;
+    for (const entry of refusalCooldown.values()) {
+      if (!entry.wakeOnExpiry || !Number.isFinite(entry.retryAt)) continue;
+      earliest = earliest === undefined ? entry.retryAt : Math.min(earliest, entry.retryAt);
+    }
+    refusalCooldownDueAt = earliest;
+  }
+
+  function pruneExpiredRefusalCooldown(now = monotonicNow()): void {
+    let changed = false;
+    for (const [key, entry] of refusalCooldown) {
+      if (entry.retryAt <= now) {
+        refusalCooldown.delete(key);
+        changed = true;
+      }
+    }
+    const streakTtlMs = Math.max(REFUSAL_COOLDOWN_MAX_MS, INCOMPAT_COOLDOWN_MAX_MS) * 2;
+    for (const [key, entry] of refusalCooldownStreak) {
+      if (!refusalCooldown.has(key) && now - entry.updatedAt >= streakTtlMs) {
+        refusalCooldownStreak.delete(key);
+      }
+    }
+    if (changed) refreshRefusalCooldownDueAt();
+  }
+
+  function clearTransientRefusalCooldowns(): void {
+    let changed = false;
+    for (const [key, entry] of refusalCooldown) {
+      if (!entry.runtimeIncompatible) {
+        refusalCooldown.delete(key);
+        changed = true;
+      }
+    }
+    for (const [key, entry] of refusalCooldownStreak) {
+      if (!entry.runtimeIncompatible) {
+        refusalCooldownStreak.delete(key);
+      }
+    }
+    if (changed) refreshRefusalCooldownDueAt();
+  }
+
+  function clearWorkflowRefusalStreaks(workflow: string): void {
+    for (const [key, entry] of refusalCooldownStreak) {
+      if (entry.workflow === workflow) refusalCooldownStreak.delete(key);
+    }
+  }
+
+  /** Record a permanently incompatible digest; returns true only the first time it is seen. */
+  function recordIncompatibleDigest(digest: string, detail: string): boolean {
+    if (incompatibleDigests.has(digest)) return false;
+    if (incompatibleDigests.size >= MAX_INCOMPATIBLE_DIGESTS) {
+      const oldest = incompatibleDigests.keys().next().value;
+      if (oldest !== undefined) incompatibleDigests.delete(oldest);
+    }
+    incompatibleDigests.set(digest, detail);
+    return true;
+  }
+
+  function armRefusalCooldown(
+    workflow: string,
+    order: WorkOrder,
+    reason: RefusalCooldownReason,
+    runtimeIncompatible: boolean,
+  ): void {
+    const now = monotonicNow();
+    pruneExpiredRefusalCooldown(now);
+    const digest = typeof order.defDigest === 'string' ? order.defDigest : '';
+    const key = refusalCooldownKey(workflow, order.step, digest);
+    const existing = refusalCooldown.get(key);
+    if (existing !== undefined && existing.retryAt > now) return;
+    const prev = refusalCooldownStreak.get(key);
+    const streak = prev !== undefined && prev.reason === reason && prev.runtimeIncompatible === runtimeIncompatible
+      ? prev.streak + 1
+      : 1;
+    if (!refusalCooldownStreak.has(key) && refusalCooldownStreak.size >= MAX_REFUSAL_COOLDOWN_ENTRIES) {
+      const oldestStreak = refusalCooldownStreak.keys().next().value;
+      if (oldestStreak !== undefined) refusalCooldownStreak.delete(oldestStreak);
+    }
+    refusalCooldownStreak.set(key, { workflow, reason, runtimeIncompatible, streak, updatedAt: now });
+    const baseMs = runtimeIncompatible ? INCOMPAT_COOLDOWN_BASE_MS : REFUSAL_COOLDOWN_BASE_MS;
+    const maxMs = runtimeIncompatible ? INCOMPAT_COOLDOWN_MAX_MS : REFUSAL_COOLDOWN_MAX_MS;
+    const delayMs = Math.min(maxMs, baseMs * (2 ** (streak - 1)));
+    if (!refusalCooldown.has(key) && refusalCooldown.size >= MAX_REFUSAL_COOLDOWN_ENTRIES) {
+      const oldest = refusalCooldown.keys().next().value;
+      if (oldest !== undefined) refusalCooldown.delete(oldest);
+    }
+    refusalCooldown.set(key, {
+      workflow,
+      step: order.step,
+      defDigest: digest,
+      reason,
+      runtimeIncompatible,
+      wakeOnExpiry: !runtimeIncompatible,
+      retryAt: now + delayMs,
+    });
+    refreshRefusalCooldownDueAt();
+  }
+
+  function workflowRefusalCooldownActive(workflow: string): boolean {
+    const now = monotonicNow();
+    pruneExpiredRefusalCooldown(now);
+    for (const entry of refusalCooldown.values()) {
+      if (entry.workflow === workflow && entry.retryAt > now) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   function refreshCapacityCooldownDueAt(): void {
     let earliest: number | undefined;
@@ -1795,6 +1997,29 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	pendingCandidates.delete(run);
 	continue;
       }
+      const queuedIncompat = candidate.order.defDigest !== undefined
+	? incompatibleDigests.get(candidate.order.defDigest)
+	: undefined;
+      if (queuedIncompat !== undefined) {
+	pendingCandidates.delete(run);
+	const message = `bundle digest '${candidate.order.defDigest}' is incompatible with this Owenloop runtime: ${queuedIncompat} — handing the queued claim back to the hub`;
+	opts.err(`[${candidate.workflow}/${run}] ${message}`);
+	emit({
+	  type: 'order-dropped',
+	  workflow: candidate.workflow,
+	  run,
+	  step: candidate.order.step,
+	  reason: 'verification-failed',
+	  message,
+	});
+	releaseClaim(
+	  candidate.workflow,
+	  run,
+	  clampReason(`verification-failed: incompatible-engine-version: ${queuedIncompat}`),
+	);
+	armRefusalCooldown(candidate.workflow, candidate.order, 'verification-failed', true);
+	continue;
+      }
       // Even at full capacity, keep scanning so a configured local hold is a
       // real deadline rather than one deferred until another child exits.
       if (remaining <= 0) continue;
@@ -1869,6 +2094,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       if (!liveOrReserved.has(run)) runBrakeKey.delete(run);
     }
     pruneExpiredCapacityCooldown();
+    pruneExpiredRefusalCooldown();
     /**
      * PHASE 4, for the work-dir reaper only. `polled` is the set of workflows
      * whose `whats_next` SUCCEEDED this sweep — a workflow whose call threw is
@@ -1967,17 +2193,24 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       claimed.add(order.run);
     };
     /**
-     * Refuse an order because this shift lacks capacity, then hand its claim
-     * back so a sibling daemon may dispatch it immediately.
+     * Refuse an order and hand its claim back immediately so an eligible
+     * sibling shift may dispatch it without waiting for the 120s pickup window.
      */
     const releaseOrder = (
       workflow: string,
       order: WorkOrder,
       reason: OrderDroppedEvent['reason'],
       message: string,
+      releaseReason?: string,
     ): void => {
+      // Defense in depth: never release a claim that a live local child
+      // already holds on this shift.
+      if (liveRuns.has(order.run) || workerRuns.has(order.run)) {
+	claimed.add(order.run);
+	return;
+      }
       dropOrder(workflow, order, reason, message);
-      releaseClaim(workflow, order.run, formatReleaseReason(reason, message));
+      releaseClaim(workflow, order.run, clampReason(releaseReason ?? formatReleaseReason(reason, message)));
       // Re-arm the next sweep, but only for the two TRANSIENT reasons — see
       // `SweepResult.releasedForCapacity` for why `agent-lane-closed` is not
       // one of them. The independent cooldown prevents a busy cursor from
@@ -2027,6 +2260,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       // mistakes damping for an empty response. The inbox call and other
       // workflows remain eligible.
       if (workflowCapacityCooldownActive(wf, remaining, agentRoom)) continue;
+      if (workflowRefusalCooldownActive(wf)) continue;
       // Only a numeric zero is authoritative enough to skip. Missing or
       // malformed wire data deliberately falls through to the targeted call.
       // This runs after the cooldown check so a newly ready cooldown is cleared.
@@ -2098,6 +2332,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	  opts.err(`no cached bundle for def '${defName}' — run \`owenloop work prepare ${defName}\` (legacy orders left for pickup)`);
 	  emit({ type: 'bundle-miss', workflow: wf, def: defName });
 	}
+	let wfHadRefusal = false;
 	for (let orderIndex = 0; orderIndex < orders.length; orderIndex++) {
 	  const order = orders[orderIndex]!;
 	  if (scopeNarrowedGeneration !== requestNarrowedGen) {
@@ -2107,23 +2342,26 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	  }
 	  if (claimed.has(order.run)) continue; // seen this sweep
 	  if (pendingCandidates.has(order.run)) continue; // already claimed and queued locally
+	  const reoffer = liveRuns.has(order.run);
 	  if (opts.enforceCrews === true && requestServeCrews.length > 0) {
+	    if (reoffer || workerRuns.has(order.run)) continue;
 	    const orderCrews = order.crews;
 	    const permitted =
 	      Array.isArray(orderCrews) &&
 	      orderCrews.length > 0 &&
 	      orderCrews.some((crew) => typeof crew === 'string' && requestServeCrews.includes(crew));
 	    if (!permitted) {
-	      dropOrder(
+	      releaseOrder(
 		wf,
 		order,
 		'verification-failed',
-		`host policy: order ${wf}/${order.run} stamped crews ${JSON.stringify(orderCrews ?? null)} do not intersect shift serve_crews [${requestServeCrews.join(', ')}] — skipping`,
+		`host policy: order ${wf}/${order.run} stamped crews ${JSON.stringify(orderCrews ?? null)} do not intersect shift serve_crews [${requestServeCrews.join(', ')}] — handing the claim back to the hub`,
 	      );
+	      armRefusalCooldown(wf, order, 'verification-failed', false);
+	      wfHadRefusal = true;
 	      continue;
 	    }
 	  }
-	  const reoffer = liveRuns.has(order.run);
 	  const workerPresent = Object.prototype.hasOwnProperty.call(order, 'worker');
 	  const digestPresent = Object.prototype.hasOwnProperty.call(order, 'defDigest');
 	  const legacy = !workerPresent && !digestPresent;
@@ -2149,12 +2387,33 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	      continue;
 	    }
 
+	    const cachedIncompat = incompatibleDigests.get(order.defDigest);
+	    if (cachedIncompat !== undefined) {
+	      if (reoffer || workerRuns.has(order.run)) continue;
+	      const message = !workerPresent || order.worker === 'agent'
+		? `bundle digest '${order.defDigest}' is incompatible with this Owenloop runtime: ${cachedIncompat} — handing the claim back to the hub`
+		: `exact command instructions for digest '${order.defDigest}' failed verification: ${cachedIncompat} — handing the claim back to the hub`;
+	      releaseOrder(
+		wf,
+		order,
+		'verification-failed',
+		message,
+		`verification-failed: incompatible-engine-version: ${cachedIncompat}`,
+	      );
+	      armRefusalCooldown(wf, order, 'verification-failed', true);
+	      wfHadRefusal = true;
+	      continue;
+	    }
+
 	    // The deployed projection omits `worker` for the default executor. That
 	    // shape is a modern AGENT order because `defDigest` pins the exact step;
 	    // only an explicitly authored executor produces `worker` on the wire.
 	    if (!workerPresent || order.worker === 'agent') {
 	      kind = 'agent';
 	    } else if (order.worker === 'command') {
+	      // A command already in flight (or durably reserved) must never be
+	      // re-verified or released out from under its running child.
+	      if (reoffer || workerRuns.has(order.run)) continue;
 	      kind = 'command';
 	      try {
 		step = await opts.resolveOrderStep?.(order);
@@ -2164,12 +2423,25 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 		  abortedByScopeChange = true;
 		  break;
 		}
-		dropOrder(
+		const detail = errMsg(error);
+		const runtimeIncompatible = isRuntimeIncompatibleError(error);
+		const message = `exact command instructions for digest '${order.defDigest}' failed verification: ${detail} — handing the claim back to the hub`;
+		releaseOrder(
 		  wf,
 		  order,
 		  'verification-failed',
-		  `exact command instructions for digest '${order.defDigest}' failed verification: ${errMsg(error)} — leaving for manual pickup`,
+		  message,
+		  runtimeIncompatible
+		    ? `verification-failed: incompatible-engine-version: ${detail}`
+		    : formatReleaseReason('verification-failed', detail),
 		);
+		if (runtimeIncompatible && recordIncompatibleDigest(order.defDigest, detail)) {
+		  opts.err(
+		    `[${wf}/${order.run}] bundle digest '${order.defDigest}' is incompatible with this Owenloop runtime (${detail}) — skipping this digest for this shift process; upgrade and restart this shift to serve it`,
+		  );
+		}
+		armRefusalCooldown(wf, order, 'verification-failed', runtimeIncompatible);
+		wfHadRefusal = true;
 		continue;
 	      }
 	      if (scopeNarrowedGeneration !== requestNarrowedGen) {
@@ -2178,12 +2450,15 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 		break;
 	      }
 	      if (step === undefined) {
-		dropOrder(
+		const message = `exact command routing metadata for digest '${order.defDigest}' is unavailable — handing the claim back to the hub`;
+		releaseOrder(
 		  wf,
 		  order,
 		  'metadata-unavailable',
-		  `exact command routing metadata for digest '${order.defDigest}' is unavailable — leaving for manual pickup`,
+		  message,
 		);
+		armRefusalCooldown(wf, order, 'metadata-unavailable', false);
+		wfHadRefusal = true;
 		continue;
 	      }
 	    } else if (typeof order.worker !== 'string' || order.worker.trim() === '') {
@@ -2312,6 +2587,9 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	  }
 	  claimed.add(order.run);
 	}
+	if (!wfHadRefusal && !abortedByScopeChange) {
+	  clearWorkflowRefusalStreaks(wf);
+	}
 	if (abortedByScopeChange) break;
       } finally {
 	if (activeSweepScopeBarrier === barrier) activeSweepScopeBarrier = undefined;
@@ -2340,6 +2618,23 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	  const message = 'shift crew scope narrowed before local dispatch — handing the claim back to the hub';
 	  dropOrder(candidate.workflow, candidate.order, 'scope-changed', message);
 	  releaseClaim(candidate.workflow, candidate.order.run, formatReleaseReason('scope-changed', message));
+	}
+	continue;
+      }
+      const candidateIncompat = candidate.order.defDigest !== undefined
+	? incompatibleDigests.get(candidate.order.defDigest)
+	: undefined;
+      if (candidateIncompat !== undefined) {
+	if (!liveRuns.has(candidate.order.run) && !workerRuns.has(candidate.order.run)) {
+	  const message = `bundle digest '${candidate.order.defDigest}' is incompatible with this Owenloop runtime: ${candidateIncompat} — handing the claim back to the hub`;
+	  releaseOrder(
+	    candidate.workflow,
+	    candidate.order,
+	    'verification-failed',
+	    message,
+	    `verification-failed: incompatible-engine-version: ${candidateIncompat}`,
+	  );
+	  armRefusalCooldown(candidate.workflow, candidate.order, 'verification-failed', true);
 	}
 	continue;
       }
@@ -2592,6 +2887,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     const configChanged = opts.checkConfigChanged?.() === true;
     if (configChanged) {
       refreshServeCapabilities();
+      clearTransientRefusalCooldowns();
       if (stepBrake.size > 0) {
         const cleared = stepBrake.size;
         stepBrake.clear();
@@ -2681,10 +2977,11 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     // can actually make the targeted decision.
     const capacityCooldownDue = capacityCooldownDueAt !== undefined && monotonicNow() >= capacityCooldownDueAt;
     const capacityBecameReady = capacityCooldownReady(k, agentRoom);
+    const refusalCooldownDue = refusalCooldownDueAt !== undefined && monotonicNow() >= refusalCooldownDueAt;
     // A new serving filter can expose an existing order without a hub event.
     const servingFiltersChangedSinceSweep = sweptServingGeneration !== servingGeneration;
     const wantSweep = wakeSucceeded && k > 0 && (
-      changed || sweepOwed || servingFiltersChangedSinceSweep || brakeDue || capacityCooldownDue || capacityBecameReady
+      changed || sweepOwed || servingFiltersChangedSinceSweep || brakeDue || capacityCooldownDue || capacityBecameReady || refusalCooldownDue
     );
     /*
      * Measured ONLY when a sweep would otherwise happen, so a parked or

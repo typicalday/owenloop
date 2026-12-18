@@ -177,10 +177,11 @@ export interface BundleMissEvent {
 }
 
 /**
- * The shift refused one order. Capacity and expiry reasons hand its claim back
- * to the hub; malformed and unsupported reasons leave it for the pickup
- * window. A dropped unit of work is a record, not a debug aside. `reason` is
- * the stable machine discriminator; `message` is the human text.
+ * The shift refused one order. Capacity, expiry, scope-change, verification,
+ * and metadata refusal reasons hand its claim back to the hub; malformed and
+ * unsupported reasons leave it for the pickup window. A dropped unit of work
+ * is a record, not a debug aside. `reason` is the stable machine
+ * discriminator; `message` is the human text.
  */
 export interface OrderDroppedEvent {
   type: 'order-dropped';
