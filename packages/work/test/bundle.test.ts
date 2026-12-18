@@ -56,6 +56,63 @@ test('validateFetchedDef rejects a non-map x', () => {
   assert.throws(() => validateFetchedDef(bad, 'demo'), /non-map x/);
 });
 
+test('validateFetchedDef preserves optional title and description on parent, steps, and children with omission parity', () => {
+  const withMeta = validateFetchedDef(
+    {
+      name: 'parent',
+      title: 'Parent Workflow',
+      description: 'Orchestrates child work.',
+      hash: 'ph1',
+      steps: [
+        { name: 'draft', title: 'Draft Step', description: 'Drafts the artifact.', body: 'do draft' },
+        { name: 'plain', body: 'do plain' },
+      ],
+      pins: [{ call: 'sub', name: 'child', version: 1, hash: 'ch1' }],
+      children: {
+        ch1: {
+          name: 'child',
+          title: 'Child Workflow',
+          description: 'Executes delegated task.',
+          hash: 'ch1',
+          steps: [
+            { name: 'work', title: 'Child Work', description: 'Runs child task.', body: 'do child' },
+            { name: 'bare', body: 'do bare' },
+          ],
+        },
+      },
+    },
+    'parent',
+  );
+
+  assert.equal(withMeta.title, 'Parent Workflow');
+  assert.equal(withMeta.description, 'Orchestrates child work.');
+  assert.equal(withMeta.steps[0]!.title, 'Draft Step');
+  assert.equal(withMeta.steps[0]!.description, 'Drafts the artifact.');
+  assert.equal('title' in withMeta.steps[1]!, false);
+  assert.equal('description' in withMeta.steps[1]!, false);
+
+  const child = withMeta.children!['ch1']!;
+  assert.equal(child.title, 'Child Workflow');
+  assert.equal(child.description, 'Executes delegated task.');
+  assert.equal(child.steps[0]!.title, 'Child Work');
+  assert.equal(child.steps[0]!.description, 'Runs child task.');
+  assert.equal('title' in child.steps[1]!, false);
+  assert.equal('description' in child.steps[1]!, false);
+
+  const withoutMeta = validateFetchedDef(
+    {
+      name: 'minimal',
+      hash: 'mh1',
+      steps: [{ name: 'only', body: 'run' }],
+    },
+    'minimal',
+  );
+  assert.equal('title' in withoutMeta, false);
+  assert.equal('description' in withoutMeta, false);
+  assert.equal('title' in withoutMeta.steps[0]!, false);
+  assert.equal('description' in withoutMeta.steps[0]!, false);
+});
+
 // ---- the neutral harness carrier (D1) --------------------------------------
 
 /** One agent step wrapped in a minimal def envelope, validated. */
