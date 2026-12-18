@@ -1102,6 +1102,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
       ...(logSink !== undefined ? { onSynthesized: (event: ShiftEvent) => logSink.write(event) } : {}),
       ...(hostSnapshot !== undefined
         ? {
+            hostManaged: true,
             onReconfigure: () => {
               // Fail closed if the host policy snapshot became unreadable or invalid.
               const reloaded = readHostPolicySnapshot(env);

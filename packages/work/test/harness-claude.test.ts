@@ -1852,6 +1852,66 @@ test('permission-ceiling adapter claude: no implicit bypass and preflight refuse
   assert.equal(opts.permissionMode, 'default');
   assert.equal(opts.allowDangerouslySkipPermissions, undefined);
 
+  // Under restrictive ceilings ('ask' and 'auto-safe'), authored tools and
+  // network:'owenloop-only' keep options.tools restricted but never auto-allow
+  // built-in tools in options.allowedTools (so every built-in tool call routes
+  // through canUseTool and its ceiling-clamped gatekeeper).
+  for (const ceiling of ['ask', 'auto-safe'] as const) {
+    const authoredOpts = buildClaudeOptions(
+      {
+        cwd: '/tmp/work',
+        owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+        permissions: normalizeStepPermissions({ tools: ['Read', 'Write', 'Bash'] }),
+        permissionModeCeiling: ceiling,
+      },
+      { env: {}, abortController: new AbortController(), onEvent: () => {} },
+    );
+    assert.deepEqual(authoredOpts.tools, ['Read', 'Write', 'Bash']);
+    assert.deepEqual(authoredOpts.allowedTools, [
+      'mcp__owenloop__get_order',
+      'mcp__owenloop__submit',
+      'mcp__owenloop__ask',
+    ]);
+
+    const isolatedNetOpts = buildClaudeOptions(
+      {
+        cwd: '/tmp/work',
+        owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+        permissions: normalizeStepPermissions({ network: 'owenloop-only' }),
+        permissionModeCeiling: ceiling,
+      },
+      { env: {}, abortController: new AbortController(), onEvent: () => {} },
+    );
+    assert.ok(Array.isArray(isolatedNetOpts.tools) && isolatedNetOpts.tools.includes('Write'));
+    assert.deepEqual(isolatedNetOpts.allowedTools, [
+      'mcp__owenloop__get_order',
+      'mcp__owenloop__submit',
+      'mcp__owenloop__ask',
+    ]);
+  }
+
+  // Unmanaged (undefined ceiling) and 'full-access' preserve built-in allowedTools behavior.
+  for (const ceiling of [undefined, 'full-access'] as const) {
+    const fullOpts = buildClaudeOptions(
+      {
+        cwd: '/tmp/work',
+        owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+        permissions: normalizeStepPermissions({ tools: ['Read', 'Write', 'Bash'] }),
+        ...(ceiling !== undefined ? { permissionModeCeiling: ceiling } : {}),
+      },
+      { env: {}, abortController: new AbortController(), onEvent: () => {} },
+    );
+    assert.deepEqual(fullOpts.tools, ['Read', 'Write', 'Bash']);
+    assert.deepEqual(fullOpts.allowedTools, [
+      'Read',
+      'Write',
+      'Bash',
+      'mcp__owenloop__get_order',
+      'mcp__owenloop__submit',
+      'mcp__owenloop__ask',
+    ]);
+  }
+
   // Omitted mode with ceiling supplied via the 2nd argument to preflightPermissionCeiling defaults to ceiling
   const argCeilingIssue = preflightStepPermissions(
     normalizeStepPermissions({}),

@@ -85,6 +85,16 @@ function countInFlight(status: ShiftStatus): number {
   return (status.in_flight ?? []).length;
 }
 
+function sameCrewSet(a: readonly string[], b: readonly string[]): boolean {
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) return false;
+  for (const crew of setA) {
+    if (!setB.has(crew)) return false;
+  }
+  return true;
+}
+
 function extractRawId(raw: unknown, index: number): { id: string; validId: boolean } {
   if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
     const candidate = (raw as Record<string, unknown>)['id'];
@@ -206,6 +216,7 @@ export async function reconcileDesiredShifts(
             (effDispatchCap !== undefined && obs.status.cap !== effDispatchCap) ||
             (effMaxAgents !== undefined &&
               obs.status.agent_ceiling !== Math.min(effMaxAgents, effDispatchCap ?? obs.status.cap));
+          const crewsDrifted = !sameCrewSet(obs.status.serve_crews, shift.crews);
 
           if (bootInvariantsDrifted) {
             // Boot-time shift invariants (allowHubAutoFetch, approvedSigners,
@@ -235,7 +246,8 @@ export async function reconcileDesiredShifts(
             obs.status.applied_revision !== shift.revision ||
             obs.status.draining === true ||
             snapshotDrifted ||
-            capsDrifted
+            capsDrifted ||
+            crewsDrifted
           ) {
             deps.writeSnapshot(nextSnapshot);
             const status = await deps.reconfigureShift(obs.socketPath, {

@@ -488,6 +488,45 @@ test('host reconciler: detects same-revision snapshot policy drift and respawns 
   await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(loweredCapsPolicy));
   assert.equal(events.length, 0);
 
+  // 3b. Same-revision serve_crews drift triggers live reconfigure and restores shift.crews;
+  //     subsequent pass (including order-insensitive crew set) is an idempotent no-op.
+  const liveEntry = live.get(deriveHostShiftId6('shift-a'))!;
+  liveEntry.status = {
+    ...liveEntry.status,
+    serve_crews: ['alpha', 'rogue-crew'],
+  };
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(loweredCapsPolicy));
+  assert.deepEqual(events, ['snapshot:shift-a@1', 'reconfigure:1']);
+  assert.deepEqual(live.get(deriveHostShiftId6('shift-a'))!.status.serve_crews, ['alpha']);
+
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(loweredCapsPolicy));
+  assert.equal(events.length, 0);
+
+  // Order-insensitive multi-crew set equality stays idempotent at unchanged revision.
+  const twoCrewShift: DesiredShift = {
+    ...shift1,
+    crews: ['alpha', 'beta'],
+    revision: 2,
+  };
+  const twoCrewPolicy: HostPolicy = {
+    ...loweredCapsPolicy,
+    allowedCrews: ['alpha', 'beta'],
+  };
+  await reconcileDesiredShifts([twoCrewShift], [...live.values()], makeDeps(twoCrewPolicy));
+  const twoCrewLive = live.get(deriveHostShiftId6('shift-a'))!;
+  twoCrewLive.status = {
+    ...twoCrewLive.status,
+    serve_crews: ['beta', 'alpha'],
+  };
+  events.splice(0);
+  await reconcileDesiredShifts([twoCrewShift], [...live.values()], makeDeps(twoCrewPolicy));
+  assert.equal(events.length, 0);
+
+  // Restore shift1 @ revision 1 for the boot-invariant drift assertion below.
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(loweredCapsPolicy));
+
   // 4. Boot-invariant drift (allowedWorkdirRoots narrowed) at SAME Hub revision ->
   //    ends child shift, rewrites snapshot, and respawns.
   const narrowedRootsPolicy: HostPolicy = {

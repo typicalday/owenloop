@@ -710,7 +710,15 @@ export function createDefaultStoreInstructionResolver(args: {
     ? createExecutionDefinitionVerifier({
         env: args.env,
         policy: 'enforce',
-        allowedSignersText: snapshot.allowedSignersText ?? '',
+        // Under defApprovalMode === 'pinned', approval is governed solely by
+        // pinnedDigests + steps (plus bundle digest & sidecar structure integrity).
+        // Passing '' still fails closed on malformed JSON/DSSE sidecars without
+        // falsely rejecting validly pinned bundles signed by a key outside
+        // snapshot.approvedSigners (which may still be configured for auto-fetch).
+        allowedSignersText:
+          snapshot.policy.defApprovalMode === 'pinned'
+            ? ''
+            : (snapshot.allowedSignersText ?? ''),
         ...(snapshot.policy.defApprovalMode === 'signers' || snapshot.policy.defApprovalMode === 'signers+pinned'
           ? { approvedSignerKeyIds: snapshot.approvedSignerKeyIds }
           : {}),

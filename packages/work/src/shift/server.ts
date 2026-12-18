@@ -70,6 +70,8 @@ export interface ShiftDaemonOptions {
    * `event-queue-overflow` that is load-bearing: the queue is what overflowed.
    */
   onSynthesized?: (event: ShiftEvent) => void;
+  /** When true, this shift is managed by a host supervisor and rejects direct crew mutations. */
+  hostManaged?: boolean;
   /** Optional hook invoked before applying a `reconfigure` request (e.g. re-reading sealed host snapshot). */
   onReconfigure?: (req: Extract<ShiftRequest, { op: 'reconfigure' }>) => Promise<void> | void;
 }
@@ -741,6 +743,18 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
     }
     if (shutdownStarted && parsed.op !== 'end') {
       respond(socket, errorResponse('shift daemon is ending'));
+      return;
+    }
+    if (
+      opts.hostManaged === true &&
+      (parsed.op === 'clock_in' || parsed.op === 'add_crews' || parsed.op === 'remove_crews')
+    ) {
+      respond(
+        socket,
+        errorResponse(
+          `cannot run '${parsed.op}' on a host-managed shift: crew scope is controlled via 'reconfigure'`,
+        ),
+      );
       return;
     }
     if (parsed.op === 'clock_in') {

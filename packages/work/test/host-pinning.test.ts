@@ -255,6 +255,50 @@ test('host-pinning: pinnedDigests steps and defApprovalMode gate instruction res
       assert.match(refusedUnpinned.reason, /not in host pinnedDigests/i);
     }
 
+    // 1b. Mode 'pinned' with approvedSigners configured to Key A still accepts a validly
+    //     pinned bundle signed by Key B, while continuing to refuse disallowed steps and unpinned digests.
+    const keyBSourceDir = writeBundleSource({
+      name: 'host-pin-wf-keyb',
+      workflow: AGENT_WORKFLOW.replace('name: host-pin-wf', 'name: host-pin-wf-keyb'),
+    });
+    const keyBPacked = packBundle(keyBSourceDir);
+    const keyBDsse = await signBundle(keyBPacked, orgOnlyKey);
+    await installBundleIntoHome({
+      home,
+      projectRoot,
+      packed: keyBPacked,
+      dsseBytes: keyBDsse,
+      env,
+      policy: 'enforce',
+    });
+    const pinnedWithSignersSnapshot = makeSnapshot({
+      allowedSignersText: `${approvedKey.allowedSignerLine}\n`,
+      approvedSignerKeyIds: [approvedKey.keyId],
+      policyOverrides: {
+        defApprovalMode: 'pinned',
+        pinnedDigests: { [keyBPacked.digest]: { steps: ['builder'] } },
+      },
+    });
+    const pinnedWithSignersResolver = createDefaultStoreInstructionResolver({
+      cwd: projectRoot,
+      env,
+      hostPolicySnapshot: pinnedWithSignersSnapshot,
+    });
+    const okKeyBBuilder = await pinnedWithSignersResolver.resolveStep(makeOrder(keyBPacked.digest, 'builder'));
+    assert.equal(okKeyBBuilder.ok, true, 'defApprovalMode=pinned must allow a pinned bundle signed by a non-approvedSigners key');
+    const badKeyBReviewer = await pinnedWithSignersResolver.resolveStep(makeOrder(keyBPacked.digest, 'reviewer'));
+    assert.equal(badKeyBReviewer.ok, false);
+    if (!badKeyBReviewer.ok) {
+      assert.equal(badKeyBReviewer.kind, 'unverified-def');
+      assert.match(badKeyBReviewer.reason, /step 'reviewer' is not allowed/i);
+    }
+    const badUnpinnedWithSigners = await pinnedWithSignersResolver.resolveStep(makeOrder(packed.digest, 'builder'));
+    assert.equal(badUnpinnedWithSigners.ok, false);
+    if (!badUnpinnedWithSigners.ok) {
+      assert.equal(badUnpinnedWithSigners.kind, 'unverified-def');
+      assert.match(badUnpinnedWithSigners.reason, /not in host pinnedDigests/i);
+    }
+
     // 2. Mode 'signers': approved key passes; org-only key (not in snapshot) is refused even when env has defPolicy=off
     const signersSnapshot = makeSnapshot({
       allowedSignersText: `${approvedKey.allowedSignerLine}\n`,

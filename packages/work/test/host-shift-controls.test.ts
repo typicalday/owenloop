@@ -208,6 +208,7 @@ test('host shift controls: reconfigure and drain ops, h/* discovery, execReserve
       origin: 'http://127.0.0.1:1',
       err: () => {},
       onListening: () => listeningResolve(),
+      hostManaged: true,
       onReconfigure: () => {
         reconfigureHookCalls += 1;
       },
@@ -224,6 +225,19 @@ test('host shift controls: reconfigure and drain ops, h/* discovery, execReserve
       assert.deepEqual(st0.serve_crews, ['crew-a']);
       assert.equal(st0.cap, 4);
       assert.equal(st0.agent_ceiling, 2);
+
+      // Direct crew mutation ops are rejected on host-managed shifts; crew scope is controlled via reconfigure.
+      for (const req of [
+        { op: 'clock_in' as const, name: 'hijacked', serve_crews: ['crew-evil'] },
+        { op: 'add_crews' as const, crews: ['crew-evil'] },
+        { op: 'remove_crews' as const, crews: ['crew-a'] },
+      ]) {
+        const res = (await requestShift(socketPath, req, { timeoutMs: 2_000 })) as { error?: string };
+        assert.equal(typeof res.error, 'string', `expected host-managed shift to reject ${req.op}`);
+        assert.match(res.error ?? '', /reconfigure/i);
+      }
+      const stAfterRejected = (await requestShift(socketPath, { op: 'status' }, { timeoutMs: 2_000 })) as ShiftStatus;
+      assert.deepEqual(stAfterRejected.serve_crews, ['crew-a']);
 
       // Reconfigure updates crews, cap, maxConcurrentAgents, revision
       const st1 = (await requestShift(

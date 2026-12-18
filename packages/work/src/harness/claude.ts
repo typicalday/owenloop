@@ -1049,9 +1049,16 @@ export function buildClaudeOptions(
   // is permission automation, not an MCP visibility filter.
   if (effectiveTools !== undefined) {
     options.tools = effectiveTools.filter((tool) => !OWENLOOP_CONTROL_TOOLS.has(tool));
-    options.allowedTools = [
-      ...new Set([...effectiveTools, ...BORN_BOUND_OWENLOOP_TOOLS]),
-    ];
+    // Under a restrictive host ceiling ('ask' or 'auto-safe'), never auto-allow
+    // built-in tools via `allowedTools`: the Claude SDK bypasses `canUseTool` for
+    // anything in `allowedTools`, which would skip human escalation ('ask') and
+    // path-containment/dangerous-command gating ('auto-safe'). Keep `options.tools`
+    // as the available built-in tool surface and auto-allow only the born-bound
+    // owenloop control tools so every built-in tool call routes through `canUseTool`.
+    options.allowedTools =
+      activeCeiling !== undefined && activeCeiling !== 'full-access'
+        ? [...BORN_BOUND_OWENLOOP_TOOLS]
+        : [...new Set([...effectiveTools, ...BORN_BOUND_OWENLOOP_TOOLS])];
   }
   if (isolated) {
     // Defense in depth only: the restricted MCP child does not register `reject`
