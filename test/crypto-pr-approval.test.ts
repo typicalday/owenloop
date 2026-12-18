@@ -1127,8 +1127,36 @@ test('CLI approve-pr and verify-pr-approval reject missingOptionValues, symlinks
       io,
     );
     assert.equal(code, 1);
-    assert.match(t.err.join('\n'), /symlink/);
+    assert.match(t.err.join('\n'), /owenloop approve-pr: output .* is a symlink/);
     assert.equal(readFileSync(realFile, 'utf8'), 'untouched');
+    assert.equal(mgr.withSigningKeyCalls, 0);
+
+    // Directory --output target is refused BEFORE signing with approve-pr prefix.
+    const dirTarget = join(t.cwd, 'output-dir');
+    mkdirSync(dirTarget);
+    t.err.length = 0;
+    code = await mainAsync(
+      [
+        'approve-pr',
+        '--repo',
+        'typicalday/owenloop',
+        '--pr',
+        '1',
+        '--base',
+        BASE_SHA,
+        '--head',
+        HEAD_SHA,
+        '--tree',
+        TREE_SHA,
+        '--reason',
+        'ok',
+        '--output',
+        dirTarget,
+      ],
+      io,
+    );
+    assert.equal(code, 1);
+    assert.match(t.err.join('\n'), /owenloop approve-pr: output .* is not a regular file/);
     assert.equal(mgr.withSigningKeyCalls, 0);
 
     // verify-pr-approval rejects missingOptionValues before reading files.
@@ -1136,6 +1164,185 @@ test('CLI approve-pr and verify-pr-approval reject missingOptionValues, symlinks
     code = await mainAsync(['verify-pr-approval', realFile, '--allowed-key'], io);
     assert.equal(code, 1);
     assert.match(t.err.join('\n'), /missing value for option.*--allowed-key/);
+  } finally {
+    mgr.cleanup();
+    cleanupIo(t);
+  }
+});
+
+test('regression: verifyPrApproval rejects comment, wildcard, negation, and metacharacter principals in allowedPublicKeys even alongside another valid key', async () => {
+  const mgr = makeFakeKeyManager();
+  try {
+    const ownerKey = generateFakeEd25519Key('owner@typicalday');
+    const secondKey = generateFakeEd25519Key('second@typicalday');
+    mgr.addKey({ origin: ORIGIN, kind: 'human', id: 'usr_owner' }, ownerKey);
+
+    const signed = await signPrApprovalWithHumanKey({
+      keys: mgr.keys,
+      origin: ORIGIN,
+      repository: 'typicalday/owenloop',
+      pullRequest: 7,
+      baseSha: BASE_SHA,
+      headSha: HEAD_SHA,
+      treeSha: TREE_SHA,
+      protectedPaths: [],
+      reasons: ['Checked.'],
+      sshProcess: mgr.sshProcess,
+    });
+
+    const badPrincipals = [
+      '#owner',
+      '!owner',
+      'owner*',
+      '*',
+      'owner?',
+      'owner"quote',
+      "owner'quote",
+      'owner\\escape',
+      'owner with space',
+      'owner,second',
+    ];
+    for (const principal of badPrincipals) {
+      const verdict = await verifyPrApproval(
+        {
+          envelope: signed.envelope,
+          allowedPublicKeys: [
+            { principal: 'valid-owner', publicKey: secondKey.pubLine },
+            { principal, publicKey: ownerKey.pubLine },
+          ],
+        },
+        { sshProcess: mgr.sshProcess },
+      );
+      assert.equal(verdict.kind, 'unverifiable', `principal ${JSON.stringify(principal)} must return unverifiable`);
+      assert.match(verdict.reason, /invalid principal/);
+    }
+  } finally {
+    mgr.cleanup();
+  }
+});
+
+test('regression: approve-pr self-verification succeeds when PrincipalKeyRef.id contains spaces, commas, #, or wildcards', async () => {
+  const mgr = makeFakeKeyManager();
+  const t = makeIo();
+  try {
+    const humanKey = generateFakeEd25519Key('owner@typicalday');
+    const specialId = '#owner with spaces, *special*!';
+    mgr.addKey({ origin: ORIGIN, kind: 'human', id: specialId }, humanKey);
+    writeHubBinding(hubBindingPath(t.cwd), { version: 1, hub: ORIGIN });
+
+    const outputPath = join(t.cwd, 'special-id.dsse');
+    const io = { ...t.io, principalKeys: mgr.keys, sshProcess: mgr.sshProcess };
+    const code = await mainAsync(
+      [
+        'approve-pr',
+        '--repo',
+        'typicalday/owenloop',
+        '--pr',
+        '31',
+        '--base',
+        BASE_SHA,
+        '--head',
+        HEAD_SHA,
+        '--tree',
+        TREE_SHA,
+        '--reason',
+        'Verified with special principal id.',
+        '--output',
+        outputPath,
+      ],
+      io,
+    );
+    assert.equal(code, 0, t.err.join('\n'));
+    const parsed = JSON.parse(t.out.join('\n')) as Record<string, unknown>;
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.approvedBy, specialId);
+    assert.equal(existsSync(outputPath), true);
+  } finally {
+    mgr.cleanup();
+    cleanupIo(t);
+  }
+});
+
+test('regression: verify-pr-approval --allowed-key rejects multi-line key files/inputs and reports --allowed-key on missing or symlinked files', async () => {
+  const mgr = makeFakeKeyManager();
+  const t = makeIo();
+  try {
+    const ownerKey = generateFakeEd25519Key('owner@typicalday');
+    const extraKey = generateFakeEd25519Key('extra@typicalday');
+    mgr.addKey({ origin: ORIGIN, kind: 'human', id: 'usr_owner' }, ownerKey);
+    writeHubBinding(hubBindingPath(t.cwd), { version: 1, hub: ORIGIN });
+
+    const approvalPath = join(t.cwd, 'approval.dsse');
+    const io = { ...t.io, principalKeys: mgr.keys, sshProcess: mgr.sshProcess };
+    const approveCode = await mainAsync(
+      [
+        'approve-pr',
+        '--repo',
+        'typicalday/owenloop',
+        '--pr',
+        '64',
+        '--base',
+        BASE_SHA,
+        '--head',
+        HEAD_SHA,
+        '--tree',
+        TREE_SHA,
+        '--reason',
+        'Checked.',
+        '--output',
+        approvalPath,
+      ],
+      io,
+    );
+    assert.equal(approveCode, 0, t.err.join('\n'));
+
+    // Multi-line .pub file (line 1 matches ownerKey, line 2 has extraKey) must fail closed as unverifiable.
+    const multiLinePub = join(t.cwd, 'multi.pub');
+    writeFileSync(multiLinePub, `${ownerKey.pubLine}\n${extraKey.pubLine}\n`);
+    t.out.length = 0;
+    t.err.length = 0;
+    let code = await mainAsync(['verify-pr-approval', approvalPath, '--allowed-key', multiLinePub], io);
+    assert.equal(code, 1);
+    const multiFileJson = JSON.parse(t.out.join('\n')) as Record<string, unknown>;
+    assert.equal(multiFileJson.ok, false);
+    assert.equal(multiFileJson.kind, 'unverifiable');
+    assert.match(String(multiFileJson.reason), /exactly one OpenSSH public key line/);
+
+    // Inline multi-line --allowed-key must also fail closed as unverifiable.
+    t.out.length = 0;
+    t.err.length = 0;
+    code = await mainAsync(
+      ['verify-pr-approval', approvalPath, '--allowed-key', `${ownerKey.pubLine}\n${extraKey.pubLine}`],
+      io,
+    );
+    assert.equal(code, 1);
+    const multiInlineJson = JSON.parse(t.out.join('\n')) as Record<string, unknown>;
+    assert.equal(multiInlineJson.ok, false);
+    assert.equal(multiInlineJson.kind, 'unverifiable');
+    assert.match(String(multiInlineJson.reason), /exactly one OpenSSH public key line/);
+
+    // Missing --allowed-key file fails closed naming --allowed-key (not --key or enrollment key).
+    t.out.length = 0;
+    t.err.length = 0;
+    const missingPub = join(t.cwd, 'missing.pub');
+    code = await mainAsync(['verify-pr-approval', approvalPath, '--allowed-key', missingPub], io);
+    assert.equal(code, 1);
+    const missingErr = t.err.join('\n');
+    assert.match(missingErr, /owenloop verify-pr-approval: --allowed-key file .* does not exist/);
+    assert.doesNotMatch(missingErr, /--key\b|enrollment key/);
+
+    // Symlinked --allowed-key file fails closed naming --allowed-key (not enrollment key).
+    const singlePub = join(t.cwd, 'single.pub');
+    writeFileSync(singlePub, `${ownerKey.pubLine}\n`);
+    const symlinkPub = join(t.cwd, 'symlink.pub');
+    symlinkSync(singlePub, symlinkPub);
+    t.out.length = 0;
+    t.err.length = 0;
+    code = await mainAsync(['verify-pr-approval', approvalPath, '--allowed-key', symlinkPub], io);
+    assert.equal(code, 1);
+    const symlinkErr = t.err.join('\n');
+    assert.match(symlinkErr, /owenloop verify-pr-approval: --allowed-key file .* is a symlink/);
+    assert.doesNotMatch(symlinkErr, /enrollment key/);
   } finally {
     mgr.cleanup();
     cleanupIo(t);

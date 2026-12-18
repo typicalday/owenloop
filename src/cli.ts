@@ -1340,7 +1340,7 @@ async function dispatchApprovePr(io: CliIO, args: Args): Promise<number> {
       throw new CliError(`owenloop approve-pr: --output requires a file path (${APPROVE_PR_USAGE})`);
     }
     outputAbs = resolve(io.cwd, outputOpt);
-    assertTrustPath(outputAbs, 'output');
+    assertTrustPath(outputAbs, 'output', 'approve-pr');
   }
 
   const gateOpt = last(args, 'gate');
@@ -1385,7 +1385,7 @@ async function dispatchApprovePr(io: CliIO, args: Args): Promise<number> {
   const selfVerdict = await verifyPrApproval(
     {
       envelope: signed.envelope,
-      allowedPublicKeys: [{ principal: signed.record.approvedBy, publicKey: signed.publicKey.openSshPublicKey }],
+      allowedPublicKeys: [signed.publicKey.openSshPublicKey],
       expected: {
         repository: signed.record.repository,
         pullRequest: signed.record.pullRequest,
@@ -1403,7 +1403,7 @@ async function dispatchApprovePr(io: CliIO, args: Args): Promise<number> {
   }
 
   if (outputAbs !== undefined) {
-    assertTrustPath(outputAbs, 'output');
+    assertTrustPath(outputAbs, 'output', 'approve-pr');
     try {
       writeTrustFileAtomic(outputAbs, canonicalJsonBytes(signed.envelope), 0o644, io.env);
     } catch (error) {
@@ -1480,22 +1480,20 @@ async function dispatchVerifyPrApproval(io: CliIO, args: Args): Promise<number> 
 
   const allowedPublicKeys: string[] = [];
   for (const keyArg of allowedKeyOpts) {
-    if (keyArg.trim() === '') {
+    const trimmed = keyArg.trim();
+    if (trimmed === '') {
       throw new CliError(`owenloop verify-pr-approval: --allowed-key requires a public key line or file path (${VERIFY_PR_APPROVAL_USAGE})`);
     }
-    if (keyArg.trim() === '-') {
+    if (trimmed === '-') {
       throw new CliError(`owenloop verify-pr-approval: --allowed-key does not accept stdin '-' (${VERIFY_PR_APPROVAL_USAGE})`);
     }
-    try {
-      const desc = loadPublicKeyInput(keyArg, io.cwd);
-      allowedPublicKeys.push(desc.openSshPublicKey);
-    } catch (error) {
-      print(io, {
-        ok: false,
-        kind: 'unverifiable',
-        reason: error instanceof Error ? error.message : String(error),
-      });
-      return 1;
+    if (/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-|sk-ssh-)\S*\s+\S+/.test(trimmed)) {
+      allowedPublicKeys.push(keyArg);
+    } else {
+      const keyAbs = resolve(io.cwd, keyArg);
+      allowedPublicKeys.push(
+        readRegularFileRefusingSymlink(keyAbs, '--allowed-key file', 'verify-pr-approval'),
+      );
     }
   }
 
@@ -1629,11 +1627,11 @@ function trustKeyHash(keyid: string): string {
   return createHash('sha256').update(keyid).digest('hex');
 }
 
-function assertTrustPath(path: string, label: string): void {
+function assertTrustPath(path: string, label: string, command = 'trust'): void {
   const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (stat?.isSymbolicLink()) throw new CliError(`owenloop trust: ${label} '${path}' is a symlink`);
+  if (stat?.isSymbolicLink()) throw new CliError(`owenloop ${command}: ${label} '${path}' is a symlink`);
   if (stat !== undefined && !stat.isFile()) {
-    throw new CliError(`owenloop trust: ${label} '${path}' is not a regular file`);
+    throw new CliError(`owenloop ${command}: ${label} '${path}' is not a regular file`);
   }
 }
 

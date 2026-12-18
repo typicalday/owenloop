@@ -38,6 +38,7 @@ const REPOSITORY_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const GIT_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const KEYID_RE = /^SHA256:[A-Za-z0-9+/]{43}$/;
 const WORKFLOW_ID_RE = /^wf_[0-9a-f]{24}$/;
+const FORBIDDEN_ALLOWED_SIGNER_PRINCIPAL_RE = /[\s,*"'?!\\]/;
 
 /** Read-only + ephemeral-signing subset of `PrincipalKeyManager` (deliberately omits `ensure`). */
 export type HumanSigningKeyStore = Pick<PrincipalKeyManager, 'resolveRef' | 'inspect' | 'withSigningKey'>;
@@ -487,7 +488,8 @@ function assembleExplicitAllowedSigners(
       if (
         typeof principal !== 'string' ||
         principal.length === 0 ||
-        /[\s,]/.test(principal) ||
+        principal.startsWith('#') ||
+        FORBIDDEN_ALLOWED_SIGNER_PRINCIPAL_RE.test(principal) ||
         hasControlChar(principal)
       ) {
         return {
