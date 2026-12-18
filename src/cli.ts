@@ -119,6 +119,9 @@ import {
 import { inspectEnrollmentChain } from './crypto/chain.ts';
 import { enrollmentGrantSchema, revocationSchema } from './schemas/index.ts';
 import { assertEd25519PubText, createSshSigner, SshSignerError } from './crypto/ssh.ts';
+import type { SshProcessAdapter } from './crypto/ssh.ts';
+import { signPrApprovalWithHumanKey, verifyPrApproval } from './crypto/pr-approval.ts';
+import type { PrApprovalExpectation } from './crypto/pr-approval.ts';
 import { publicKeyDescriptor } from './crypto/keys.ts';
 import { DEFAULT_MACHINE_SCOPE, buildEnrollmentGrant } from './crypto/enrollment.ts';
 import { enrollmentRosterStatuses } from './crypto/roster-status.ts';
@@ -356,6 +359,8 @@ export interface CliIO {
    * hermetic.
    */
   principalKeys?: Pick<PrincipalKeyManager, 'ensure' | 'inspect' | 'withSigningKey' | 'resolveRef'>;
+  /** Optional OpenSSH process adapter seam for hermetic signing/verification tests. */
+  sshProcess?: SshProcessAdapter;
 }
 
 export function defaultIO(): CliIO {
@@ -1247,6 +1252,305 @@ async function dispatchPublish(io: CliIO, args: Args): Promise<number> {
   return 0;
 }
 
+const APPROVE_PR_USAGE =
+  'usage: owenloop approve-pr --repo <owner/repo> --pr <n> --base <sha> --head <sha> --tree <sha> ' +
+  '--reason <text>... [--protected-path <path>...] [--workflow <wf>] [--output <file>] [--hub <origin>] [--gate <name>]';
+
+const VERIFY_PR_APPROVAL_USAGE =
+  'usage: owenloop verify-pr-approval <approval.dsse|-> ' +
+  '(--allowed-signers <file> | --allowed-key <pubkey-path|line>)... ' +
+  '[--repo <owner/repo>] [--pr <n>] [--base <sha>] [--head <sha>] [--tree <sha>] [--workflow <wf>] [--protected-path <path>...]';
+
+function assertNoMissingOptionValues(args: Args, command: string, usage: string): void {
+  if (args.missingOptionValues.size > 0) {
+    const flags = [...args.missingOptionValues].map((k) => `--${k}`).join(', ');
+    throw new CliError(`owenloop ${command}: missing value for option(s): ${flags} (${usage})`);
+  }
+}
+
+function requirePrOption(args: Args, key: string, command: string, usage: string): string {
+  const value = last(args, key);
+  if (value === undefined || value.trim() === '') {
+    throw new CliError(`owenloop ${command}: missing required option --${key} (${usage})`);
+  }
+  return value;
+}
+
+function parsePositivePrNumber(raw: string, command: string, usage: string): number {
+  if (!/^[1-9]\d*$/.test(raw)) {
+    throw new CliError(`owenloop ${command}: invalid --pr '${raw}': expected a positive integer (${usage})`);
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new CliError(`owenloop ${command}: invalid --pr '${raw}': integer out of range (${usage})`);
+  }
+  return parsed;
+}
+
+function readRegularFileRefusingSymlink(path: string, label: string, command: string): string {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined) {
+    throw new CliError(`owenloop ${command}: ${label} '${path}' does not exist`);
+  }
+  if (stat.isSymbolicLink()) {
+    throw new CliError(`owenloop ${command}: ${label} '${path}' is a symlink`);
+  }
+  if (!stat.isFile()) {
+    throw new CliError(`owenloop ${command}: ${label} '${path}' is not a regular file`);
+  }
+  return readFileSync(path, 'utf8');
+}
+
+/**
+ * `owenloop approve-pr` — sign a human PR approval (`owenloop-pr-approval.v1`)
+ * with the already-enrolled local human Ed25519 key (never calling `ensure()`).
+ * Self-verifies the signed DSSEv1 envelope before writing `--output` atomically
+ * or submitting the raw envelope to Hub `POST /api/provide_input` via `--gate`.
+ */
+async function dispatchApprovePr(io: CliIO, args: Args): Promise<number> {
+  if (args.positionals.length !== 1) {
+    throw new CliError(`owenloop approve-pr: unexpected positional arguments (${APPROVE_PR_USAGE})`);
+  }
+  assertNoMissingOptionValues(args, 'approve-pr', APPROVE_PR_USAGE);
+
+  const repository = requirePrOption(args, 'repo', 'approve-pr', APPROVE_PR_USAGE);
+  const pullRequest = parsePositivePrNumber(
+    requirePrOption(args, 'pr', 'approve-pr', APPROVE_PR_USAGE),
+    'approve-pr',
+    APPROVE_PR_USAGE,
+  );
+  const baseSha = requirePrOption(args, 'base', 'approve-pr', APPROVE_PR_USAGE);
+  const headSha = requirePrOption(args, 'head', 'approve-pr', APPROVE_PR_USAGE);
+  const treeSha = requirePrOption(args, 'tree', 'approve-pr', APPROVE_PR_USAGE);
+  const protectedPaths = all(args, 'protected-path');
+  const reasons = all(args, 'reason');
+  if (reasons.length === 0) {
+    throw new CliError(`owenloop approve-pr: at least one --reason is required (${APPROVE_PR_USAGE})`);
+  }
+
+  const workflowId = last(args, 'workflow');
+  if (workflowId !== undefined) {
+    assertWorkflowIdShape(workflowId);
+  }
+
+  const outputOpt = last(args, 'output');
+  let outputAbs: string | undefined;
+  if (outputOpt !== undefined) {
+    if (outputOpt.trim() === '') {
+      throw new CliError(`owenloop approve-pr: --output requires a file path (${APPROVE_PR_USAGE})`);
+    }
+    outputAbs = resolve(io.cwd, outputOpt);
+    assertTrustPath(outputAbs, 'output');
+  }
+
+  const gateOpt = last(args, 'gate');
+  if (gateOpt !== undefined) {
+    if (gateOpt.trim() === '') {
+      throw new CliError(`owenloop approve-pr: --gate requires a non-empty input name (${APPROVE_PR_USAGE})`);
+    }
+    if (workflowId === undefined) {
+      throw new CliError(`owenloop approve-pr: --gate requires --workflow <wf_...> (${APPROVE_PR_USAGE})`);
+    }
+  }
+
+  const slot: CredentialSlotSelector = { principal: 'human' };
+  let origin: string;
+  let cred: Credential | null = null;
+  if (gateOpt !== undefined) {
+    origin = resolveStartHub(io, args);
+    cred = readCredential(io, origin, slot);
+    if (cred === null) {
+      throw new CliError(`no human credential for ${origin} — run: owenloop login --hub ${origin}`, { exitCode: 3 });
+    }
+  } else {
+    origin = resolvePublishingHub(io, args, slot).origin;
+  }
+
+  const keys = io.principalKeys ?? new PrincipalKeyManager({ env: io.env });
+  const signed = await signPrApprovalWithHumanKey({
+    keys,
+    origin,
+    repository,
+    pullRequest,
+    baseSha,
+    headSha,
+    treeSha,
+    protectedPaths,
+    reasons,
+    ...(workflowId !== undefined ? { workflowId } : {}),
+    ...(io.sshProcess !== undefined ? { sshProcess: io.sshProcess } : {}),
+  });
+
+  // Self-verify the signed DSSEv1 envelope before any disk write or Hub POST.
+  const selfVerdict = await verifyPrApproval(
+    {
+      envelope: signed.envelope,
+      allowedPublicKeys: [{ principal: signed.record.approvedBy, publicKey: signed.publicKey.openSshPublicKey }],
+      expected: {
+        repository: signed.record.repository,
+        pullRequest: signed.record.pullRequest,
+        baseSha: signed.record.baseSha,
+        headSha: signed.record.headSha,
+        treeSha: signed.record.treeSha,
+        protectedPaths: signed.record.protectedPaths,
+        ...(signed.record.workflowId !== undefined ? { workflowId: signed.record.workflowId } : {}),
+      },
+    },
+    io.sshProcess !== undefined ? { sshProcess: io.sshProcess } : {},
+  );
+  if (selfVerdict.kind !== 'verified') {
+    throw new CliError(`owenloop approve-pr: self-verification failed (${selfVerdict.kind}): ${selfVerdict.reason}`);
+  }
+
+  if (outputAbs !== undefined) {
+    assertTrustPath(outputAbs, 'output');
+    try {
+      writeTrustFileAtomic(outputAbs, canonicalJsonBytes(signed.envelope), 0o644, io.env);
+    } catch (error) {
+      throw new CliError(`owenloop approve-pr: cannot write '${outputAbs}': ${(error as Error).message}`);
+    }
+  }
+
+  if (gateOpt !== undefined) {
+    const { res, cred: used } = await authedPost(io, origin, slot, cred!, '/api/provide_input', {
+      workflow: workflowId!,
+      name: gateOpt,
+      value: signed.envelope,
+    });
+    if (res.status === 401) assertAuthOk(res, used, origin);
+    if (!res.ok) {
+      const message = await hubRequestMessage(res);
+      throw new CliError(message ?? `hub ${origin} rejected the request (HTTP ${res.status})`);
+    }
+  }
+
+  print(io, {
+    ok: true,
+    envelope: signed.envelope,
+    record: signed.record,
+    payloadDigest: signed.payloadDigest,
+    attesterKeyId: signed.record.attesterKeyId,
+    approvedBy: signed.record.approvedBy,
+    ...(outputAbs !== undefined ? { output: outputAbs } : {}),
+    ...(gateOpt !== undefined ? { hub: origin, workflow: workflowId!, provided: gateOpt } : {}),
+  });
+  return 0;
+}
+
+/**
+ * `owenloop verify-pr-approval <approval.dsse|->` — verify a signed PR approval
+ * DSSEv1 envelope against explicit `--allowed-signers` and/or `--allowed-key`
+ * trust inputs (never consulting ambient `~/.owenloop/allowed_signers`) and
+ * optional PR subject expectation flags.
+ */
+async function dispatchVerifyPrApproval(io: CliIO, args: Args): Promise<number> {
+  assertNoMissingOptionValues(args, 'verify-pr-approval', VERIFY_PR_APPROVAL_USAGE);
+  if (args.positionals.length !== 2) {
+    throw new CliError(`owenloop verify-pr-approval: expected exactly one <approval.dsse|-> argument (${VERIFY_PR_APPROVAL_USAGE})`);
+  }
+
+  const allowedSignersOpts = all(args, 'allowed-signers');
+  const allowedKeyOpts = all(args, 'allowed-key');
+  if (allowedSignersOpts.length === 0 && allowedKeyOpts.length === 0) {
+    print(io, {
+      ok: false,
+      kind: 'unverifiable',
+      reason: 'explicit --allowed-signers or --allowed-key is required',
+    });
+    return 1;
+  }
+
+  const target = need(args, 1, 'approval.dsse');
+  const envelopeText =
+    target === '-'
+      ? await (io.readStdin ?? defaultReadStdin)()
+      : readRegularFileRefusingSymlink(resolve(io.cwd, target), 'approval file', 'verify-pr-approval');
+
+  const allowedSignersChunks: string[] = [];
+  for (const signersArg of allowedSignersOpts) {
+    if (signersArg.trim() === '') {
+      throw new CliError(`owenloop verify-pr-approval: --allowed-signers requires a file path (${VERIFY_PR_APPROVAL_USAGE})`);
+    }
+    const signersAbs = resolve(io.cwd, signersArg);
+    allowedSignersChunks.push(
+      readRegularFileRefusingSymlink(signersAbs, 'allowed-signers file', 'verify-pr-approval').trimEnd(),
+    );
+  }
+  const allowedSignersText = allowedSignersChunks.length > 0 ? `${allowedSignersChunks.join('\n')}\n` : undefined;
+
+  const allowedPublicKeys: string[] = [];
+  for (const keyArg of allowedKeyOpts) {
+    if (keyArg.trim() === '') {
+      throw new CliError(`owenloop verify-pr-approval: --allowed-key requires a public key line or file path (${VERIFY_PR_APPROVAL_USAGE})`);
+    }
+    if (keyArg.trim() === '-') {
+      throw new CliError(`owenloop verify-pr-approval: --allowed-key does not accept stdin '-' (${VERIFY_PR_APPROVAL_USAGE})`);
+    }
+    try {
+      const desc = loadPublicKeyInput(keyArg, io.cwd);
+      allowedPublicKeys.push(desc.openSshPublicKey);
+    } catch (error) {
+      print(io, {
+        ok: false,
+        kind: 'unverifiable',
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      return 1;
+    }
+  }
+
+  const expected: PrApprovalExpectation = {};
+  let hasExpected = false;
+  const repoOpt = last(args, 'repo');
+  if (repoOpt !== undefined) {
+    expected.repository = repoOpt;
+    hasExpected = true;
+  }
+  const prOpt = last(args, 'pr');
+  if (prOpt !== undefined) {
+    expected.pullRequest = parsePositivePrNumber(prOpt, 'verify-pr-approval', VERIFY_PR_APPROVAL_USAGE);
+    hasExpected = true;
+  }
+  const baseOpt = last(args, 'base');
+  if (baseOpt !== undefined) {
+    expected.baseSha = baseOpt;
+    hasExpected = true;
+  }
+  const headOpt = last(args, 'head');
+  if (headOpt !== undefined) {
+    expected.headSha = headOpt;
+    hasExpected = true;
+  }
+  const treeOpt = last(args, 'tree');
+  if (treeOpt !== undefined) {
+    expected.treeSha = treeOpt;
+    hasExpected = true;
+  }
+  const workflowOpt = last(args, 'workflow');
+  if (workflowOpt !== undefined) {
+    assertWorkflowIdShape(workflowOpt);
+    expected.workflowId = workflowOpt;
+    hasExpected = true;
+  }
+  if (args.options.has('protected-path')) {
+    expected.protectedPaths = all(args, 'protected-path');
+    hasExpected = true;
+  }
+
+  const verdict = await verifyPrApproval(
+    {
+      envelope: envelopeText,
+      ...(allowedSignersText !== undefined ? { allowedSignersText } : {}),
+      ...(allowedPublicKeys.length > 0 ? { allowedPublicKeys } : {}),
+      ...(hasExpected ? { expected } : {}),
+    },
+    io.sshProcess !== undefined ? { sshProcess: io.sshProcess } : {},
+  );
+
+  print(io, { ok: verdict.kind === 'verified', ...verdict });
+  return verdict.kind === 'verified' ? 0 : 1;
+}
+
 const TRUST_USAGE =
   'usage: owenloop trust init [--force] | ' +
   'owenloop trust status [--hub <url>] | ' +
@@ -2102,6 +2406,10 @@ Commands:
 ${' '.repeat(41)}dry-run or collect superseded content-addressed store objects
   publish <source-dir> [--output <bundle.wnlp>] [--source <json>] [--unsigned] [--hub <origin>]
                                          pack a bundle and sign its canonical digest (signed by default)
+  approve-pr --repo <owner/repo> --pr <n> --base <sha> --head <sha> --tree <sha> --reason <text>... [--protected-path <path>...] [--workflow <wf>] [--output <file>] [--hub <origin>] [--gate <name>]
+                                         sign a human PR approval (DSSEv1) with the local human key; optionally write --output or submit to a Hub --gate
+  verify-pr-approval <approval.dsse|-> (--allowed-signers <file> | --allowed-key <pubkey-path|line>)... [--repo <owner/repo>] [--pr <n>] [--base <sha>] [--head <sha>] [--tree <sha>] [--workflow <wf>] [--protected-path <path>...]
+                                         verify a signed PR approval against explicit allowed signer keys and optional PR expectations
   trust init [--force]                  create the local Ed25519 enrollment root
   trust status [--hub <url>]            inspect local org-root, signing keys, grants, and allowed_signers
   trust export [human|machine|agent] [--hub <url>] [--id <principalId>]
@@ -2272,6 +2580,8 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['logout', cmdOpts('hub', 'as')],
   ['connect', cmdOpts('hub', 'as')],
   ['publish', cmdOpts('unsigned', 'output', 'source', 'hub')],
+  ['approve-pr', cmdOpts('repo', 'pr', 'base', 'head', 'tree', 'workflow', 'protected-path', 'reason', 'output', 'hub', 'gate')],
+  ['verify-pr-approval', cmdOpts('allowed-signers', 'allowed-key', 'repo', 'pr', 'base', 'head', 'tree', 'workflow', 'protected-path')],
   ['trust', cmdOpts('force', 'key', 'principal', 'preset', 'payload', 'pools', 'labels', 'namespaces', 'delegate', 'signing-key', 'signing-key-fd', 'output', 'reason', 'effective-from', 'relay', 'yes', 'hub', 'id', 'as')],
   ['push', cmdOpts('dry-run', 'force', 'hub', 'as', 'bundle', 'map')],
   ['install', cmdOpts('hub', 'as', 'map', 'accept-defaults', 'dry-run')],
@@ -10460,7 +10770,7 @@ async function runDoctor(io: CliIO, origin: string): Promise<DoctorResult> {
  * Async entry point for Hub commands, worker roles and streamed checker output.
  * Embedded callers can continue to use the synchronous `main` entry point.
  */
-export const ASYNC_COMMANDS = new Set(['add', 'login', 'logout', 'connect', 'publish', 'trust', 'push', 'install', 'start', 'pending-gates', 'attention', 'cancel', 'provide', 'reject', 'retry', 'instance', 'agent', 'capability', 'catalog', 'interface', 'routing', 'crew', 'roster', 'setup', 'doctor', 'quota', 'enrollments', 'mcp', 'shift', 'host']);
+export const ASYNC_COMMANDS = new Set(['add', 'login', 'logout', 'connect', 'publish', 'approve-pr', 'verify-pr-approval', 'trust', 'push', 'install', 'start', 'pending-gates', 'attention', 'cancel', 'provide', 'reject', 'retry', 'instance', 'agent', 'capability', 'catalog', 'interface', 'routing', 'crew', 'roster', 'setup', 'doctor', 'quota', 'enrollments', 'mcp', 'shift', 'host']);
 
 export async function mainAsync(argv: string[], customIO?: CliIO): Promise<number> {
   const io = customIO ?? defaultIO();
@@ -10515,6 +10825,10 @@ export async function mainAsync(argv: string[], customIO?: CliIO): Promise<numbe
         return await dispatchConnect(io, args);
       case 'publish':
         return await dispatchPublish(io, args);
+      case 'approve-pr':
+        return await dispatchApprovePr(io, args);
+      case 'verify-pr-approval':
+        return await dispatchVerifyPrApproval(io, args);
       case 'trust':
         return await dispatchTrust(io, args);
       case 'push':
