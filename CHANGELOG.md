@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.75](https://github.com/typicalday/owenloop/compare/v0.5.74...v0.5.75) (2026-12-18)
+
+
+### Features
+
+* **crypto:** add signed human PR approval DSSE contract and CLI commands ([#478](https://github.com/typicalday/owenloop/issues/478)) ([309b17a](https://github.com/typicalday/owenloop/commit/309b17a1e4182894ef3e47e45446141b4ad6e7f3))
+
 ## [0.5.74](https://github.com/typicalday/owenloop/compare/v0.5.73...v0.5.74) (2026-12-18)
 
 
