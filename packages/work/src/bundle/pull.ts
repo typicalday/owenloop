@@ -37,6 +37,14 @@ export interface HubBundleRecoveryOptions {
   fetchImpl?: typeof fetch;
   /** Per-request deadline; production uses the fixed 30-second default. */
   timeoutMs?: number;
+  /** Explicit enforce publication policy floor (used under host snapshots). */
+  policy?: 'enforce';
+  /** Explicit allowed_signers file path forwarded to the pre-commit verifier. */
+  allowedSignersPath?: string;
+  /** Explicit allowed_signers text replacing org/local trust roots. */
+  allowedSignersText?: string;
+  /** Approved signer key IDs forwarded to the pre-commit verifier. */
+  approvedSignerKeyIds?: readonly string[];
 }
 
 function originBase(origin: string): string {
@@ -140,7 +148,14 @@ export function createHubBundleRecoveryHandler(args: HubBundleRecoveryOptions): 
         journalPath: statePaths.journalPath,
         recoveryMarkerDir: defaultRecoveryMarkerDir(args.home),
         ingestor: createBundleIngestor(),
-        verifier: createPreCommitVerifier({ env: args.env, ...(args.warn !== undefined ? { warn: args.warn } : {}) }),
+        verifier: createPreCommitVerifier({
+          env: args.env,
+          ...(args.warn !== undefined ? { warn: args.warn } : {}),
+          ...(args.policy !== undefined ? { policy: args.policy } : {}),
+          ...(args.allowedSignersPath !== undefined ? { allowedSignersPath: args.allowedSignersPath } : {}),
+          ...(args.allowedSignersText !== undefined ? { allowedSignersText: args.allowedSignersText } : {}),
+          ...(args.approvedSignerKeyIds !== undefined ? { approvedSignerKeyIds: args.approvedSignerKeyIds } : {}),
+        }),
         expectedDigest: digest,
         verificationEvidence: {
           publication: state === 'signed'

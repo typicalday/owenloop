@@ -21,7 +21,13 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { filterOwenloopEnv } from './child-env.ts';
 import { isNeutralPermissionMode } from './contract.ts';
-import type { HarnessSessionRef, NeutralPermissionModeMap, StepPermissions } from './contract.ts';
+import type {
+  HarnessSessionRef,
+  NeutralPermissionMode,
+  NeutralPermissionModeMap,
+  StepPermissions,
+} from './contract.ts';
+import { defaultPermissionModeUnderCeiling } from './permissions.ts';
 import {
   clampFraction,
   DEFAULT_LONG_WINDOW_MS,
@@ -35,6 +41,7 @@ const execFileAsync = promisify(execFile);
 import { JsonRpcError } from './jsonrpc-stdio.ts';
 import {
   createAcpAdapter,
+  enforceAcpGatePolicyCeiling,
   extractCommandString,
   type AcpGatePolicy,
   type AcpToolCallInfo,
@@ -84,18 +91,43 @@ export function isAntigravityOwnMcpToolCall(
   );
 }
 
+export function antigravityEffectivePermissionMode(
+  permissions: StepPermissions,
+): NeutralPermissionMode | undefined {
+  const mode = permissions.permissionMode;
+  if (mode === undefined) {
+    return permissions.permissionModeCeiling !== undefined
+      ? defaultPermissionModeUnderCeiling(permissions.permissionModeCeiling)
+      : 'auto-safe';
+  }
+  if (isNeutralPermissionMode(mode)) return mode;
+  if (mode === 'plan') return 'ask';
+  if (mode === 'default' || mode === 'accept-edits') return 'auto-safe';
+  if (mode === 'auto') return 'full-access';
+  return undefined;
+}
+
 function resolveSessionMode(permissions: StepPermissions): string | undefined {
   const mode = permissions.permissionMode;
+  const ceiling = permissions.permissionModeCeiling;
   if (mode === undefined) return 'default';
-  if (isNeutralPermissionMode(mode)) return NEUTRAL_TO_MODE[mode] ?? undefined;
-  return NATIVE_MODES.has(mode) ? mode : undefined;
+  if (isNeutralPermissionMode(mode)) {
+    const mapped = NEUTRAL_TO_MODE[mode] ?? undefined;
+    if (ceiling !== undefined && ceiling !== 'full-access' && mapped === 'auto') return 'default';
+    return mapped;
+  }
+  if (!NATIVE_MODES.has(mode)) return undefined;
+  if (ceiling !== undefined && ceiling !== 'full-access' && mode === 'auto') return 'default';
+  return mode;
 }
 
 function resolveGatePolicy(permissions: StepPermissions): AcpGatePolicy {
   const mode = permissions.permissionMode;
-  if (mode === 'full-access' || mode === 'auto') return 'allow-all';
-  if (mode === 'ask' || mode === 'plan') return 'human-gate';
-  return 'classifier';
+  let policy: AcpGatePolicy;
+  if (mode === 'full-access' || mode === 'auto') policy = 'allow-all';
+  else if (mode === 'ask' || mode === 'plan') policy = 'human-gate';
+  else policy = 'classifier';
+  return enforceAcpGatePolicyCeiling(policy, permissions.permissionModeCeiling);
 }
 
 /** Map an Antigravity model id to its quota pool (`gemini` vs `3p`). */
@@ -238,6 +270,7 @@ export const antigravityAdapter = {
     neutralPermissionModes: NEUTRAL_TO_MODE,
     resolveSessionMode,
     resolveGatePolicy,
+    effectivePermissionMode: antigravityEffectivePermissionMode,
     effortConfigId: 'thought_level',
     isOwnMcpToolCall: isAntigravityOwnMcpToolCall,
     isResumeMiss: isAntigravityResumeMiss,

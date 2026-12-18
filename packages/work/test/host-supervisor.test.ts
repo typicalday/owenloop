@@ -1,0 +1,764 @@
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, test } from 'node:test';
+
+import {
+  HOST_POLICY_SNAPSHOT_DIR_NAME,
+  hostPolicySnapshotPath,
+} from '../src/host/snapshot.ts';
+import type { HostStatusResponse } from '../src/host/server.ts';
+import { deriveHostShiftId6 } from '../src/host/validator.ts';
+import type { DesiredShift, HostEnvelope, ObservedShiftReport } from '../src/hub/types.ts';
+import { requestShift, shiftSocketPath } from '../src/shift/client.ts';
+import type { ShiftStatus } from '../src/shift/protocol.ts';
+import { hostManagedShiftsRoot, hostShiftDir } from '../src/shift/state.ts';
+import { strippedOwenloopEnv } from './helpers/ambient-env.ts';
+
+const BIN = fileURLToPath(new URL('../../../bin/owenloop.mjs', import.meta.url));
+const TOKEN = 'tok-host-e2e-secret';
+const DIGEST_A = 'a'.repeat(64);
+const DIGEST_B = 'b'.repeat(64);
+
+interface SpawnedCmd {
+  child: ChildProcess;
+  stdout: () => string;
+  stderr: () => string;
+  done: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>;
+}
+
+let root: string;
+let home: string;
+let stateBase: string;
+let workRoot: string;
+let children: SpawnedCmd[];
+
+function shortTmpRoot(): string {
+  const base = process.env['OWENLOOP_COMMAND_SANDBOX'] === '1' ? tmpdir() : '/tmp';
+  return mkdtempSync(join(base, 'ol-h-'));
+}
+
+function makeEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    ...strippedOwenloopEnv(),
+    HOME: home,
+    OWENLOOP_STATE_DIR: stateBase,
+    XDG_STATE_HOME: stateBase,
+    XDG_CACHE_HOME: join(root, 'c'),
+    OWENLOOP_TOKEN: TOKEN,
+    OWENLOOP_HOST_POLL_MS: '60',
+    OWENLOOP_HOST_FALLBACK_MS: '5000',
+    OWENLOOP_HOST_CHILD_POLL_MS: '100',
+    ...extra,
+  };
+}
+
+function spawnCli(args: string[], extraEnv: Record<string, string> = {}): SpawnedCmd {
+  const child = spawn(process.execPath, [BIN, ...args], {
+    cwd: root,
+    env: makeEnv(extraEnv),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let out = '';
+  let err = '';
+  child.stdout?.on('data', (chunk: Buffer) => {
+    out += chunk.toString('utf8');
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    err += chunk.toString('utf8');
+  });
+  const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>(
+    (resolve) => {
+      child.once('exit', (code, signal) => {
+        resolve({ code, signal, stdout: out, stderr: err });
+      });
+    },
+  );
+  const cmd: SpawnedCmd = {
+    child,
+    stdout: () => out,
+    stderr: () => err,
+    done,
+  };
+  children.push(cmd);
+  return cmd;
+}
+
+async function runCli(
+  args: string[],
+  extraEnv: Record<string, string> = {},
+): Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> {
+  return await spawnCli(args, extraEnv).done;
+}
+
+async function waitFor<T>(
+  predicate: () => Promise<T | undefined> | T | undefined,
+  timeoutMs = 15_000,
+  label = 'condition',
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val !== undefined) return val;
+    await new Promise<void>((r) => setTimeout(r, 40));
+  }
+  throw new Error(`timed out waiting for ${label} after ${timeoutMs}ms`);
+}
+
+function writeValidPolicy(policyPath: string, overrides: Record<string, unknown> = {}): void {
+  const doc = {
+    remoteControl: true,
+    defPolicy: 'enforce',
+    artifactPolicy: 'enforce',
+    allowCommandLane: false,
+    permissionModeCeiling: 'auto-safe',
+    allowedWorkdirRoots: [workRoot],
+    allowedCrews: ['alpha', 'beta'],
+    allowedCapabilities: ['build', 'review'],
+    allowedHarnesses: {
+      fake: { models: ['m1'], maxEffort: 'high' },
+    },
+    maxConcurrentAgents: 2,
+    dispatchCap: 3,
+    pinnedDigests: {
+      [DIGEST_A]: { steps: '*' },
+    },
+    defApprovalMode: 'pinned',
+    allowHubAutoFetch: false,
+    ...overrides,
+  };
+  writeFileSync(policyPath, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(policyPath, 0o600);
+}
+
+interface MockHostHub {
+  origin: string;
+  requests: Array<{ method: string; url: string; auth?: string; body?: unknown }>;
+  envelopes: HostEnvelope[];
+  reports: ObservedShiftReport[][];
+  setDesired(shifts: DesiredShift[], revision: number, bumpCursor?: boolean): void;
+  close(): Promise<void>;
+}
+
+async function startMockHostHub(): Promise<MockHostHub> {
+  const requests: Array<{ method: string; url: string; auth?: string; body?: unknown }> = [];
+  const envelopes: HostEnvelope[] = [];
+  const reports: ObservedShiftReport[][] = [];
+  let cursor = 1;
+  let desiredRevision = 1;
+  let desiredShifts: DesiredShift[] = [];
+
+  const readJson = async (req: IncomingMessage): Promise<unknown> => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    if (raw.trim() === '') return undefined;
+    try {
+      return JSON.parse(raw) as unknown;
+    } catch {
+      return raw;
+    }
+  };
+
+  const send = (res: ServerResponse, status: number, body: unknown): void => {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+
+  const server = createServer(async (req, res) => {
+    const method = req.method ?? 'GET';
+    const url = req.url ?? '/';
+    const parsedUrl = new URL(url, 'http://127.0.0.1');
+    const path = parsedUrl.pathname;
+    const body = method === 'POST' ? await readJson(req) : undefined;
+    requests.push({ method, url: path, auth: req.headers.authorization, body });
+
+    if (path === '/api/host/envelope' && method === 'POST') {
+      envelopes.push(body as HostEnvelope);
+      send(res, 200, { ok: true, hostId: 'host_e2e_1' });
+      return;
+    }
+    if (path === '/api/host/desired_shifts' && method === 'GET') {
+      send(res, 200, {
+        ok: true,
+        agentId: 'agent_e2e_1',
+        revision: desiredRevision,
+        shifts: desiredShifts,
+      });
+      return;
+    }
+    if (path === '/api/host/report_state' && method === 'POST') {
+      const payload = body as { shifts?: ObservedShiftReport[] } | undefined;
+      reports.push(payload?.shifts ?? []);
+      send(res, 200, { ok: true });
+      return;
+    }
+    if (path === '/api/wake' && method === 'GET') {
+      const sinceParam = parsedUrl.searchParams.get('cursor');
+      const since = sinceParam !== null ? Number(sinceParam) : undefined;
+      const changed = since === undefined || since !== cursor;
+      send(res, 200, { text: 'ok', cursor, changed });
+      return;
+    }
+    if (path === '/api/whoami' && method === 'GET') {
+      send(res, 200, {
+        text: 'ok',
+        orgId: 'org_e2e',
+        orgName: 'E2E Org',
+        actor: { id: 'agent_e2e_1', kind: 'agent', role: 'agent', scopes: [] },
+        tokenStatus: 'active',
+        authMethod: 'token',
+      });
+      return;
+    }
+    if (path === '/api/rosters' && method === 'GET') {
+      send(res, 200, {
+        text: 'ok',
+        global: {
+          build: [{ harness: 'fake', model: 'm1', effort: 'high' }],
+        },
+        crews: [],
+      });
+      return;
+    }
+    if (path === '/api/presence_ping' && method === 'POST') {
+      send(res, 200, { text: 'ok', ok: true, name: 'managed', lastSeen: Date.now() });
+      return;
+    }
+    if (path === '/api/whats_next' && method === 'POST') {
+      send(res, 200, { text: 'ok', orders: [], instances: [] });
+      return;
+    }
+    send(res, 404, { error: 'not_found', message: `unknown route ${method} ${path}` });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${addr.port}`;
+
+  return {
+    origin,
+    requests,
+    envelopes,
+    reports,
+    setDesired(shifts, revision, bumpCursor = true) {
+      desiredShifts = shifts;
+      desiredRevision = revision;
+      if (bumpCursor) cursor += 1;
+    },
+    async close() {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+async function stopAllManagedChildShifts(execStateDir: string): Promise<void> {
+  const hRoot = hostManagedShiftsRoot(execStateDir);
+  if (!existsSync(hRoot)) return;
+  for (const entry of readdirSync(hRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const sock = shiftSocketPath(join(hRoot, entry.name));
+    if (!existsSync(sock)) continue;
+    try {
+      const st = await requestShift(sock, { op: 'status' }, { timeoutMs: 1_000 });
+      await requestShift(sock, { op: 'end' }, { timeoutMs: 1_000 }).catch(() => undefined);
+      if ('pid' in st && typeof st.pid === 'number') {
+        await new Promise<void>((r) => setTimeout(r, 100));
+        try {
+          process.kill(st.pid, 'SIGKILL');
+        } catch {
+          // Already exited.
+        }
+      }
+    } catch {
+      // Already dead.
+    }
+  }
+}
+
+beforeEach(() => {
+  root = shortTmpRoot();
+  home = join(root, 'h');
+  stateBase = join(root, 's');
+  workRoot = join(root, 'w');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(stateBase, { recursive: true });
+  mkdirSync(workRoot, { recursive: true });
+  children = [];
+});
+
+afterEach(async () => {
+  for (const cmd of children) {
+    if (cmd.child.exitCode === null) {
+      cmd.child.kill('SIGTERM');
+    }
+  }
+  await Promise.race([
+    Promise.allSettled(children.map((c) => c.done)),
+    new Promise<void>((r) => setTimeout(r, 2_000)),
+  ]);
+  for (const cmd of children) {
+    if (cmd.child.exitCode === null) {
+      cmd.child.kill('SIGKILL');
+    }
+  }
+  await Promise.allSettled(children.map((c) => c.done));
+  await stopAllManagedChildShifts(stateBase);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('host-e2e: init approve revoke and status run through bin/owenloop.mjs', async () => {
+  const policyPath = join(root, 'host-policy.json');
+
+  // 1. init creates a 0600 file and refuses overwriting an existing file.
+  const init1 = await runCli(['host', 'init', '--policy', policyPath]);
+  assert.equal(init1.code, 0, init1.stderr);
+  assert.equal(lstatSync(policyPath).mode & 0o777, 0o600);
+  const init2 = await runCli(['host', 'init', '--policy', policyPath]);
+  assert.notEqual(init2.code, 0);
+
+  // 2. approve pins digest with sorted deduped steps and merges subsequent calls.
+  const app1 = await runCli(['host', 'approve', DIGEST_A, '--steps', 'step-b,step-a', '--policy', policyPath]);
+  assert.equal(app1.code, 0, app1.stderr);
+  const app2 = await runCli(['host', 'approve', DIGEST_A, '--steps', 'step-c,step-a', '--policy', policyPath]);
+  assert.equal(app2.code, 0, app2.stderr);
+  const afterApprove = JSON.parse(readFileSync(policyPath, 'utf8')) as {
+    pinnedDigests: Record<string, { steps: string[] | '*' }>;
+  };
+  assert.deepEqual(afterApprove.pinnedDigests[DIGEST_A], { steps: ['step-a', 'step-b', 'step-c'] });
+
+  // 3. revoke removes pinned digest; revoking unknown digest exits nonzero without rewriting.
+  const rev1 = await runCli(['host', 'revoke', DIGEST_A, '--policy', policyPath]);
+  assert.equal(rev1.code, 0, rev1.stderr);
+  const beforeUnknownRevoke = readFileSync(policyPath, 'utf8');
+  const revUnknown = await runCli(['host', 'revoke', DIGEST_B, '--policy', policyPath]);
+  assert.notEqual(revUnknown.code, 0);
+  assert.equal(readFileSync(policyPath, 'utf8'), beforeUnknownRevoke);
+
+  // 4. status exits nonzero when no host supervisor is running.
+  const st = await runCli(['host', 'status']);
+  assert.notEqual(st.code, 0);
+  assert.match(st.stderr, /no host supervisor running/i);
+});
+
+test('host-e2e: start fails closed on invalid policy before any hub request', async () => {
+  const hub = await startMockHostHub();
+  try {
+    // 1. Missing policy file -> zero Hub requests.
+    const missing = await runCli([
+      'host',
+      'start',
+      '--policy',
+      join(root, 'does-not-exist.json'),
+      '--origin',
+      hub.origin,
+    ]);
+    assert.notEqual(missing.code, 0);
+    assert.equal(hub.requests.length, 0);
+
+    // 2. Relative --policy path -> fails closed naming the path, zero Hub requests.
+    const rel = await runCli(['host', 'start', '--policy', 'relative-policy.json', '--origin', hub.origin]);
+    assert.notEqual(rel.code, 0);
+    assert.match(rel.stderr, /relative-policy\.json/);
+    assert.equal(hub.requests.length, 0);
+
+    // 3. remoteControl: false policy -> fails closed, zero Hub requests.
+    const badPath = join(root, 'bad-policy.json');
+    writeValidPolicy(badPath, { remoteControl: false });
+    const bad = await runCli(['host', 'start', '--policy', badPath, '--origin', hub.origin]);
+    assert.notEqual(bad.code, 0);
+    assert.match(bad.stderr, /remoteControl/i);
+    assert.equal(hub.requests.length, 0);
+  } finally {
+    await hub.close();
+  }
+});
+
+test('host-e2e: out-of-ceiling directive is reported policy_denied and spawns no child shift', async () => {
+  const hub = await startMockHostHub();
+  const policyPath = join(root, 'policy.json');
+  writeValidPolicy(policyPath);
+  hub.setDesired(
+    [
+      {
+        id: 'shift-denied-1',
+        name: 'DeniedShift',
+        desiredState: 'running',
+        crews: ['unauthorized-crew'],
+        rosterOverrides: {
+          build: [{ harness: 'other-harness', model: 'x', effort: 'max' }],
+        },
+        revision: 1,
+      },
+    ],
+    1,
+    false,
+  );
+
+  try {
+    const sup = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
+
+    const firstReport = await waitFor(
+      () => (hub.reports.length > 0 ? hub.reports[hub.reports.length - 1] : undefined),
+      15_000,
+      'policy_denied report_state',
+    );
+    assert.equal(hub.envelopes.length >= 1, true);
+    assert.equal(hub.envelopes[0]!.policy.allowedWorkdirRootsConfigured, true);
+    // Ensure workdir paths are NOT leaked in envelope.
+    assert.equal(JSON.stringify(hub.envelopes[0]!).includes(workRoot), false);
+
+    assert.equal(firstReport.length, 1);
+    assert.equal(firstReport[0]!.id, 'shift-denied-1');
+    assert.equal(firstReport[0]!.observedState, 'policy_denied');
+    assert.ok(firstReport[0]!.violations?.some((v) => v.dimension === 'crew'));
+    assert.ok(firstReport[0]!.violations?.some((v) => v.dimension === 'harness'));
+
+    // Confirm NO child shift was spawned under h/.
+    const hRoot = hostManagedShiftsRoot(stateBase);
+    const spawnedDirs = existsSync(hRoot) ? readdirSync(hRoot) : [];
+    assert.equal(spawnedDirs.length, 0, 'no child shift may be spawned for a denied directive');
+
+    // Verify `owenloop host status` returns the live status over the Unix socket.
+    const statusRes = await runCli(['host', 'status']);
+    assert.equal(statusRes.code, 0, statusRes.stderr);
+    const parsedStatus = JSON.parse(statusRes.stdout) as HostStatusResponse;
+    assert.equal(parsedStatus.revision, 1);
+    assert.equal(parsedStatus.shifts.length, 1);
+    assert.equal(parsedStatus.shifts[0]!.observedState, 'policy_denied');
+
+    sup.child.kill('SIGTERM');
+    const exit = await sup.done;
+    assert.equal(exit.code, 0, sup.stderr());
+  } finally {
+    await hub.close();
+  }
+});
+
+test('host-e2e: managed child shift starts reconfigures drains and stops over real sockets', async () => {
+  const hub = await startMockHostHub();
+  const policyPath = join(root, 'policy.json');
+  writeValidPolicy(policyPath);
+  const shiftId = 'shift-live-1';
+  const shiftDir = hostShiftDir(stateBase, shiftId);
+  const childSock = shiftSocketPath(shiftDir);
+
+  hub.setDesired(
+    [
+      {
+        id: shiftId,
+        name: 'ManagedAlpha',
+        desiredState: 'running',
+        crews: ['alpha'],
+        rosterOverrides: { build: [{ harness: 'fake', model: 'm1', effort: 'high' }] },
+        maxConcurrentAgents: 1,
+        dispatchCap: 2,
+        revision: 1,
+      },
+    ],
+    1,
+    false,
+  );
+
+  try {
+    const sup = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
+
+    // Phase 1: child shift starts under h/<id6>/ with sealed 0600 snapshot under h-policy/<id6>.json.
+    await waitFor(
+      () => {
+        const latest = hub.reports[hub.reports.length - 1];
+        if (!latest || latest.length !== 1) return undefined;
+        return latest[0]!.observedState === 'running' && latest[0]!.appliedRevision === 1
+          ? latest[0]
+          : undefined;
+      },
+      15_000,
+      'child shift running at revision 1',
+    );
+
+    const snapPath = hostPolicySnapshotPath(stateBase, shiftId);
+    assert.ok(snapPath.includes(HOST_POLICY_SNAPSHOT_DIR_NAME));
+    assert.equal(lstatSync(snapPath).mode & 0o777, 0o600);
+    assert.equal(deriveHostShiftId6(shiftId).length, 6);
+
+    const st1 = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 2_000 })) as ShiftStatus;
+    assert.deepEqual(st1.serve_crews, ['alpha']);
+    assert.equal(st1.applied_revision, 1);
+    assert.equal(st1.cap, 2);
+    assert.equal(Object.prototype.hasOwnProperty.call(st1, 'draining'), false);
+    const initialShiftId = st1.shift_id;
+
+    // Phase 2: reconfigure (revision 2) updates crews and cap live on the SAME child shift PID.
+    hub.setDesired(
+      [
+        {
+          id: shiftId,
+          name: 'ManagedAlpha',
+          desiredState: 'running',
+          crews: ['alpha', 'beta'],
+          rosterOverrides: { build: [{ harness: 'fake', model: 'm1', effort: 'medium' }] },
+          maxConcurrentAgents: 2,
+          dispatchCap: 3,
+          revision: 2,
+        },
+      ],
+      2,
+      true,
+    );
+    await waitFor(
+      () => {
+        const latest = hub.reports[hub.reports.length - 1];
+        if (!latest || latest.length !== 1) return undefined;
+        return latest[0]!.observedState === 'running' && latest[0]!.appliedRevision === 2
+          ? latest[0]
+          : undefined;
+      },
+      15_000,
+      'child shift reconfigured to revision 2',
+    );
+    const st2 = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 2_000 })) as ShiftStatus;
+    assert.equal(st2.shift_id, initialShiftId, 'reconfigure must update the running child shift in place');
+    assert.deepEqual(st2.serve_crews, ['alpha', 'beta']);
+    assert.equal(st2.applied_revision, 2);
+    assert.equal(st2.cap, 3);
+
+    // Phase 3: drain (revision 3) flips draining: true on the child shift.
+    hub.setDesired(
+      [
+        {
+          id: shiftId,
+          name: 'ManagedAlpha',
+          desiredState: 'draining',
+          crews: ['alpha', 'beta'],
+          revision: 3,
+        },
+      ],
+      3,
+      true,
+    );
+    await waitFor(
+      () => {
+        const latest = hub.reports[hub.reports.length - 1];
+        if (!latest || latest.length !== 1) return undefined;
+        return latest[0]!.observedState === 'draining' && latest[0]!.appliedRevision === 3
+          ? latest[0]
+          : undefined;
+      },
+      15_000,
+      'child shift draining at revision 3',
+    );
+    const st3 = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 2_000 })) as ShiftStatus;
+    assert.equal(st3.draining, true);
+    assert.equal(st3.applied_revision, 3);
+
+    // Phase 4: stopped (revision 4) sends `end` and shuts down the child shift cleanly.
+    hub.setDesired(
+      [
+        {
+          id: shiftId,
+          name: 'ManagedAlpha',
+          desiredState: 'stopped',
+          crews: ['alpha', 'beta'],
+          revision: 4,
+        },
+      ],
+      4,
+      true,
+    );
+    await waitFor(
+      () => {
+        const latest = hub.reports[hub.reports.length - 1];
+        if (!latest || latest.length !== 1) return undefined;
+        return latest[0]!.observedState === 'stopped' ? latest[0] : undefined;
+      },
+      15_000,
+      'child shift stopped',
+    );
+    await waitFor(
+      async () => {
+        try {
+          await requestShift(childSock, { op: 'status' }, { timeoutMs: 500 });
+          return undefined;
+        } catch {
+          return true;
+        }
+      },
+      5_000,
+      'child shift socket closed',
+    );
+
+    sup.child.kill('SIGTERM');
+    const exit = await sup.done;
+    assert.equal(exit.code, 0, sup.stderr());
+  } finally {
+    await hub.close();
+  }
+});
+
+test('host-e2e: second host start for the same account is refused', async () => {
+  const hub = await startMockHostHub();
+  const policyPath = join(root, 'policy.json');
+  writeValidPolicy(policyPath);
+  const account = 'acct-singleton';
+
+  try {
+    const first = spawnCli(['host', 'start', '--policy', policyPath, '--as', account, '--origin', hub.origin]);
+
+    // Wait until the first supervisor is bound and answering `host status`.
+    await waitFor(
+      async () => {
+        const st = await runCli(['host', 'status', '--as', account]);
+        return st.code === 0 ? (JSON.parse(st.stdout) as HostStatusResponse) : undefined;
+      },
+      15_000,
+      'first supervisor listening',
+    );
+
+    // Second `host start` for the same account must exit nonzero without disturbing the first.
+    const second = await runCli(['host', 'start', '--policy', policyPath, '--as', account, '--origin', hub.origin]);
+    assert.notEqual(second.code, 0);
+    assert.match(second.stderr, /already running/i);
+
+    // First supervisor is still alive and healthy.
+    const statusAfter = await runCli(['host', 'status', '--as', account]);
+    assert.equal(statusAfter.code, 0, statusAfter.stderr);
+    const parsed = JSON.parse(statusAfter.stdout) as HostStatusResponse;
+    assert.equal(parsed.account, account);
+
+    first.child.kill('SIGTERM');
+    const exit = await first.done;
+    assert.equal(exit.code, 0, first.stderr());
+  } finally {
+    await hub.close();
+  }
+});
+
+test('host-e2e: supervisor restart applies revoked digest and tightened policy at unchanged hub revision', async () => {
+  const hub = await startMockHostHub();
+  const policyPath = join(root, 'policy.json');
+  const subWorkRoot = join(workRoot, 'sub');
+  mkdirSync(subWorkRoot, { recursive: true });
+  writeValidPolicy(policyPath, {
+    pinnedDigests: {
+      [DIGEST_A]: { steps: '*' },
+      [DIGEST_B]: { steps: '*' },
+    },
+  });
+  const shiftId = 'shift-policy-drift-1';
+  const shiftDir = hostShiftDir(stateBase, shiftId);
+  const childSock = shiftSocketPath(shiftDir);
+  const snapPath = hostPolicySnapshotPath(stateBase, shiftId);
+
+  hub.setDesired(
+    [
+      {
+        id: shiftId,
+        name: 'DriftAlpha',
+        desiredState: 'running',
+        crews: ['alpha'],
+        revision: 1,
+      },
+    ],
+    1,
+    false,
+  );
+
+  try {
+    // 1. Start supervisor and wait for managed child shift at revision 1.
+    const sup1 = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
+    await waitFor(
+      () => {
+        const latest = hub.reports[hub.reports.length - 1];
+        if (!latest || latest.length !== 1) return undefined;
+        return latest[0]!.observedState === 'running' && latest[0]!.appliedRevision === 1
+          ? latest[0]
+          : undefined;
+      },
+      15_000,
+      'initial shift running at revision 1',
+    );
+    const stInitial = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 2_000 })) as ShiftStatus;
+    const snapBefore = JSON.parse(readFileSync(snapPath, 'utf8')) as {
+      policy: { pinnedDigests: Record<string, unknown>; permissionModeCeiling: string; allowedWorkdirRoots: string[] };
+    };
+    assert.ok(DIGEST_B in snapBefore.policy.pinnedDigests);
+    assert.equal(snapBefore.policy.permissionModeCeiling, 'auto-safe');
+
+    // 2. Stop supervisor via SIGTERM (child shift intentionally keeps running).
+    sup1.child.kill('SIGTERM');
+    assert.equal((await sup1.done).code, 0, sup1.stderr());
+
+    // 3. Offline operator revokes DIGEST_B and tightens permissionModeCeiling to 'ask' (Hub revision stays 1!).
+    const revRes = await runCli(['host', 'revoke', DIGEST_B, '--policy', policyPath]);
+    assert.equal(revRes.code, 0, revRes.stderr);
+    const rawPolicy = JSON.parse(readFileSync(policyPath, 'utf8')) as Record<string, unknown>;
+    rawPolicy['permissionModeCeiling'] = 'ask';
+    writeFileSync(policyPath, `${JSON.stringify(rawPolicy, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(policyPath, 0o600);
+
+    // 4. Restart supervisor — Hub STILL serves revision 1, yet snapshot must be updated in place via reconfigure.
+    const sup2 = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
+    await waitFor(
+      () => {
+        const snap = JSON.parse(readFileSync(snapPath, 'utf8')) as {
+          policy: { pinnedDigests: Record<string, unknown>; permissionModeCeiling: string };
+        };
+        return !(DIGEST_B in snap.policy.pinnedDigests) && snap.policy.permissionModeCeiling === 'ask'
+          ? snap
+          : undefined;
+      },
+      15_000,
+      'revoked digest and ask ceiling reflected in sealed snapshot at unchanged revision',
+    );
+    const stAfterReconf = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 2_000 })) as ShiftStatus;
+    assert.equal(stAfterReconf.shift_id, stInitial.shift_id, 'non-boot drift reconfigures child shift in place');
+
+    // 5. Stop supervisor, narrow allowedWorkdirRoots (a shift boot-time invariant), and restart at SAME revision 1.
+    sup2.child.kill('SIGTERM');
+    assert.equal((await sup2.done).code, 0, sup2.stderr());
+    rawPolicy['allowedWorkdirRoots'] = [subWorkRoot];
+    writeFileSync(policyPath, `${JSON.stringify(rawPolicy, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(policyPath, 0o600);
+
+    const sup3 = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
+    await waitFor(
+      async () => {
+        try {
+          const st = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 1_000 })) as ShiftStatus;
+          return st.shift_id !== stInitial.shift_id ? st : undefined;
+        } catch {
+          return undefined;
+        }
+      },
+      15_000,
+      'child shift respawned after allowedWorkdirRoots boot-invariant drift',
+    );
+    const snapAfterRespawn = JSON.parse(readFileSync(snapPath, 'utf8')) as {
+      policy: { allowedWorkdirRoots: string[] };
+    };
+    assert.deepEqual(snapAfterRespawn.policy.allowedWorkdirRoots, [subWorkRoot]);
+
+    sup3.child.kill('SIGTERM');
+    assert.equal((await sup3.done).code, 0, sup3.stderr());
+  } finally {
+    await hub.close();
+  }
+});

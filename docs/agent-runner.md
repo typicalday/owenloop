@@ -207,6 +207,24 @@ checks.
 
 `advisory.tools` is model guidance only. `advisory.tools` does not configure an adapter, does not remove a provider tool, and is not a security boundary.
 
+### Host `permissionModeCeiling`
+
+When a managed shift runs under a Standing Host Supervisor (`OWENLOOP_HOST_POLICY_SNAPSHOT`), the local `host-policy.json` ceiling (`permissionModeCeiling`, default `auto-safe`) bounds every step's effective permission mode across the neutral security ladder:
+
+- `ask` (rank `0`) < `auto-safe` (rank `1`) < `full-access` (rank `2`).
+
+Enforcement is layered and fail-closed:
+
+1. **Neutral preflight (`harness/permissions.ts`)**: `preflightStepPermissions` and `preflightPermissionCeiling` refuse any step whose effective mode exceeds the ceiling (or cannot be ranked by the selected adapter) with a `PermissionIssue` on `permissionMode`, before any model process starts. When a step omits `permissionMode`, it defaults to the ceiling itself rather than widening.
+2. **Gatekeeper and ACP transport clamping (`harness/gatekeeper.ts`, `harness/acp-transport.ts`)**: `enforceGatePolicyCeiling` and `enforceAcpGatePolicyCeiling` clamp tool-call decisions as defense in depth. Under an `ask` ceiling, classifier auto-approvals tighten to `human-gate` (non-trivial mutations and shell calls escalate). Under an `auto-safe` ceiling, path containment and dangerous-command checks remain mandatory, and ACP `allow-all` shortcuts are disabled unless `permissionModeCeiling === 'full-access'`.
+3. **Adapter preflight and safe defaults**: each adapter implements `effectivePermissionMode(permissions)` to map both neutral and vendor-native modes onto the ladder:
+   - **Claude Code (`claude.ts`)**: `plan`/`dontAsk` → `ask`; `default`/`acceptEdits` → `auto-safe`; `bypassPermissions`/`auto` → `full-access`. Under a ceiling, omitted `permissionMode` explicitly sets SDK `permissionMode: 'default'` with no `allowDangerouslySkipPermissions` flag, and `start`/`deliver` refuse modes above the ceiling before constructing an SDK query.
+   - **Codex (`codex.ts`)**: `untrusted` → `ask`; `on-request` → `auto-safe`; `never` → `full-access`. Under a ceiling, the legacy omitted-mode default of `never` is replaced by `untrusted` (`ask` ceiling) or `on-request` (`auto-safe` ceiling), and `start`/`deliver` refuse `full-access`/`never` above the ceiling before spawning `codex app-server`.
+   - **Antigravity (`antigravity.ts`)**: `plan` → `ask`; `default`/`accept-edits` → `auto-safe`; `auto` → `full-access`. `auto` and `full-access` are refused above the ceiling and never select ACP `allow-all` under `ask` or `auto-safe`.
+   - **OpenCode (`opencode.ts`)**: `build`/`plan` and omitted mode map to `auto-safe`; `full-access` maps to `full-access`. Because OpenCode cannot isolate `owenloop` MCP calls under `human-gate`, an `ask` ceiling fails closed in preflight for every step (including omitted `permissionMode`), and `OPENCODE_CONFIG_CONTENT` never emits `{ "*": "allow" }` unless `permissionModeCeiling === 'full-access'`.
+
+When `OWENLOOP_HOST_POLICY_SNAPSHOT` is absent (unmanaged shifts), ceiling checks are inactive and existing adapter defaults remain unchanged.
+
 ## Claude SDK idle recovery
 
 `OWENLOOP_CLAUDE_IDLE_TIMEOUT_MS` is an opt-in, host-only Claude Code setting. It accepts a canonical decimal duration from `1000` through `3600000` milliseconds; a present invalid value is a typed configuration failure before the model is started. The pilot value is `600000` (ten minutes). The setting is deliberately not passed to the SDK child environment.

@@ -89,9 +89,14 @@ import {
   type AgentRunOutcome,
   type CrewRosterResolution,
 } from '../agent/loop.ts';
-import { createDefaultStoreInstructionResolver, type InstructionResolver } from '../exec/instructions.ts';
-import { createHubBundleRecoveryHandler } from '../bundle/pull.ts';
+import {
+  createDefaultStoreInstructionResolver,
+  hostRecoveryFactory,
+  type InstructionResolver,
+} from '../exec/instructions.ts';
 import { createConsumedVerifier, type ConsumedVerifier } from '../consumed-verifier.ts';
+import { isWorkdirWithinAllowedRoots } from '../host/policy.ts';
+import { readHostPolicySnapshot, type ManagedShiftPolicySnapshot } from '../host/snapshot.ts';
 import { createTrustedInputV2Admission } from '../hosted/trusted-input-admission.ts';
 import { createTrustedReferenceV2Reader, type TrustedReferenceV2Reader } from '../hosted/trusted-reference-v2.ts';
 import type { NormalizedStepSpec } from '../bundle/types.ts';
@@ -354,6 +359,14 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     return 1;
   }
 
+  let hostSnapshot: ManagedShiftPolicySnapshot | undefined;
+  try {
+    hostSnapshot = readHostPolicySnapshot(env);
+  } catch (e) {
+    err(`owenloop work agent-run: host policy snapshot invalid: ${errMsg(e)}`);
+    return 1;
+  }
+
   const origin = parsed.origin ?? settings.hubOrigin;
   if (origin === undefined || origin.trim() === '') {
     err('owenloop work agent-run: no hub origin — pass --origin <url> or set hubOrigin in settings');
@@ -363,6 +376,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   const consumedVerifier = deps.consumedVerifier ?? createConsumedVerifier({
     env,
     now: () => Date.now(),
+    ...(hostSnapshot !== undefined ? { hostPolicySnapshot: hostSnapshot } : {}),
   });
 
   const instructionCwd = deps.cwd ?? process.cwd();
@@ -438,23 +452,23 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
 	(value) => value !== undefined && value.trim() !== '',
       );
       if (home === undefined) throw new Error('cannot locate the global workflow store: set HOME or USERPROFILE');
+      const recoveryHandler = token === undefined
+        ? undefined
+        : hostRecoveryFactory(hostSnapshot, {
+            origin,
+            token,
+            home,
+            projectRoot: join(instructionCwd, 'workflows'),
+            env: workerEnv,
+            warn: (line) => err(`owenloop work agent-run: ${line}`),
+          });
       instructions = createDefaultStoreInstructionResolver({
 	cwd: instructionCwd,
 	env: workerEnv,
 	consumedVerifier,
 	warn: (line) => err(`owenloop work agent-run: ${line}`),
-	...(token === undefined
-	  ? {}
-	  : {
-	      onMissing: createHubBundleRecoveryHandler({
-		origin,
-		token,
-		home,
-		projectRoot: join(instructionCwd, 'workflows'),
-		env: workerEnv,
-		warn: (line) => err(`owenloop work agent-run: ${line}`),
-	      }),
-	    }),
+	...(hostSnapshot !== undefined ? { hostPolicySnapshot: hostSnapshot } : {}),
+	...(recoveryHandler !== undefined ? { onMissing: recoveryHandler } : {}),
       });
     } catch (e) {
       err(`owenloop work agent-run: instruction store unavailable: ${errMsg(e)}`);
@@ -519,8 +533,30 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     };
   };
 
+  const fallbackCwd = deps.cwd ?? process.cwd();
+  const autoWorkRoot = deps.cwd === undefined ? resolveWorkRoot(env, settings.workRoot, cacheDir) : undefined;
+  const autoWorkRepo = deps.cwd === undefined ? resolveWorkRepo(env, settings.workRepo) : undefined;
+
   /** Resolve the verified step from the local workflow store, never the prepare cache. */
   const loadStep = async (order: OrderPacket, witnessedInputs: boolean): Promise<NormalizedStepSpec | null> => {
+    if (hostSnapshot !== undefined) {
+      if (order.workdir !== undefined) {
+        if (!isWorkdirWithinAllowedRoots(order.workdir, hostSnapshot.policy.allowedWorkdirRoots)) {
+          err(
+            `owenloop work agent-run: workdir '${order.workdir}' resolves outside host allowedWorkdirRoots — refusing`,
+          );
+          return null;
+        }
+      } else {
+        const effectiveAutoRoot = autoWorkRoot ?? fallbackCwd;
+        if (!isWorkdirWithinAllowedRoots(effectiveAutoRoot, hostSnapshot.policy.allowedWorkdirRoots)) {
+          err(
+            `owenloop work agent-run: auto workdir root '${effectiveAutoRoot}' resolves outside host allowedWorkdirRoots — refusing`,
+          );
+          return null;
+        }
+      }
+    }
     let resolved;
     try {
       resolved = await instructions.resolveStep(order);
@@ -585,11 +621,14 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
       }
     }
 
+    const normalizedPermissions = normalizeStepPermissions(carrier.harnessOptions, resolved.step);
     return {
       step: resolved.step.name,
       brief: resolved.step.body,
       ...(carrier.harness !== undefined ? { harness: carrier.harness } : {}),
-      permissions: normalizeStepPermissions(carrier.harnessOptions, resolved.step),
+      permissions: hostSnapshot !== undefined
+        ? { ...normalizedPermissions, permissionModeCeiling: hostSnapshot.policy.permissionModeCeiling }
+        : normalizedPermissions,
       owedSchemas,
     };
   };
@@ -629,25 +668,38 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
    * empty directory for a run whose packets all carry a hub `workdir`; the
    * reaper removes it on the same terms as any other.
    */
-  const fallbackCwd = deps.cwd ?? process.cwd();
   let autoWorkWorkflowRoot: string | undefined;
   let prepareAutoWorkdir: (() => string) | undefined;
-  if (deps.cwd === undefined) {
-    const workRoot = resolveWorkRoot(env, settings.workRoot, cacheDir);
-    const workRepo = resolveWorkRepo(env, settings.workRepo);
-    autoWorkWorkflowRoot = join(workRoot, target.workflow);
+  if (deps.cwd === undefined && autoWorkRoot !== undefined) {
+    autoWorkWorkflowRoot = join(autoWorkRoot, target.workflow);
     prepareAutoWorkdir = () => {
+      if (
+        hostSnapshot !== undefined &&
+        !isWorkdirWithinAllowedRoots(autoWorkRoot, hostSnapshot.policy.allowedWorkdirRoots)
+      ) {
+        // Never create directories outside host allowedWorkdirRoots; loadStep will
+        // refuse the omitted-workdir order before any harness launches.
+        return fallbackCwd;
+      }
       try {
         return ensureWorkDir({
-          workRoot,
+          workRoot: autoWorkRoot,
           workflow: target.workflow,
           run: target.run,
-          ...(workRepo !== undefined ? { workRepo } : {}),
+          ...(autoWorkRepo !== undefined ? { workRepo: autoWorkRepo } : {}),
           err,
         });
       } catch (e) {
+        if (
+          hostSnapshot !== undefined &&
+          !isWorkdirWithinAllowedRoots(fallbackCwd, hostSnapshot.policy.allowedWorkdirRoots)
+        ) {
+          throw new Error(
+            `could not create a work directory under ${autoWorkRoot} (${errMsg(e)}) and fallback '${fallbackCwd}' is outside host allowedWorkdirRoots`,
+          );
+        }
         err(
-          `owenloop work agent-run: could not create a work directory under ${workRoot}: ${errMsg(e)} — ` +
+          `owenloop work agent-run: could not create a work directory under ${autoWorkRoot}: ${errMsg(e)} — ` +
             `falling back to ${fallbackCwd}`,
         );
         return fallbackCwd;
@@ -682,7 +734,9 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     // Resolved against `process.cwd()`, not `workCwd`: a relative root in the
     // env means "relative to where this process was launched", and `workCwd`
     // may be a directory owenloop just created under the cache root.
-    allowedWorkdirRoots: resolveAllowedWorkdirRoots(env, settings.allowedWorkdirRoots, process.cwd()),
+    allowedWorkdirRoots: hostSnapshot !== undefined
+      ? [...hostSnapshot.policy.allowedWorkdirRoots]
+      : resolveAllowedWorkdirRoots(env, settings.allowedWorkdirRoots, process.cwd()),
     loadStep,
     resolveAdapter,
     resolveCrewRosters,

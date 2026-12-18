@@ -803,6 +803,115 @@ perform the explicit attendance-clearing update.
 If no daemon is listening, `end` exits `1` with the same start guidance as
 `next`. Invalid arguments exit `2`; other client/runtime errors exit `1`.
 
+## `host` — standing host supervisor
+
+`owenloop host` runs an outbound-only standing host supervisor that enforces a
+strict, fail-closed local security ceiling (`host-policy.json`), reconciles
+Hub-declared managed shifts as isolated local `owenloop shift` child daemons
+under `<baseStateDir>/h/<id6>/`, and publishes read-only sealed policy snapshots
+under `<baseStateDir>/h-policy/<id6>.json`.
+
+```text
+owenloop host init [--policy <abs-path>]
+owenloop host start [--policy <abs-path>] [--as <account>] [--origin <url>]
+owenloop host status [--as <account>]
+owenloop host approve <defDigest> [--steps a,b|*] [--policy <abs-path>]
+owenloop host revoke <defDigest> [--policy <abs-path>]
+```
+
+### Subcommands
+
+- **`host init [--policy <abs-path>]`** — writes a fail-closed starter
+  `host-policy.json` (mode `0600` via atomic temp-file rename) to
+  `<configDir>/host-policy.json` or `--policy <abs-path>`. Refuses to overwrite
+  an existing file. The starter template sets `remoteControl: false` so an
+  operator must explicitly fill in `allowedWorkdirRoots`, `allowedCrews`, and
+  signer/digest approval material before enabling remote control.
+- **`host start [--policy <abs-path>] [--as <account>] [--origin <url>]`** —
+  loads and validates `host-policy.json` into an immutable frozen object **before**
+  resolving credentials, binding a socket, or issuing any Hub HTTP request. If
+  the policy file is missing, relative, malformed, contains unknown keys, or
+  violates any startup invariant, `host start` exits non-zero with zero Hub
+  requests. Once validated, it acquires the per-account singleton Unix socket
+  `<baseStateDir>/host-<acct6>.sock` (refusing a second live supervisor for the
+  same account), posts the non-secret policy envelope (`POST /api/host/envelope`),
+  and polls outbound `GET /api/wake` (with a 60-second fallback sync). On wake
+  cursor changes it refreshes the Hub roster cache as the machine's single
+  writer, fetches `GET /api/host/desired_shifts`, validates every directive
+  against the frozen ceiling, reconciles managed child shifts over their Unix
+  sockets (`reconfigure`, `drain`, `end`), and reports observed state
+  (`POST /api/host/report_state`). HTTP `429` responses apply exponential
+  backoff honoring `Retry-After` (capped at 5 minutes). `SIGINT`/`SIGTERM` stops
+  the supervisor and closes its singleton socket while leaving managed child
+  shifts running; a restarted supervisor rediscovers them under `h/*` and
+  reconciles by revision.
+- **`host status [--as <account>]`** — queries `<baseStateDir>/host-<acct6>.sock`
+  and prints `{ account, origin, pid, startedAt, policyPath, revision, shifts }`
+  as JSON. Exits `1` if no supervisor is running for the account.
+- **`host approve <defDigest> [--steps a,b|*] [--policy <abs-path>]`** — pins a
+  64-character lowercase hex workflow definition digest in `pinnedDigests`
+  (atomically rewritten with mode `0600`). Re-approving an already-pinned digest
+  merges step lists deterministically (sorted and deduplicated; `'*'` dominates
+  specific step lists).
+- **`host revoke <defDigest> [--policy <abs-path>]`** — removes a pinned digest
+  from `pinnedDigests` (mode `0600` atomic rename). Exits non-zero without
+  rewriting the file if the digest is not currently pinned.
+
+### `host-policy.json` schema and fail-closed defaults
+
+`host-policy.json` is a closed JSON object (unknown keys are rejected at
+startup). The supervisor loads it once at `host start` and never mutates it at
+runtime; policy edits take effect only after an explicit supervisor restart.
+
+| key | type | default / fail-closed rule |
+|---|---|---|
+| `remoteControl` | `boolean` | required; must be `true` or `host start` fails closed |
+| `defPolicy` | `'enforce'` | required; must equal `'enforce'` |
+| `artifactPolicy` | `'enforce'` | default `'enforce'`; any other value fails startup |
+| `allowCommandLane` | `false` | default `false`; `true` fails startup (never remotely toggleable) |
+| `permissionModeCeiling` | `'ask' \| 'auto-safe' \| 'full-access'` | default `'auto-safe'`; enforced in preflight, adapters, and gatekeeper (see [`docs/agent-runner.md`](agent-runner.md)) |
+| `allowedWorkdirRoots` | `string[]` | required non-empty array of absolute paths; workers verify `realpath` + separator-bounded prefix for both explicit `order.workdir` and auto-provisioned `workRoot` (for orders that omit `workdir`, `workRoot` must lie within `allowedWorkdirRoots` or `agent-run` refuses fail-closed) |
+| `allowedCrews` | `string[]` | required non-empty array of crew names |
+| `allowedCapabilities` | `string[]` | optional; absent imposes no capability filter beyond `allowedCrews`, empty array denies all capabilities |
+| `allowedHarnesses` | `{ [harness]: { models: string[] \| '*', maxEffort } }` | optional; absent denies all `rosterOverrides` |
+| `maxConcurrentAgents` | positive integer | optional concurrent-agent ceiling across directives |
+| `dispatchCap` | positive integer | optional total dispatch-cap ceiling across directives |
+| `approvedSigners` | `{ allowedSignersPath?: absPath, keyIds?: string[] }` | optional; loads OpenSSH `allowed_signers` from `allowedSignersPath` or filters `<configDir>/allowed_signers` to `keyIds`; empty or unreadable fails startup |
+| `pinnedDigests` | `{ [64-hex]: { steps: '*' \| string[] } }` | optional map of approved workflow definition digests and permitted steps |
+| `defApprovalMode` | `'signers' \| 'pinned' \| 'signers+pinned'` | defaults to `'signers+pinned'` if both configured, `'pinned'` if only `pinnedDigests`, `'signers'` if only `approvedSigners`; fails startup if required material is absent |
+| `allowHubAutoFetch` | `boolean` | default `false`; setting `true` requires resolved `approvedSigners` |
+| `localAllowedOperators` | `string[]` | optional; when set, directives whose `updatedBy` is absent or unlisted are reported `policy_denied` |
+
+Any Hub `DesiredShift` violating any ceiling dimension (`crew`, `capability`,
+`harness`, `model`, `effort`, `maxConcurrentAgents`, `dispatchCap`, `operator`,
+or `shape` including duplicate/colliding shift ids) is reported as
+`policy_denied` with every violation listed, never spawns a child shift, and
+stops any previously running child shift for that id.
+
+### Sealed managed-shift snapshots and Layer-0 roster overrides
+
+Before spawning or reconfiguring a managed shift under `<baseStateDir>/h/<id6>/`,
+the supervisor atomically writes a read-only `0600` snapshot to
+`<baseStateDir>/h-policy/<id6>.json` (strictly disjoint from `h/<id6>/` so
+shift state scans never confuse snapshots for child records) and passes its path
+via `OWENLOOP_HOST_POLICY_SNAPSHOT`. Managed shifts and their worker children
+(`agent-run`, `exec`, `hold`) read and stat-validate the snapshot fail-closed:
+
+- **Roster clamping & Layer-0 overrides**: validated per-shift `rosterOverrides`
+  are prepended as Layer 0 (`host shift override`) ahead of machine crew,
+  machine settings, and cached Hub rosters, and every roster layer (as well as
+  advertised `serve_capabilities`) is clamped to `allowedCapabilities` and
+  `allowedHarnesses`.
+- **Pinning & auto-fetch gating**: managed shifts and workers enforce
+  `defPolicy: 'enforce'`, `artifactPolicy: 'enforce'`, `pinnedDigests` (including
+  per-step allowlists), and snapshot-only `approvedSigners` (never widened by
+  org trust sync). When `allowHubAutoFetch` is `false`, missing bundles are
+  never fetched from the Hub.
+- **Supervised shift invariants**: managed shifts force `execReserve = 0` when
+  `allowCommandLane === false`, skip org-trust sync and Hub roster-cache writes
+  (leaving the supervisor as the sole writer), discover sibling shifts from the
+  parent `<baseStateDir>`, and refresh rosters on wake cursor changes.
+
 ## `work` — execution-side CLI companion
 
 The execution-side commands ship in the same `owenloop` npm package and use the

@@ -1275,6 +1275,92 @@ test('ACP watchdog resets on live updates and uses longer tool timeout while a t
   });
 });
 
+test('permission-ceiling adapter antigravity: allow-all paths are refused above the ceiling', async () => {
+  assert.equal(typeof antigravityAdapter.effectivePermissionMode, 'function');
+  assert.equal(antigravityAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'auto' })), 'full-access');
+  assert.equal(antigravityAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'full-access' })), 'full-access');
+  assert.equal(antigravityAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'default' })), 'auto-safe');
+  assert.equal(antigravityAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'plan' })), 'ask');
+
+  // full-access and auto refused under auto-safe and ask
+  for (const mode of ['full-access', 'auto']) {
+    const issues = antigravityAdapter.preflight({
+      ...normalizeStepPermissions({ permissionMode: mode }),
+      permissionModeCeiling: 'auto-safe',
+    });
+    assert.ok(issues.some((i) => i.field === 'permissionMode'), `expected antigravity refusal for ${mode}`);
+  }
+  const askIssues = antigravityAdapter.preflight({
+    ...normalizeStepPermissions({ permissionMode: 'accept-edits' }),
+    permissionModeCeiling: 'ask',
+  });
+  assert.ok(askIssues.some((i) => i.field === 'permissionMode'));
+
+  // start() fails in preflight before spawning any process
+  const events: AgentEvent[] = [];
+  await assert.rejects(
+    antigravityAdapter.start(
+      {
+        cwd: '/tmp/work',
+        brief: 'should not spawn',
+        owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+        permissions: normalizeStepPermissions({ permissionMode: 'auto' }),
+        permissionModeCeiling: 'auto-safe',
+      },
+      (e) => events.push(e),
+    ),
+    /permissionModeCeiling/i,
+  );
+  assert.deepEqual(events, []);
+});
+
+test('permission-ceiling adapter opencode: allow-all paths are refused above the ceiling', async () => {
+  assert.equal(typeof opencodeAdapter.effectivePermissionMode, 'function');
+  assert.equal(opencodeAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'full-access' })), 'full-access');
+  assert.equal(opencodeAdapter.effectivePermissionMode!(normalizeStepPermissions({ permissionMode: 'build' })), 'auto-safe');
+
+  // full-access refused under auto-safe
+  const fullIssues = opencodeAdapter.preflight({
+    ...normalizeStepPermissions({ permissionMode: 'full-access' }),
+    permissionModeCeiling: 'auto-safe',
+  });
+  assert.ok(fullIssues.some((i) => i.field === 'permissionMode'));
+
+  // Under ask ceiling, opencode fails closed even for omitted mode because it cannot enforce human-gate
+  for (const bag of [{}, { permissionMode: 'ask' }, { permissionMode: 'auto-safe' }, { permissionMode: 'build' }]) {
+    const issues = opencodeAdapter.preflight({
+      ...normalizeStepPermissions(bag),
+      permissionModeCeiling: 'ask',
+    });
+    assert.ok(issues.some((i) => i.field === 'permissionMode'), `expected opencode fail-closed under ask for ${JSON.stringify(bag)}`);
+  }
+
+  // buildOpenCodeEnv never emits allow-all under auto-safe ceiling
+  const clampedEnv = buildOpenCodeEnv(
+    {},
+    { ...normalizeStepPermissions({ permissionMode: 'full-access' }), permissionModeCeiling: 'auto-safe' },
+  );
+  const cfg = JSON.parse(clampedEnv['OPENCODE_CONFIG_CONTENT'] ?? '{}') as { permission?: Record<string, string> };
+  assert.deepEqual(cfg.permission, { '*': 'ask' });
+
+  // start() fails before spawning any process
+  const events: AgentEvent[] = [];
+  await assert.rejects(
+    opencodeAdapter.start(
+      {
+        cwd: '/tmp/work',
+        brief: 'should not spawn',
+        owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+        permissions: normalizeStepPermissions({ permissionMode: 'full-access' }),
+        permissionModeCeiling: 'auto-safe',
+      },
+      (e) => events.push(e),
+    ),
+    /permissionModeCeiling/i,
+  );
+  assert.deepEqual(events, []);
+});
+
 test('ACP watchdog does NOT reset on raw child stderr lines (wedged stderr spam still times out)', async () => {
   await withTempDir(async (dir) => {
     const prevBin = process.env['OWENLOOP_ANTIGRAVITY_BIN'];
@@ -1304,6 +1390,74 @@ test('ACP watchdog does NOT reset on raw child stderr lines (wedged stderr spam 
       else process.env['OWENLOOP_ANTIGRAVITY_BIN'] = prevBin;
       if (prevIdle === undefined) delete process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'];
       else process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'] = prevIdle;
+    }
+  });
+});
+
+test('ACP adapters propagate StartArgs.permissionModeCeiling to preflight, resolveSessionMode, and buildEnv for omitted permissionMode', async () => {
+  await withTempDir(async (dir) => {
+    const prevAgy = process.env['OWENLOOP_ANTIGRAVITY_BIN'];
+    const prevOc = process.env['OWENLOOP_OPENCODE_BIN'];
+    try {
+      // 1. Antigravity: omitted permissionMode with StartArgs.permissionModeCeiling='ask'
+      //    passes preflight and sends session/set_mode with 'default' (not 'auto').
+      const agyLog = join(dir, 'agy-ceiling.log');
+      process.env['OWENLOOP_ANTIGRAVITY_BIN'] = makeFakeAcpBinary(dir, agyLog, 'normal');
+      const agyEvents: AgentEvent[] = [];
+      const agyRef = await antigravityAdapter.start(
+        {
+          cwd: dir,
+          brief: 'hello under ask ceiling',
+          owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+          permissions: normalizeStepPermissions({}),
+          permissionModeCeiling: 'ask',
+        },
+        (e) => agyEvents.push(e),
+      );
+      await antigravityAdapter.stop(agyRef);
+      const agyLines = readFileSync(agyLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+      const setModeReqs = agyLines.filter((r) => r['method'] === 'session/set_mode');
+      // Fake ACP server starts in 'default' mode; under 'ask' ceiling resolveSessionMode returns 'default'
+      // (never 'auto'), so either no set_mode is needed or modeId === 'default'.
+      for (const req of setModeReqs) {
+        assert.equal((req['params'] as Record<string, unknown>)['modeId'], 'default');
+      }
+      assert.ok(agyEvents.some((e) => e.kind === 'started'), 'antigravity must start cleanly with omitted permissionMode under ask ceiling');
+
+      // 2. OpenCode: omitted permissionMode with StartArgs.permissionModeCeiling='auto-safe'
+      //    propagates ceiling into buildOpenCodeEnv (permission '*': 'ask') and succeeds.
+      const ocLog = join(dir, 'oc-ceiling.log');
+      const ocEnvDump = join(dir, 'oc-env.json');
+      const ocBin = join(dir, 'fake-oc-env.mjs');
+      const baseFake = makeFakeAcpBinary(dir, ocLog, 'normal');
+      writeFileSync(
+        ocBin,
+        `#!${process.execPath}\n` +
+          `import { writeFileSync } from 'node:fs';\n` +
+          `writeFileSync(${JSON.stringify(ocEnvDump)}, process.env['OPENCODE_CONFIG_CONTENT'] ?? '');\n` +
+          `await import(${JSON.stringify(baseFake)});\n`,
+        { mode: 0o755 },
+      );
+      chmodSync(ocBin, 0o755);
+      process.env['OWENLOOP_OPENCODE_BIN'] = ocBin;
+      const ocRef = await opencodeAdapter.start(
+        {
+          cwd: dir,
+          brief: 'hello opencode under auto-safe ceiling',
+          owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+          permissions: normalizeStepPermissions({}),
+          permissionModeCeiling: 'auto-safe',
+        },
+        () => {},
+      );
+      await opencodeAdapter.stop(ocRef);
+      const ocConfig = JSON.parse(readFileSync(ocEnvDump, 'utf8')) as { permission?: Record<string, string> };
+      assert.deepEqual(ocConfig.permission, { '*': 'ask' });
+    } finally {
+      if (prevAgy === undefined) delete process.env['OWENLOOP_ANTIGRAVITY_BIN'];
+      else process.env['OWENLOOP_ANTIGRAVITY_BIN'] = prevAgy;
+      if (prevOc === undefined) delete process.env['OWENLOOP_OPENCODE_BIN'];
+      else process.env['OWENLOOP_OPENCODE_BIN'] = prevOc;
     }
   });
 });

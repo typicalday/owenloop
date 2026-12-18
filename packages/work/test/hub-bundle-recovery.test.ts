@@ -369,3 +369,59 @@ test('hub bundle recovery times out and never discloses a bearer through transpo
   });
   assert.doesNotMatch(transportMessage, new RegExp(secret, 'u'));
 });
+
+test('hub bundle recovery: enforce policy and snapshot signer trust are forwarded to the verifier', async () => {
+  const fixture = await signedFixture();
+  // Create an alternate approved key that did NOT sign fixture.publication.
+  const otherKeyPath = join(fixture.home, 'other-approved');
+  execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', otherKeyPath], { stdio: 'ignore' });
+  const otherPub = publicKeyDescriptor(readFileSync(`${otherKeyPath}.pub`, 'utf8'));
+  const otherAllowedSigners = `other ${otherPub.openSshPublicKey}\n`;
+
+  // Also read the original publisher's public key so we can verify positive forwarding too.
+  const originalPub = publicKeyDescriptor(readFileSync(join(fixture.home, 'publisher.pub'), 'utf8'));
+  const originalAllowedSigners = `publisher ${originalPub.openSshPublicKey}\n`;
+
+  const fetchImpl: typeof fetch = async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path === `/api/bundles/${fixture.digest}`) return new Response(fixture.bytes, { status: 200 });
+    if (path === `/api/publications/${fixture.digest}`) {
+      return new Response(fixture.publication, {
+        status: 200,
+        headers: { 'x-owenloop-publication-state': 'signed' },
+      });
+    }
+    if (path === `/api/origins/${fixture.digest}`) return new Response(null, { status: 404 });
+    return new Response(null, { status: 404 });
+  };
+
+  // Even with OWENLOOP_DEF_POLICY=off in env and original publisher in HOME/.owenloop/allowed_signers,
+  // forwarding policy:'enforce' + snapshot signer trust for otherPub MUST reject the bundle.
+  const rejectingHandler = createHubBundleRecoveryHandler({
+    origin: 'https://hub.example',
+    token: 'scoped-test-bearer',
+    home: fixture.home,
+    projectRoot: join(temp('owenloop-pull-project-'), 'workflows'),
+    env: { HOME: fixture.home, OWENLOOP_DEF_POLICY: 'off' },
+    fetchImpl,
+    policy: 'enforce',
+    allowedSignersText: otherAllowedSigners,
+    approvedSignerKeyIds: [otherPub.keyid],
+  });
+  await assert.rejects(rejectingHandler.onMissing(fixture.digest));
+
+  // Forwarding the matching approved signer trust succeeds even in a home with NO ~/.owenloop/allowed_signers.
+  const cleanHome = temp('owenloop-pull-clean-home-');
+  const acceptingHandler = createHubBundleRecoveryHandler({
+    origin: 'https://hub.example',
+    token: 'scoped-test-bearer',
+    home: cleanHome,
+    projectRoot: join(temp('owenloop-pull-project-'), 'workflows'),
+    env: { HOME: cleanHome, OWENLOOP_DEF_POLICY: 'off' },
+    fetchImpl,
+    policy: 'enforce',
+    allowedSignersText: originalAllowedSigners,
+    approvedSignerKeyIds: [originalPub.keyid],
+  });
+  assert.equal(await acceptingHandler.onMissing(fixture.digest), 'retry');
+});

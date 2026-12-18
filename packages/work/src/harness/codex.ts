@@ -70,6 +70,7 @@ import type {
   DeliverArgs,
   HarnessAdapter,
   HarnessSessionRef,
+  NeutralPermissionMode,
   NeutralPermissionModeMap,
   PermissionIssue,
   StartArgs,
@@ -86,7 +87,13 @@ import {
 } from './quota.ts';
 import { register } from './registry.ts';
 import { isCommandInstalled } from './executable.ts';
-import { normalizeStepPermissions, validateHarnessOptions } from './permissions.ts';
+import {
+  defaultPermissionModeUnderCeiling,
+  normalizeStepPermissions,
+  preflightPermissionCeiling,
+  resolvePermissionModeCeiling,
+  validateHarnessOptions,
+} from './permissions.ts';
 import { ADMITTED_OWENLOOP_KEYS, filterOwenloopEnv } from './child-env.ts';
 import { JsonRpcError, startStdioRpc, type StdioRpcClient } from './jsonrpc-stdio.ts';
 
@@ -209,7 +216,26 @@ function unsupportedFilesystemMessage(filesystem: 'read-only' | 'workspace-write
 const UNSUPPORTED_MAX_TURNS_MESSAGE =
   'maxTurns is unsupported by this adapter because Codex app-server has no thread or turn limit parameter';
 
-function codexPreflight(permissions: StepPermissions): PermissionIssue[] {
+export function codexEffectivePermissionMode(
+  permissions: StepPermissions,
+): NeutralPermissionMode | undefined {
+  const mode = permissions.permissionMode;
+  if (mode === undefined) {
+    return permissions.permissionModeCeiling !== undefined
+      ? defaultPermissionModeUnderCeiling(permissions.permissionModeCeiling)
+      : 'full-access';
+  }
+  if (isNeutralPermissionMode(mode)) return mode;
+  if (mode === 'untrusted') return 'ask';
+  if (mode === 'on-request') return 'auto-safe';
+  if (mode === 'never') return 'full-access';
+  return undefined;
+}
+
+function codexPreflight(
+  permissions: StepPermissions,
+  ceiling?: NeutralPermissionMode,
+): PermissionIssue[] {
   const issues: PermissionIssue[] = [];
   if (permissions.maxTurns !== undefined) {
     issues.push({ field: 'maxTurns', message: UNSUPPORTED_MAX_TURNS_MESSAGE });
@@ -264,6 +290,15 @@ function codexPreflight(permissions: StepPermissions): PermissionIssue[] {
       });
     }
   }
+  const activeCeiling = resolvePermissionModeCeiling(permissions, ceiling);
+  if (activeCeiling !== undefined && !issues.some((i) => i.field === 'permissionMode')) {
+    const ceilingIssue = preflightPermissionCeiling(
+      permissions,
+      activeCeiling,
+      codexEffectivePermissionMode,
+    );
+    if (ceilingIssue !== undefined) issues.push(ceilingIssue);
+  }
   const sandbox = permissions.extensions['sandbox'];
   if (sandbox !== undefined && (typeof sandbox !== 'string' || !SANDBOX_MODES.has(sandbox))) {
     issues.push({
@@ -288,8 +323,27 @@ function codexPreflight(permissions: StepPermissions): PermissionIssue[] {
 }
 
 /** `permissionMode` → `approvalPolicy`, with no invalid-value fallback. */
-function toApprovalPolicy(mode: string | undefined): string {
-  if (mode === undefined) return 'never';
+function toApprovalPolicy(
+  mode: string | undefined,
+  ceiling?: NeutralPermissionMode,
+): string {
+  if (mode === undefined) {
+    if (ceiling !== undefined) {
+      const defaulted = defaultPermissionModeUnderCeiling(ceiling);
+      const mapped = NEUTRAL_TO_APPROVAL_POLICY[defaulted];
+      if (mapped !== null) return mapped;
+      throw new Error(`permissionMode '${defaulted}' is unsupported by this adapter`);
+    }
+    return 'never';
+  }
+  if (ceiling !== undefined) {
+    const issue = preflightPermissionCeiling(
+      { permissionMode: mode, extensions: {} },
+      ceiling,
+      codexEffectivePermissionMode,
+    );
+    if (issue !== undefined) throw new Error(issue.message);
+  }
   if (isNeutralPermissionMode(mode)) {
     const mapped = NEUTRAL_TO_APPROVAL_POLICY[mode];
     if (mapped !== null) return mapped;
@@ -491,10 +545,11 @@ export function buildThreadStartParams(
     config['sandbox_workspace_write'] = { ...authored, network_access: true };
   }
 
+  const activeCeiling = resolvePermissionModeCeiling(args.permissions, args.permissionModeCeiling);
   const params: Record<string, unknown> = {
     cwd: args.cwd,
     config,
-    approvalPolicy: toApprovalPolicy(args.permissions.permissionMode),
+    approvalPolicy: toApprovalPolicy(args.permissions.permissionMode, activeCeiling),
     sandbox,
   };
 
@@ -1717,6 +1772,7 @@ export const codexAdapter: HarnessAdapter = {
   id: HARNESS_ID,
   resumeTier: 'native-token',
   installed: (env = process.env) => isCommandInstalled('OWENLOOP_CODEX_BIN', 'codex', env),
+  effectivePermissionMode: codexEffectivePermissionMode,
   preflight: codexPreflight,
   lintStep,
   deniesAllWrites,
@@ -1735,6 +1791,13 @@ export const codexAdapter: HarnessAdapter = {
   },
 
   async start(args: StartArgs, onEvent: (e: AgentEvent) => void): Promise<HarnessSessionRef> {
+    const activeCeiling = resolvePermissionModeCeiling(args.permissions, args.permissionModeCeiling);
+    if (activeCeiling !== undefined) {
+      const ceilingIssues = codexPreflight(args.permissions, activeCeiling);
+      if (ceilingIssues.length > 0) {
+        throw new Error(ceilingIssues.map((i) => i.message).join('; '));
+      }
+    }
     const signal = args.streamRecoverySignal;
     const gate = createTurnGate(onEvent, signal);
     const startParams = buildThreadStartParams(args, onEvent);
@@ -1791,6 +1854,13 @@ export const codexAdapter: HarnessAdapter = {
     args: DeliverArgs,
     onEvent: (e: AgentEvent) => void,
   ): Promise<void> {
+    const activeCeiling = resolvePermissionModeCeiling(args.permissions, args.permissionModeCeiling);
+    if (activeCeiling !== undefined) {
+      const ceilingIssues = codexPreflight(args.permissions, activeCeiling);
+      if (ceilingIssues.length > 0) {
+        throw new Error(ceilingIssues.map((i) => i.message).join('; '));
+      }
+    }
     const previous = SESSIONS.get(ref.token);
     // PHASE 4: the map is no longer the source of truth for thread configuration.
     // `args.permissions` is, and `buildThreadResumeParams` maps it. `startParams`

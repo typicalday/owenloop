@@ -17,6 +17,8 @@ import {
 import { owenloopConfigDir } from '../../../../src/config-dir.ts';
 import { loadSettings } from './settings.ts';
 import { hubRosterLayers, readHubRosterCache } from './hub-roster-cache.ts';
+import { effortRank, isCapabilityAllowedByPolicy } from '../host/policy.ts';
+import { readHostPolicySnapshot, type HostPolicySnapshotPolicy } from '../host/snapshot.ts';
 
 export interface RosterLayer {
   /** Provenance printed verbatim by `owenloop roster show`. */
@@ -485,20 +487,84 @@ export function machineRosterLayers(
   return layers;
 }
 
+/**
+ * Clamp a single roster to the host policy ceiling (`allowedCapabilities` and
+ * `allowedHarnesses` models/maxEffort). Rows or candidates outside the ceiling
+ * are dropped; empty capability rows are removed entirely.
+ */
+export function clampRosterToHostPolicy(
+  roster: Roster,
+  policy: Pick<HostPolicySnapshotPolicy, 'allowedCapabilities' | 'allowedHarnesses'>,
+): Roster {
+  const clamped = Object.create(null) as Record<string, readonly RosterCandidate[]>;
+  for (const [capability, candidates] of Object.entries(roster)) {
+    if (!isCapabilityAllowedByPolicy(capability, policy.allowedCapabilities)) {
+      continue;
+    }
+    if (policy.allowedHarnesses === undefined) {
+      if (candidates.length > 0) clamped[capability] = candidates;
+      continue;
+    }
+    const allowed = candidates.filter((candidate) => {
+      if (!Object.prototype.hasOwnProperty.call(policy.allowedHarnesses, candidate.harness)) {
+        return false;
+      }
+      const rule = policy.allowedHarnesses![candidate.harness]!;
+      if (rule.models !== '*' && !rule.models.includes(candidate.model)) {
+        return false;
+      }
+      const candEffort = effortRank(candidate.effort);
+      const maxEffort = effortRank(rule.maxEffort);
+      return candEffort !== undefined && maxEffort !== undefined && candEffort <= maxEffort;
+    });
+    if (allowed.length > 0) {
+      clamped[capability] = allowed;
+    }
+  }
+  return clamped;
+}
+
+/** Clamp every layer in a roster cascade to the host policy ceiling. */
+export function clampRosterLayers(
+  layers: readonly RosterLayer[],
+  policy: Pick<HostPolicySnapshotPolicy, 'allowedCapabilities' | 'allowedHarnesses'>,
+): RosterLayer[] {
+  return layers.map((layer) => {
+    if (layer.roster === undefined) return layer;
+    const clamped = clampRosterToHostPolicy(layer.roster, policy);
+    if (Object.keys(clamped).length === 0) {
+      const copy: RosterLayer = { source: layer.source, ...(layer.path !== undefined ? { path: layer.path } : {}) };
+      return copy;
+    }
+    return { ...layer, roster: clamped };
+  });
+}
+
 /** One composition point shared by the offline child and CLI diagnostics. */
 export function effectiveRosterLayers(
   env: Record<string, string | undefined>,
   crew: string | undefined,
   hub: { origin: string | undefined; account: string },
 ): RosterLayer[] {
+  const snapshot = readHostPolicySnapshot(env);
   const machine = machineRosterLayers(env, crew);
+  let baseLayers: RosterLayer[];
   if (hub.origin === undefined || hub.origin.trim() === '') {
     const unavailable = (source: string): RosterLayer => ({ source: `${source} (unavailable: no hub origin configured)` });
-    return crew === undefined
+    baseLayers = crew === undefined
       ? [...machine, unavailable('hub org-global')]
       : [...machine, unavailable(`hub crew ${crew}`), unavailable('hub org-global')];
+  } else {
+    baseLayers = [...machine, ...hubRosterLayers(readHubRosterCache(env, hub.origin, hub.account), crew)];
   }
-  return [...machine, ...hubRosterLayers(readHubRosterCache(env, hub.origin, hub.account), crew)];
+  if (snapshot === undefined) {
+    return baseLayers;
+  }
+  const overrideLayer: RosterLayer = {
+    source: 'host shift override',
+    ...(Object.keys(snapshot.rosterOverrides).length > 0 ? { roster: snapshot.rosterOverrides } : {}),
+  };
+  return clampRosterLayers([overrideLayer, ...baseLayers], snapshot.policy);
 }
 
 /** Explain all weaker rows hidden by a stronger layer, without changing merge. */

@@ -4,7 +4,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
+  NEUTRAL_PERMISSION_RANK,
+  defaultPermissionModeUnderCeiling,
   normalizeStepPermissions,
+  preflightPermissionCeiling,
   preflightStepPermissions,
   validateHarnessOptions,
 } from '../src/harness/permissions.ts';
@@ -188,4 +191,57 @@ test('the input bag is not mutated', () => {
   const before = JSON.parse(JSON.stringify(bag)) as Record<string, unknown>;
   normalizeStepPermissions(bag, { model: 'opus' });
   assert.deepEqual(bag, before);
+});
+
+test('permission-ceiling: step modes above permissionModeCeiling are refused in preflight', () => {
+  assert.equal(NEUTRAL_PERMISSION_RANK['ask'], 0);
+  assert.equal(NEUTRAL_PERMISSION_RANK['auto-safe'], 1);
+  assert.equal(NEUTRAL_PERMISSION_RANK['full-access'], 2);
+  assert.equal(defaultPermissionModeUnderCeiling('ask'), 'ask');
+  assert.equal(defaultPermissionModeUnderCeiling('auto-safe'), 'auto-safe');
+  assert.equal(defaultPermissionModeUnderCeiling('full-access'), 'full-access');
+
+  // full-access exceeds auto-safe and ask ceilings
+  const aboveAutoSafe = preflightStepPermissions({ permissionMode: 'full-access', extensions: {} }, 'auto-safe');
+  assert.equal(aboveAutoSafe.length, 1);
+  assert.equal(aboveAutoSafe[0]!.field, 'permissionMode');
+
+  const aboveAsk = preflightStepPermissions({ permissionMode: 'auto-safe', extensions: {} }, 'ask');
+  assert.equal(aboveAsk.length, 1);
+  assert.equal(aboveAsk[0]!.field, 'permissionMode');
+
+  // Modes at or below ceiling are accepted
+  assert.deepEqual(preflightStepPermissions({ permissionMode: 'ask', extensions: {} }, 'ask'), []);
+  assert.deepEqual(preflightStepPermissions({ permissionMode: 'ask', extensions: {} }, 'auto-safe'), []);
+  assert.deepEqual(preflightStepPermissions({ permissionMode: 'auto-safe', extensions: {} }, 'auto-safe'), []);
+  assert.deepEqual(preflightStepPermissions({ permissionMode: 'full-access', extensions: {} }, 'full-access'), []);
+
+  // Omitted mode defaults to the ceiling itself and is accepted
+  assert.deepEqual(preflightStepPermissions({ extensions: {} }, 'ask'), []);
+  assert.deepEqual(preflightStepPermissions({ extensions: {} }, 'auto-safe'), []);
+
+  // Unrankable / unknown mode fails closed under any ceiling
+  const unrankable = preflightPermissionCeiling(
+    { permissionMode: 'mystery-vendor-mode', extensions: {} },
+    'full-access',
+    () => undefined,
+  );
+  assert.ok(unrankable !== undefined);
+  assert.equal(unrankable.field, 'permissionMode');
+
+  // Passing ceiling as the 2nd argument propagates activeCeiling into effective(permissions)
+  let observedCeiling: string | undefined;
+  const propagated = preflightPermissionCeiling(
+    { extensions: {} },
+    'ask',
+    (perms) => {
+      observedCeiling = perms.permissionModeCeiling;
+      return perms.permissionModeCeiling ?? 'full-access';
+    },
+  );
+  assert.equal(propagated, undefined);
+  assert.equal(observedCeiling, 'ask');
+
+  // Without a ceiling, unmanaged preflight leaves modes untouched
+  assert.deepEqual(preflightStepPermissions({ permissionMode: 'full-access', extensions: {} }), []);
 });

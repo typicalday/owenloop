@@ -23,6 +23,7 @@ import { spawn } from 'node:child_process';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 
 import { resolveOwenloopBin } from '../owenloop-bin.ts';
+import { HOST_POLICY_SNAPSHOT_ENV } from '../host/snapshot.ts';
 import { runLogFile } from './logretention.ts';
 
 export { resolveOwenloopBin } from '../owenloop-bin.ts';
@@ -294,6 +295,7 @@ export function buildSpawnPlan(
   shiftId?: string,
   logDir?: string,
   allowedWorkdirRoots?: string[],
+  hostPolicySnapshotPath?: string,
 ): SpawnPlan {
   const role = spec.kind === 'agent-run' ? 'agent-run' : 'exec';
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -303,6 +305,9 @@ export function buildSpawnPlan(
   if (spec.shiftOwner !== undefined && spec.shiftOwner !== '') env['OWENLOOP_SHIFT_OWNER'] = spec.shiftOwner;
   if (allowedWorkdirRoots !== undefined && allowedWorkdirRoots.length > 0) {
     env['OWENLOOP_ALLOWED_WORKDIR_ROOTS'] = allowedWorkdirRoots.join(':');
+  }
+  if (hostPolicySnapshotPath !== undefined && hostPolicySnapshotPath.trim() !== '') {
+    env[HOST_POLICY_SNAPSHOT_ENV] = hostPolicySnapshotPath;
   }
   return {
     command: execPath,
@@ -341,6 +346,7 @@ export function createDefaultSpawner(
   logging?: WorkerLogOptions,
   allowedWorkdirRoots?: string[],
   onExit?: WorkerExitReporter,
+  hostPolicySnapshotPath?: string,
 ): Spawner {
   // ONE report per shift, not one per dispatch. Every condition that stops a
   // worker log from opening — a full disk, a read-only log directory, an
@@ -365,6 +371,7 @@ export function createDefaultSpawner(
       shiftId,
       logging?.dir,
       allowedWorkdirRoots,
+      hostPolicySnapshotPath,
     );
     // Open the log ONCE and hand the SAME descriptor to slots 1 and 2. Opening
     // it twice would create two independent file offsets, and the two streams
