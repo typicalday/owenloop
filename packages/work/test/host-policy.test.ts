@@ -69,7 +69,10 @@ test('host-policy: loader fails closed on every startup violation and applies st
 
     const writePolicy = (name: string, content: string | Record<string, unknown>): string => {
       const p = join(dir, name);
-      writeFileSync(p, typeof content === 'string' ? content : JSON.stringify(content, null, 2), 'utf8');
+      writeFileSync(p, typeof content === 'string' ? content : JSON.stringify(content, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
       return p;
     };
 
@@ -93,10 +96,10 @@ test('host-policy: loader fails closed on every startup violation and applies st
     assert.equal(minimal.defApprovalMode, 'pinned');
     assert.deepEqual(minimal.approvedSignerKeyIds, []);
 
-    // Symlinked policy file resolves once and loads
+    // Symlinked policy file is refused fail-closed (root-of-trust O_NOFOLLOW)
     const symlinkPath = join(dir, 'linked-policy.json');
     symlinkSync(minimalPath, symlinkPath);
-    assert.equal(loadHostPolicy(symlinkPath, env).defApprovalMode, 'pinned');
+    assert.throws(() => loadHostPolicy(symlinkPath, env), /symlink|regular file/i);
 
     // Envelope never leaks workdir root paths or raw signer key material
     const envelope = hostEnvelopePolicy(minimal, ['harness-a']);
@@ -319,6 +322,7 @@ test('host-validator: every ceiling dimension yields policy_denied', () => {
         pinnedDigests: { [DIGEST_A]: { steps: '*' } },
         localAllowedOperators: ['op-alice'],
       }),
+      { mode: 0o600 },
     );
     const policy = loadHostPolicy(policyPath, { OWENLOOP_CONFIG_DIR: dir });
 
@@ -419,6 +423,7 @@ test('host-snapshot: round-trip, 0600 permissions, disjoint h-policy dir, and fa
         approvedSigners: { allowedSignersPath: signersPath },
         pinnedDigests: { [DIGEST_A]: { steps: ['builder'] } },
       }),
+      { mode: 0o600 },
     );
     const policy = loadHostPolicy(policyPath, { OWENLOOP_CONFIG_DIR: dir });
     const baseStateDir = join(dir, 'state');

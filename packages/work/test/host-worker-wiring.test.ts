@@ -205,7 +205,7 @@ test('host wiring: workers refuse out-of-root workdirs and the command lane unde
     });
     assert.equal(agentCode2, 1);
     assert.equal(adapter.calls.length, 0);
-    assert.match(agentErrs2.join('\n'), /allowedWorkdirRoots/i);
+    assert.match(agentErrs2.join('\n'), /outside every work root|allowedWorkdirRoots/i);
 
     // 4. hold.ts --mcp refuses out-of-root workdir under snapshot
     const holdErrs: string[] = [];

@@ -51,6 +51,7 @@
  */
 
 import { isAbsolute, relative, resolve } from 'node:path';
+import { canonicalizePathForRootCheck } from '../host/policy.ts';
 
 import type { FilesystemPermission, NeutralPermissionMode } from './contract.ts';
 import { NEUTRAL_PERMISSION_RANK } from './permissions.ts';
@@ -262,8 +263,16 @@ export function classifyExactWorkdirPath(call: GateCall): GateVerdict {
 export function isInside(root: string, candidate: string): boolean {
   const absRoot = resolve(root);
   const absCandidate = isAbsolute(candidate) ? resolve(candidate) : resolve(absRoot, candidate);
-  if (absCandidate === absRoot) return true;
-  const rel = relative(absRoot, absCandidate);
+  let canonicalRoot: string;
+  let canonicalCandidate: string;
+  try {
+    canonicalRoot = canonicalizePathForRootCheck(absRoot);
+    canonicalCandidate = canonicalizePathForRootCheck(absCandidate);
+  } catch {
+    return false;
+  }
+  if (canonicalCandidate === canonicalRoot) return true;
+  const rel = relative(canonicalRoot, canonicalCandidate);
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
 }
 

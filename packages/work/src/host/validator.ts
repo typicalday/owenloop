@@ -7,12 +7,18 @@
  * report rather than discovering one violation per round trip.
  */
 import { createHash } from 'node:crypto';
+import { parseCapabilityPattern } from '../../../../src/capabilities.ts';
 import type { DesiredShift, DesiredShiftState, RosterCandidateWire } from '../hub/types.ts';
 import {
+  DEFAULT_HOST_DISPATCH_CAP,
+  DEFAULT_HOST_MAX_CONCURRENT_AGENTS,
+  DEFAULT_HOST_MAX_MANAGED_SHIFTS,
   effortRank,
   isCapabilityAllowedByPolicy,
   type HostPolicy,
 } from './policy.ts';
+
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export type ViolationDimension =
   | 'crew'
@@ -83,6 +89,11 @@ export function validateDesiredShift(
   const name = rawShift['name'];
   if (!isNonEmptyString(name)) {
     violations.push({ dimension: 'shape', detail: 'desired shift requires a non-empty string name' });
+  } else if (name.trim().startsWith('-')) {
+    violations.push({
+      dimension: 'shape',
+      detail: `desired shift name ${JSON.stringify(name)} must not start with '-'`,
+    });
   }
 
   const desiredState = rawShift['desiredState'];
@@ -173,15 +184,36 @@ export function validateDesiredShift(
 
   // rosterOverrides validation across capability / harness / model / effort
   const rawOverrides = rawShift['rosterOverrides'];
-  const normalizedOverrides: Record<string, RosterCandidateWire[]> = {};
+  const normalizedOverrides = Object.create(null) as Record<string, RosterCandidateWire[]>;
   if (rawOverrides !== undefined && rawOverrides !== null) {
     if (!isPlainObject(rawOverrides)) {
       violations.push({ dimension: 'shape', detail: 'rosterOverrides must be an object when present' });
     } else {
-      const overrideEntries = Object.entries(rawOverrides);
-      for (const [cap, rawCandidates] of overrideEntries) {
-        if (!isNonEmptyString(cap)) {
-          violations.push({ dimension: 'shape', detail: 'rosterOverrides capability key must be non-empty' });
+      const overrideKeys = Object.getOwnPropertyNames(rawOverrides);
+      for (const cap of overrideKeys) {
+        if (FORBIDDEN_RECORD_KEYS.has(cap)) {
+          violations.push({
+            dimension: 'shape',
+            detail: `rosterOverrides contains forbidden key '${cap}'`,
+          });
+          continue;
+        }
+        const rawCandidates = rawOverrides[cap];
+        if (!isNonEmptyString(cap) || cap.trim() !== cap) {
+          violations.push({
+            dimension: 'shape',
+            detail: `rosterOverrides capability key ${JSON.stringify(cap)} must be a trimmed non-empty string`,
+          });
+          continue;
+        }
+        try {
+          parseCapabilityPattern(cap);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          violations.push({
+            dimension: 'shape',
+            detail: `rosterOverrides capability key '${cap}' is invalid: ${msg}`,
+          });
           continue;
         }
         if (!isCapabilityAllowedByPolicy(cap, policy.allowedCapabilities)) {
@@ -275,9 +307,10 @@ export function validateDesiredShift(
 }
 
 /**
- * Validate a batch of desired shifts, additionally catching duplicate shift IDs
- * or colliding 6-hex `h/<id6>/` directory prefixes as `shape` violations on the
- * later entries.
+ * Validate a batch of desired shifts, additionally catching:
+ *  - duplicate shift IDs or colliding 6-hex `h/<id6>/` directory prefixes
+ *  - aggregate `maxConcurrentAgents`, aggregate `dispatchCap`, and maximum active
+ *    managed shift count across active (`running` / `draining`) directives.
  */
 export function validateDesiredShifts(
   policy: HostPolicy,
@@ -285,23 +318,59 @@ export function validateDesiredShifts(
 ): DesiredShiftValidationResult[] {
   const seenIds = new Set<string>();
   const seenId6 = new Map<string, string>();
+  const hostMaxAgents = policy.maxConcurrentAgents ?? DEFAULT_HOST_MAX_CONCURRENT_AGENTS;
+  const hostDispatchCap = policy.dispatchCap ?? Math.max(DEFAULT_HOST_DISPATCH_CAP, hostMaxAgents);
+  let usedMaxAgents = 0;
+  let usedDispatchCap = 0;
+  let activeCount = 0;
+
   return shifts.map((rawShift) => {
     const result = validateDesiredShift(policy, rawShift);
     const rawId = isPlainObject(rawShift) && isNonEmptyString(rawShift['id']) ? rawShift['id'] : undefined;
-    if (rawId === undefined) return result;
-    const id6 = deriveHostShiftId6(rawId);
     const extra: Violation[] = [];
-    if (seenIds.has(rawId)) {
-      extra.push({ dimension: 'shape', detail: `duplicate desired shift id '${rawId}'` });
-    } else if (seenId6.has(id6)) {
-      extra.push({
-        dimension: 'shape',
-        detail: `desired shift id '${rawId}' collides on id6 '${id6}' with shift '${seenId6.get(id6)}'`,
-      });
-    } else {
-      seenIds.add(rawId);
-      seenId6.set(id6, rawId);
+    if (rawId !== undefined) {
+      const id6 = deriveHostShiftId6(rawId);
+      if (seenIds.has(rawId)) {
+        extra.push({ dimension: 'shape', detail: `duplicate desired shift id '${rawId}'` });
+      } else if (seenId6.has(id6)) {
+        extra.push({
+          dimension: 'shape',
+          detail: `desired shift id '${rawId}' collides on id6 '${id6}' with shift '${seenId6.get(id6)}'`,
+        });
+      } else {
+        seenIds.add(rawId);
+        seenId6.set(id6, rawId);
+      }
     }
+
+    if (result.ok && extra.length === 0 && result.shift.desiredState !== 'stopped') {
+      const effAgents = result.shift.maxConcurrentAgents ?? hostMaxAgents;
+      const effDispatch = result.shift.dispatchCap ?? hostDispatchCap;
+      if (activeCount + 1 > DEFAULT_HOST_MAX_MANAGED_SHIFTS) {
+        extra.push({
+          dimension: 'shape',
+          detail: `active managed shift count exceeds host limit (${DEFAULT_HOST_MAX_MANAGED_SHIFTS})`,
+        });
+      }
+      if (usedMaxAgents + effAgents > hostMaxAgents) {
+        extra.push({
+          dimension: 'maxConcurrentAgents',
+          detail: `aggregate maxConcurrentAgents (${usedMaxAgents + effAgents}) exceeds host ceiling ${hostMaxAgents}`,
+        });
+      }
+      if (usedDispatchCap + effDispatch > hostDispatchCap) {
+        extra.push({
+          dimension: 'dispatchCap',
+          detail: `aggregate dispatchCap (${usedDispatchCap + effDispatch}) exceeds host ceiling ${hostDispatchCap}`,
+        });
+      }
+      if (extra.length === 0) {
+        activeCount += 1;
+        usedMaxAgents += effAgents;
+        usedDispatchCap += effDispatch;
+      }
+    }
+
     if (extra.length === 0) return result;
     if (!result.ok) {
       return { ok: false, violations: [...result.violations, ...extra] };

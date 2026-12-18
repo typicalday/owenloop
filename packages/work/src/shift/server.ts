@@ -6,6 +6,7 @@
  * dispatch, and child reconciliation. This wrapper only translates local socket
  * requests and loop observations into the Phase 2 JSON-lines protocol.
  */
+import { timingSafeEqual } from 'node:crypto';
 import {
   chmodSync,
   lstatSync,
@@ -72,6 +73,8 @@ export interface ShiftDaemonOptions {
   onSynthesized?: (event: ShiftEvent) => void;
   /** When true, this shift is managed by a host supervisor and rejects direct crew mutations. */
   hostManaged?: boolean;
+  /** Optional supervisor control token required on `reconfigure` / `drain` / `end` for host-managed shifts. */
+  controlToken?: string;
   /** Optional hook invoked before applying a `reconfigure` request (e.g. re-reading sealed host snapshot). */
   onReconfigure?: (req: Extract<ShiftRequest, { op: 'reconfigure' }>) => Promise<void> | void;
 }
@@ -305,7 +308,14 @@ function validateRequest(value: unknown): ShiftRequest | ShiftError {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return errorResponse('request must be a JSON object');
   const obj = value as Record<string, unknown>;
   const op = obj['op'];
-  if (op === 'status' || op === 'end') return { op };
+  if (op === 'status') return { op };
+  if (op === 'end') {
+    const controlToken = obj['controlToken'];
+    if (controlToken !== undefined && typeof controlToken !== 'string') {
+      return errorResponse('end controlToken must be a string');
+    }
+    return { op: 'end', ...(controlToken !== undefined ? { controlToken } : {}) };
+  }
   if (op === 'drain') {
     const revision = obj['revision'];
     if (
@@ -314,7 +324,15 @@ function validateRequest(value: unknown): ShiftRequest | ShiftError {
     ) {
       return errorResponse('drain revision must be a non-negative integer');
     }
-    return { op: 'drain', ...(revision !== undefined ? { revision } : {}) };
+    const controlToken = obj['controlToken'];
+    if (controlToken !== undefined && typeof controlToken !== 'string') {
+      return errorResponse('drain controlToken must be a string');
+    }
+    return {
+      op: 'drain',
+      ...(revision !== undefined ? { revision } : {}),
+      ...(controlToken !== undefined ? { controlToken } : {}),
+    };
   }
   if (op === 'next') {
     const wait = obj['wait_ms'];
@@ -386,12 +404,17 @@ function validateRequest(value: unknown): ShiftRequest | ShiftError {
     ) {
       return errorResponse('reconfigure dispatchCap must be a positive integer');
     }
+    const controlToken = obj['controlToken'];
+    if (controlToken !== undefined && typeof controlToken !== 'string') {
+      return errorResponse('reconfigure controlToken must be a string');
+    }
     return {
       op: 'reconfigure',
       revision,
       crews: deduped,
       ...(maxConcurrentAgents !== undefined ? { maxConcurrentAgents } : {}),
       ...(dispatchCap !== undefined ? { dispatchCap } : {}),
+      ...(controlToken !== undefined ? { controlToken } : {}),
     };
   }
   return errorResponse(typeof op === 'string' ? `unknown operation '${op}'` : 'request requires an operation');
@@ -824,6 +847,19 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       return;
     }
     if (parsed.op === 'reconfigure') {
+      if (opts.hostManaged !== true) {
+        respond(socket, errorResponse("cannot run 'reconfigure' on an unmanaged shift"));
+        return;
+      }
+      if (opts.controlToken !== undefined) {
+        const supplied = parsed.controlToken;
+        const expectedBuf = Buffer.from(opts.controlToken, 'utf8');
+        const suppliedBuf = typeof supplied === 'string' ? Buffer.from(supplied, 'utf8') : Buffer.alloc(0);
+        if (suppliedBuf.length !== expectedBuf.length || !timingSafeEqual(suppliedBuf, expectedBuf)) {
+          respond(socket, errorResponse('reconfigure rejected: invalid supervisor control token'));
+          return;
+        }
+      }
       const result = await runSerializedScopeMutation(async (): Promise<ShiftResponse> => {
         if (shutdownStarted) return errorResponse('shift daemon is ending');
         try {
@@ -844,6 +880,15 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       return;
     }
     if (parsed.op === 'drain') {
+      if (opts.hostManaged === true && opts.controlToken !== undefined) {
+        const supplied = parsed.controlToken;
+        const expectedBuf = Buffer.from(opts.controlToken, 'utf8');
+        const suppliedBuf = typeof supplied === 'string' ? Buffer.from(supplied, 'utf8') : Buffer.alloc(0);
+        if (suppliedBuf.length !== expectedBuf.length || !timingSafeEqual(suppliedBuf, expectedBuf)) {
+          respond(socket, errorResponse('drain rejected: invalid supervisor control token'));
+          return;
+        }
+      }
       const result = await runSerializedScopeMutation(async (): Promise<ShiftResponse> => {
         if (shutdownStarted) return errorResponse('shift daemon is ending');
         opts.loop.drain?.(parsed.revision);
@@ -854,6 +899,15 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       return;
     }
     if (parsed.op === 'end') {
+      if (opts.hostManaged === true && opts.controlToken !== undefined) {
+        const supplied = parsed.controlToken;
+        const expectedBuf = Buffer.from(opts.controlToken, 'utf8');
+        const suppliedBuf = typeof supplied === 'string' ? Buffer.from(supplied, 'utf8') : Buffer.alloc(0);
+        if (suppliedBuf.length !== expectedBuf.length || !timingSafeEqual(suppliedBuf, expectedBuf)) {
+          respond(socket, errorResponse('end rejected: invalid supervisor control token'));
+          return;
+        }
+      }
       await requestShutdown('end', socket);
       respond(socket, { ok: true, ended: true });
       return;

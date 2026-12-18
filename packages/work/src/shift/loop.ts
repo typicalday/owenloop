@@ -169,6 +169,8 @@ export interface ShiftLoopOptions {
   refreshRostersOnWake?: boolean;
   /** Initial host-supervisor revision when started under a managed policy snapshot. */
   initialRevision?: number;
+  /** When true (host-managed mode), verify every order's stamped crews intersect serveCrews. */
+  enforceCrews?: boolean;
   /** Local harness quota-probe cadence; undefined or 0 disables background probing. */
   quotaSyncIntervalMs?: number;
   /** Non-blocking local quota-cache refresh; failures are logged and ignored. */
@@ -2105,6 +2107,22 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	  }
 	  if (claimed.has(order.run)) continue; // seen this sweep
 	  if (pendingCandidates.has(order.run)) continue; // already claimed and queued locally
+	  if (opts.enforceCrews === true && requestServeCrews.length > 0) {
+	    const orderCrews = order.crews;
+	    const permitted =
+	      Array.isArray(orderCrews) &&
+	      orderCrews.length > 0 &&
+	      orderCrews.some((crew) => typeof crew === 'string' && requestServeCrews.includes(crew));
+	    if (!permitted) {
+	      dropOrder(
+		wf,
+		order,
+		'verification-failed',
+		`host policy: order ${wf}/${order.run} stamped crews ${JSON.stringify(orderCrews ?? null)} do not intersect shift serve_crews [${requestServeCrews.join(', ')}] — skipping`,
+	      );
+	      continue;
+	    }
+	  }
 	  const reoffer = liveRuns.has(order.run);
 	  const workerPresent = Object.prototype.hasOwnProperty.call(order, 'worker');
 	  const digestPresent = Object.prototype.hasOwnProperty.call(order, 'defDigest');

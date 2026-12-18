@@ -63,7 +63,13 @@
  * `{kind:'exited'}` and rejects with the underlying error.
  */
 import { existsSync } from 'node:fs';
-import { HarnessStreamDisconnectedError, ResumeUnavailableError, NEUTRAL_PERMISSION_MODES, isNeutralPermissionMode } from './contract.ts';
+import {
+  HarnessStreamDisconnectedError,
+  HarnessTurnError,
+  ResumeUnavailableError,
+  NEUTRAL_PERMISSION_MODES,
+  isNeutralPermissionMode,
+} from './contract.ts';
 import type {
   AgentEvent,
   ApprovalRequester,
@@ -206,6 +212,18 @@ const ACCEPTED_APPROVAL_POLICIES = new Set<string>([
 
 const UNRESTRICTED_SANDBOX = 'danger-full-access';
 
+const RESTRICTED_CODEX_CONFIG_KEYS = new Set([
+  'sandbox',
+  'sandbox_mode',
+  'approval_policy',
+  'ask_for_approval',
+  'sandbox_workspace_write',
+  'writable_roots',
+  'network_access',
+  'mcp_servers',
+  'shell_environment_policy',
+]);
+
 function unsupportedFilesystemMessage(filesystem: 'read-only' | 'workspace-write'): string {
   return (
     `filesystem '${filesystem}' is unsupported by this adapter because Codex app-server ` +
@@ -318,6 +336,37 @@ function codexPreflight(
 	`sandbox '${sandbox}' conflicts with filesystem 'unrestricted' ` +
 	`(which requires '${UNRESTRICTED_SANDBOX}')`,
     });
+  }
+  if (activeCeiling !== undefined && activeCeiling !== 'full-access') {
+    if (permissions.filesystem === 'unrestricted') {
+      issues.push({
+        field: 'filesystem',
+        message: `filesystem 'unrestricted' is denied under host permissionModeCeiling '${activeCeiling}'`,
+      });
+    }
+    if (sandbox === UNRESTRICTED_SANDBOX) {
+      issues.push({
+        field: 'sandbox',
+        message: `sandbox '${UNRESTRICTED_SANDBOX}' is denied under host permissionModeCeiling '${activeCeiling}'`,
+      });
+    }
+    const rawCodexCfg = permissions.extensions['codexConfig'];
+    if (isPlainMap(rawCodexCfg)) {
+      const blockedKeys = Object.keys(rawCodexCfg).filter((k) => RESTRICTED_CODEX_CONFIG_KEYS.has(k));
+      if (blockedKeys.length > 0) {
+        issues.push({
+          field: 'codexConfig',
+          message: `codexConfig keys [${blockedKeys.join(', ')}] are denied under host permissionModeCeiling '${activeCeiling}'`,
+        });
+      }
+    }
+    const rawMcpServers = permissions.extensions['mcpServers'];
+    if (isPlainMap(rawMcpServers) && Object.keys(rawMcpServers).length > 0) {
+      issues.push({
+        field: 'mcpServers',
+        message: `external mcpServers are denied under host permissionModeCeiling '${activeCeiling}'`,
+      });
+    }
   }
   return issues;
 }
@@ -514,7 +563,16 @@ export function buildThreadStartParams(
     throw new Error(UNSUPPORTED_MAX_TURNS_MESSAGE);
   }
   const ext = args.permissions.extensions;
+  const activeCeiling = resolvePermissionModeCeiling(args.permissions, args.permissionModeCeiling);
+  const ceilingRestrictive = activeCeiling !== undefined && activeCeiling !== 'full-access';
   const sandbox = resolveSandbox(args.permissions);
+  if (ceilingRestrictive && (sandbox === UNRESTRICTED_SANDBOX || args.permissions.filesystem === 'unrestricted')) {
+    throw new HarnessTurnError(
+      'permission-policy',
+      true,
+      `sandbox '${sandbox}' / unrestricted filesystem is denied under host permissionModeCeiling '${activeCeiling}'`,
+    );
+  }
   if (args.permissions.network === 'unrestricted' && sandbox === 'read-only') {
     throw new Error(
       "network 'unrestricted' cannot be enabled with sandbox 'read-only'; " +
@@ -523,19 +581,40 @@ export function buildThreadStartParams(
   }
 
   // The escape hatch: any other config key, without re-opening the contract.
-  // `mcp_servers` is merged in AFTER it, so the owenloop mount always wins.
-  const extraConfig = isPlainMap(ext['codexConfig']) ? { ...ext['codexConfig'] } : {};
+  // Under a restrictive host ceiling ('ask' or 'auto-safe'), refuse/strip
+  // security-sensitive codexConfig overrides and external MCP servers.
+  const rawExtraConfig = isPlainMap(ext['codexConfig']) ? { ...ext['codexConfig'] } : {};
+  const extraConfig: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rawExtraConfig)) {
+    if (ceilingRestrictive && RESTRICTED_CODEX_CONFIG_KEYS.has(k)) {
+      throw new HarnessTurnError(
+        'permission-policy',
+        true,
+        `codexConfig key '${k}' is denied under host permissionModeCeiling '${activeCeiling}'`,
+      );
+    }
+    extraConfig[k] = v;
+  }
 
   const bagServers = isPlainMap(ext['mcpServers']) ? ext['mcpServers'] : {};
+  if (ceilingRestrictive && Object.keys(bagServers).length > 0) {
+    throw new HarnessTurnError(
+      'permission-policy',
+      true,
+      `external mcpServers are denied under host permissionModeCeiling '${activeCeiling}'`,
+    );
+  }
   const configuredServers = isPlainMap(extraConfig['mcp_servers']) ? extraConfig['mcp_servers'] : {};
-  const mcpServers: Record<string, unknown> = {
-    ...configuredServers,
-    ...bagServers,
-    // The owenloop mount wins on a key clash, mirroring how the legacy
-    // frontmatter builder overwrites an author's own `owenloop` entry. Without
-    // it the agent has no `submit` tool and the order can never complete.
-    [OWENLOOP_MCP_NAME]: owenloopMount(args.owenloopMcp),
-  };
+  const mcpServers: Record<string, unknown> = ceilingRestrictive
+    ? { [OWENLOOP_MCP_NAME]: owenloopMount(args.owenloopMcp) }
+    : {
+        ...configuredServers,
+        ...bagServers,
+        // The owenloop mount wins on a key clash, mirroring how the legacy
+        // frontmatter builder overwrites an author's own `owenloop` entry. Without
+        // it the agent has no `submit` tool and the order can never complete.
+        [OWENLOOP_MCP_NAME]: owenloopMount(args.owenloopMcp),
+      };
 
   const config: Record<string, unknown> = { ...extraConfig, mcp_servers: mcpServers };
   if (args.permissions.network === 'unrestricted' && sandbox === 'workspace-write') {
@@ -545,7 +624,6 @@ export function buildThreadStartParams(
     config['sandbox_workspace_write'] = { ...authored, network_access: true };
   }
 
-  const activeCeiling = resolvePermissionModeCeiling(args.permissions, args.permissionModeCeiling);
   const params: Record<string, unknown> = {
     cwd: args.cwd,
     config,

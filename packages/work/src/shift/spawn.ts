@@ -23,7 +23,7 @@ import { spawn } from 'node:child_process';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 
 import { resolveOwenloopBin } from '../owenloop-bin.ts';
-import { HOST_POLICY_SNAPSHOT_ENV } from '../host/snapshot.ts';
+import { HOST_POLICY_SNAPSHOT_ENV, HOST_SHIFT_CONTROL_TOKEN_ENV } from '../host/snapshot.ts';
 import { runLogFile } from './logretention.ts';
 
 export { resolveOwenloopBin } from '../owenloop-bin.ts';
@@ -299,6 +299,8 @@ export function buildSpawnPlan(
 ): SpawnPlan {
   const role = spec.kind === 'agent-run' ? 'agent-run' : 'exec';
   const env: NodeJS.ProcessEnv = { ...process.env };
+  // Never leak the host-supervisor shift control token into dispatched worker processes.
+  delete env[HOST_SHIFT_CONTROL_TOKEN_ENV];
   env['OWENLOOP_ACCOUNT'] = account;
   if (spec.startGate !== undefined) env['OWENLOOP_START_GATE'] = spec.startGate;
   if (spec.shiftName !== undefined && spec.shiftName !== '') env['OWENLOOP_SHIFT_NAME'] = spec.shiftName;

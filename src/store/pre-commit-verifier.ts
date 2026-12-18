@@ -385,17 +385,34 @@ async function verifyOriginBytesAsync(
   optionsForOrigin: PreCommitVerifierOptions,
 ): Promise<OriginVerdict> {
   if (dsseBytes === undefined) return { kind: 'absent' };
+  if (
+    optionsForOrigin.approvedSignerKeyIds !== undefined &&
+    optionsForOrigin.approvedSignerKeyIds.length === 0
+  ) {
+    return { kind: 'unverifiable', reason: 'approvedSignerKeyIds is empty; no origin signer key is authorized' };
+  }
   const roots = resolveAllowedSignersTextForOptions(env, optionsForOrigin);
   if (!roots.ok) {
     return { kind: 'unverifiable', reason: roots.reason };
   }
-  return verifyOrigin(
+  const verdict = await verifyOrigin(
     { bundleDigest: digest, dsseBytes, allowedSignersText: roots.text },
     {
       ...(optionsForOrigin.signerForPrincipal !== undefined ? { signerForPrincipal: optionsForOrigin.signerForPrincipal } : {}),
       ...(optionsForOrigin.namespace !== undefined ? { namespace: optionsForOrigin.namespace } : {}),
     },
   );
+  if (
+    verdict.kind === 'verified' &&
+    optionsForOrigin.approvedSignerKeyIds !== undefined &&
+    !optionsForOrigin.approvedSignerKeyIds.includes(verdict.attesterKeyId)
+  ) {
+    return {
+      kind: 'unverifiable',
+      reason: `origin signer key '${verdict.attesterKeyId}' is not in approvedSignerKeyIds`,
+    };
+  }
+  return verdict;
 }
 
 async function verifyOriginAsync(

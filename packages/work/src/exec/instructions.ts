@@ -162,12 +162,33 @@ export function hostRecoveryFactory(
   if (!effective.policy.allowHubAutoFetch) {
     return undefined;
   }
-  return createHubBundleRecoveryHandler({
+  const inner = createHubBundleRecoveryHandler({
     ...base,
     policy: 'enforce',
     allowedSignersText: effective.allowedSignersText ?? '',
     approvedSignerKeyIds: effective.approvedSignerKeyIds,
   });
+  if (
+    effective.policy.defApprovalMode === 'pinned' ||
+    effective.policy.defApprovalMode === 'signers+pinned'
+  ) {
+    const pinnedDigests = effective.policy.pinnedDigests;
+    return {
+      async onMissing(requestedDigest: string): Promise<'retry' | 'refuse'> {
+        if (
+          pinnedDigests === undefined ||
+          !Object.prototype.hasOwnProperty.call(pinnedDigests, requestedDigest)
+        ) {
+          base.warn?.(
+            `host pinning: refusing Hub bundle auto-fetch for unpinned digest '${requestedDigest}'`,
+          );
+          return 'refuse';
+        }
+        return inner.onMissing(requestedDigest);
+      },
+    };
+  }
+  return inner;
 }
 
 function errorText(error: unknown): string {
@@ -724,6 +745,13 @@ export function createDefaultStoreInstructionResolver(args: {
           : {}),
       })
     : createExecutionDefinitionVerifier({ env: args.env });
+  const defaultOriginVerifier = snapshot !== undefined
+    ? createExecutionOriginVerifier({
+        env: args.env,
+        allowedSignersText: snapshot.allowedSignersText ?? '',
+        approvedSignerKeyIds: snapshot.approvedSignerKeyIds,
+      })
+    : createExecutionOriginVerifier({ env: args.env });
   return createStoreInstructionResolver({
     projectRoot,
     globalRoot,
@@ -731,7 +759,7 @@ export function createDefaultStoreInstructionResolver(args: {
     source,
     ...(args.onMissing !== undefined ? { onMissing: args.onMissing } : {}),
     definitionVerifier: args.definitionVerifier ?? defaultDefVerifier,
-    originVerifier: args.originVerifier ?? createExecutionOriginVerifier({ env: args.env }),
+    originVerifier: args.originVerifier ?? defaultOriginVerifier,
     ...(args.consumedVerifier !== undefined ? { consumedVerifier: args.consumedVerifier } : {}),
     ...(args.invocationBindingSource !== undefined ? { invocationBindingSource: args.invocationBindingSource } : {}),
     ...(args.defPolicy !== undefined ? { defPolicy: args.defPolicy } : {}),

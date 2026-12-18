@@ -404,8 +404,16 @@ export function createHubClient(opts: HubClientOptions): HubClient {
             reason = entry.error;
           }
         }
-        if (reason !== null && reason.length > 1000) {
-          reason = reason.slice(0, 1000);
+        if (reason !== null) {
+          // Defense in depth: redact absolute local filesystem paths before sending remotely.
+          reason = reason
+            .replace(/[A-Za-z]:\\[^\s'",;)}\]]+/g, '<redacted-path>')
+            .replace(/(?:^|[\s(:='"`])(\/[^\s'",;)}\]]+)/g, (match, pathPart: string) =>
+              match.replace(pathPart, '<redacted-path>'),
+            );
+          if (reason.length > 1000) {
+            reason = reason.slice(0, 1000);
+          }
         }
         const parsedMs = Date.parse(entry.updatedAt);
         const updatedAt = Number.isFinite(parsedMs) && parsedMs >= 0 ? Math.trunc(parsedMs) : Date.now();
