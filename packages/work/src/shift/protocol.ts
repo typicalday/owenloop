@@ -35,9 +35,10 @@ export type ShiftRequest =
       crews: string[];
       maxConcurrentAgents?: number;
       dispatchCap?: number;
+      controlToken?: string;
     }
-  | { op: 'drain'; revision?: number }
-  | { op: 'end' };
+  | { op: 'drain'; revision?: number; controlToken?: string }
+  | { op: 'end'; controlToken?: string };
 
 export interface DispatchedEvent {
   type: 'dispatched';

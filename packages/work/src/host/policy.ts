@@ -12,13 +12,16 @@ import {
   closeSync,
   constants,
   existsSync,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
+  type Stats,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -41,6 +44,9 @@ import type {
 } from '../hub/types.ts';
 
 export const HOST_POLICY_FILENAME = 'host-policy.json';
+export const DEFAULT_HOST_MAX_CONCURRENT_AGENTS = 4;
+export const DEFAULT_HOST_DISPATCH_CAP = 4;
+export const DEFAULT_HOST_MAX_MANAGED_SHIFTS = 16;
 
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 
@@ -192,33 +198,142 @@ export function isCapabilityAllowedByPolicy(
   return false;
 }
 
-function canonicalizePathForRootCheck(target: string): string {
+export function readSecureLocalFile(
+  filePath: string,
+  label: string,
+): { text: string; stat: Stats } {
+  if (!isNonEmptyString(filePath) || !isAbsolute(filePath)) {
+    throw new Error(`${label} path must be an absolute path: ${JSON.stringify(filePath)}`);
+  }
+  const resolvedPath = resolve(filePath);
+  const parentDir = dirname(resolvedPath);
+  let parentStat: Stats;
+  try {
+    parentStat = lstatSync(parentDir);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    throw new Error(`cannot stat parent directory of ${label} at ${resolvedPath}: ${msg}`);
+  }
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new Error(`parent directory of ${label} at ${resolvedPath} must be a non-symlink directory`);
+  }
+  if ((parentStat.mode & 0o022) !== 0) {
+    throw new Error(
+      `parent directory of ${label} at ${resolvedPath} has unsafe permissions 0${(parentStat.mode & 0o777).toString(8)} (must not be group/world writable)`,
+    );
+  }
+  if (typeof process.getuid === 'function' && parentStat.uid !== process.getuid() && parentStat.uid !== 0) {
+    throw new Error(
+      `parent directory of ${label} at ${resolvedPath} is owned by uid ${parentStat.uid} (expected ${process.getuid()})`,
+    );
+  }
+
+  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  try {
+    try {
+      fd = openSync(resolvedPath, openFlags);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP') {
+        throw new Error(`${label} at ${resolvedPath} must be a regular file (symlinks are refused)`);
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new Error(`cannot open ${label} at ${resolvedPath}: ${msg}`);
+    }
+
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`${label} at ${resolvedPath} must be a regular file`);
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      throw new Error(
+        `${label} at ${resolvedPath} has unsafe permissions 0${(stat.mode & 0o777).toString(8)} (expected 0600 or stricter)`,
+      );
+    }
+    if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+      throw new Error(
+        `${label} at ${resolvedPath} is owned by uid ${stat.uid} (expected ${process.getuid()})`,
+      );
+    }
+    const text = readFileSync(fd, 'utf8');
+    return { text, stat };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+const MAX_SYMLINK_DEPTH = 40;
+
+/**
+ * Canonicalize `target` safely for containment checks, resolving both existing
+ * paths and dangling symlinks (leaf or intermediate) without failing open.
+ */
+export function canonicalizePathForRootCheck(target: string, depth = 0): string {
+  if (depth > MAX_SYMLINK_DEPTH) {
+    throw new Error(`symlink loop while canonicalizing path '${target}'`);
+  }
   const resolved = resolve(target);
   try {
     return realpathSync(resolved);
   } catch {
     // Walk upward until an existing ancestor can be realpath-resolved, then
-    // re-attach the non-existent tail segments so symlinked parents stay safe.
+    // walk downward through the tail checking lstatSync for dangling symlinks.
     const tail: string[] = [];
     let current = resolved;
+    let base: string | undefined;
     while (true) {
       const parent = dirname(current);
-      if (parent === current) return resolved;
-      tail.unshift(current.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
+      if (parent === current) {
+        base = resolved;
+        break;
+      }
+      const segment = current.slice(parent.length + (parent.endsWith(sep) ? 0 : 1));
+      tail.unshift(segment);
       current = parent;
       try {
-        return join(realpathSync(current), ...tail);
+        base = realpathSync(current);
+        break;
       } catch {
         // Keep walking up.
       }
     }
+
+    let cursor = base ?? resolved;
+    for (let i = 0; i < tail.length; i++) {
+      const next = join(cursor, tail[i]!);
+      let st: Stats | undefined;
+      try {
+        st = lstatSync(next);
+      } catch {
+        // Non-existent path component; join remaining tail lexically onto canonical cursor.
+        return join(cursor, ...tail.slice(i));
+      }
+      if (st.isSymbolicLink()) {
+        const linkTarget = readlinkSync(next);
+        const expanded = isAbsolute(linkTarget) ? linkTarget : resolve(cursor, linkTarget);
+        const rest = tail.slice(i + 1);
+        return canonicalizePathForRootCheck(
+          rest.length > 0 ? join(expanded, ...rest) : expanded,
+          depth + 1,
+        );
+      }
+      cursor = next;
+    }
+    return cursor;
   }
 }
 
 /**
  * True iff `workdir` resolves inside at least one configured allowedWorkdirRoot.
  * Compares canonicalized paths with a path-separator boundary so `/work` never
- * matches `/workshop`.
+ * matches `/workshop`. Fails closed on symlink loops or canonicalization errors.
  */
 export function isWorkdirWithinAllowedRoots(
   workdir: string,
@@ -226,9 +341,19 @@ export function isWorkdirWithinAllowedRoots(
 ): boolean {
   if (!isNonEmptyString(workdir) || !isAbsolute(workdir)) return false;
   if (allowedWorkdirRoots.length === 0) return false;
-  const canonicalWorkdir = canonicalizePathForRootCheck(workdir);
+  let canonicalWorkdir: string;
+  try {
+    canonicalWorkdir = canonicalizePathForRootCheck(workdir);
+  } catch {
+    return false;
+  }
   for (const root of allowedWorkdirRoots) {
-    const canonicalRoot = canonicalizePathForRootCheck(root);
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = canonicalizePathForRootCheck(root);
+    } catch {
+      continue;
+    }
     if (canonicalWorkdir === canonicalRoot) return true;
     const prefix = canonicalRoot.endsWith(sep) ? canonicalRoot : `${canonicalRoot}${sep}`;
     if (canonicalWorkdir.startsWith(prefix)) return true;
@@ -267,8 +392,7 @@ export function resolveApprovedSigners(
 
   let rawText: string;
   try {
-    const canonical = realpathSync(sourcePath);
-    rawText = readFileSync(canonical, 'utf8');
+    rawText = readSecureLocalFile(sourcePath, 'approvedSigners file').text;
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     throw new HostPolicyError([`approvedSigners: unable to read ${sourcePath}: ${msg}`]);
@@ -353,8 +477,7 @@ export function loadHostPolicy(
 
   let rawText: string;
   try {
-    const resolvedPath = realpathSync(policyPath);
-    rawText = readFileSync(resolvedPath, 'utf8');
+    rawText = readSecureLocalFile(policyPath, 'host policy').text;
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     throw new HostPolicyError([`cannot read host policy at ${policyPath}: ${msg}`]);
@@ -727,6 +850,9 @@ export function loadHostPolicy(
     throw new HostPolicyError(violations);
   }
 
+  const resolvedMaxConcurrentAgents = maxConcurrentAgents ?? DEFAULT_HOST_MAX_CONCURRENT_AGENTS;
+  const resolvedDispatchCap = dispatchCap ?? Math.max(DEFAULT_HOST_DISPATCH_CAP, resolvedMaxConcurrentAgents);
+
   const result: HostPolicy = {
     remoteControl: true,
     defPolicy: 'enforce',
@@ -737,8 +863,8 @@ export function loadHostPolicy(
     allowedCrews,
     ...(allowedCapabilities !== undefined ? { allowedCapabilities } : {}),
     ...(allowedHarnesses !== undefined ? { allowedHarnesses } : {}),
-    ...(maxConcurrentAgents !== undefined ? { maxConcurrentAgents } : {}),
-    ...(dispatchCap !== undefined ? { dispatchCap } : {}),
+    maxConcurrentAgents: resolvedMaxConcurrentAgents,
+    dispatchCap: resolvedDispatchCap,
     ...(approvedSigners !== undefined ? { approvedSigners } : {}),
     ...(pinnedDigests !== undefined ? { pinnedDigests } : {}),
     defApprovalMode: defApprovalMode!,
@@ -830,7 +956,7 @@ function readRawPolicyObjectForEdit(policyPath: string): Record<string, unknown>
   }
   let rawText: string;
   try {
-    rawText = readFileSync(realpathSync(policyPath), 'utf8');
+    rawText = readSecureLocalFile(policyPath, 'host policy').text;
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     throw new Error(`cannot read host policy at ${policyPath}: ${msg}`);

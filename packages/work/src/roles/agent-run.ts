@@ -812,6 +812,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     now: () => Date.now(),
     out,
     err,
+    ...(hostSnapshot !== undefined ? { hostPolicySnapshot: hostSnapshot } : {}),
     heartbeatIntervalMs: parsed.heartbeatIntervalMs ?? DEFAULT_INTERVAL_MS,
     // Test affordances only: each exposes an existing knob (defaults unchanged)
     // so a drill can provoke a clock jump or a short confirm without waiting.

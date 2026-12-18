@@ -117,7 +117,9 @@ function resolveSessionMode(permissions: StepPermissions): string | undefined {
     return mapped;
   }
   if (!NATIVE_MODES.has(mode)) return undefined;
-  if (ceiling !== undefined && ceiling !== 'full-access' && mode === 'auto') return 'default';
+  if (ceiling !== undefined && ceiling !== 'full-access' && (mode === 'auto' || mode === 'accept-edits')) {
+    return 'default';
+  }
   return mode;
 }
 

@@ -937,14 +937,18 @@ export function buildClaudeOptions(
     permissions.tools !== undefined ||
     permissions.filesystem === 'read-only' ||
     permissions.network === 'owenloop-only';
+  const ceilingRestrictive = activeCeiling !== undefined && activeCeiling !== 'full-access';
+  const stripAmbientHostConfig = isolated || ceilingRestrictive;
   const options: Options = {
     cwd: inputs.cwd,
     env: extra.env,
     abortController: extra.abortController,
     mcpServers: isolated
       ? { owenloop: restrictedOwenloopMount(inputs.owenloopMcp) }
-      : mergeMcpServers(permissions.extensions['mcpServers'], inputs.owenloopMcp),
-    ...(isolated ? { settingSources: [], strictMcpConfig: true, skills: [] } : {}),
+      : ceilingRestrictive
+        ? { owenloop: inputs.owenloopMcp }
+        : mergeMcpServers(permissions.extensions['mcpServers'], inputs.owenloopMcp),
+    ...(stripAmbientHostConfig ? { settingSources: [], strictMcpConfig: true, skills: [] } : {}),
     stderr: (data: string) => {
 	  // Recovery control state and worker logs are deliberately payload-free.
 	  // Legacy turns keep their established stderr telemetry verbatim.
@@ -1007,18 +1011,20 @@ export function buildClaudeOptions(
     // positions is actually drawn (see `gatePolicyFor`).
     const mode = toSdkPermissionMode(permissions.permissionMode);
     if (mode !== undefined) {
-      if (activeCeiling !== undefined && activeCeiling !== 'full-access' && (mode === 'bypassPermissions' || mode === 'auto')) {
+      if (ceilingRestrictive && (mode === 'bypassPermissions' || mode === 'auto')) {
         throw new HarnessTurnError(
           'permission-policy',
           true,
           `permissionMode '${permissions.permissionMode}' exceeds host permissionModeCeiling '${activeCeiling}'`,
         );
       }
-      options.permissionMode = mode;
+      // Under a restrictive host ceiling ('ask' or 'auto-safe'), downgrade native
+      // 'acceptEdits' to 'default' so every file edit passes through canUseTool.
+      options.permissionMode = ceilingRestrictive && mode === 'acceptEdits' ? 'default' : mode;
       // 'bypassPermissions' is IGNORED by the SDK without this companion flag.
       // Missing it is a silent downgrade to prompting, which in a headless run
       // means the step stalls forever on a prompt no human will answer.
-      if (mode === 'bypassPermissions' && (activeCeiling === undefined || activeCeiling === 'full-access')) {
+      if (mode === 'bypassPermissions' && !ceilingRestrictive) {
         options.allowDangerouslySkipPermissions = true;
       }
     } else {
@@ -1077,7 +1083,7 @@ export function buildClaudeOptions(
   if (permissions.maxTurns !== undefined) options.maxTurns = permissions.maxTurns;
 
   const skills = permissions.extensions['skills'];
-  if (!isolated && (skills === 'all' || (Array.isArray(skills) && skills.every((s) => typeof s === 'string')))) {
+  if (!stripAmbientHostConfig && (skills === 'all' || (Array.isArray(skills) && skills.every((s) => typeof s === 'string')))) {
     options.skills = skills as string[] | 'all';
   }
 

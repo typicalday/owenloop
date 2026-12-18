@@ -872,15 +872,15 @@ runtime; policy edits take effect only after an explicit supervisor restart.
 | `permissionModeCeiling` | `'ask' \| 'auto-safe' \| 'full-access'` | default `'auto-safe'`; enforced in preflight, adapters, and gatekeeper (see [`docs/agent-runner.md`](agent-runner.md)) |
 | `allowedWorkdirRoots` | `string[]` | required non-empty array of absolute paths; workers verify `realpath` + separator-bounded prefix for both explicit `order.workdir` and auto-provisioned `workRoot` (for orders that omit `workdir`, `workRoot` must lie within `allowedWorkdirRoots` or `agent-run` refuses fail-closed) |
 | `allowedCrews` | `string[]` | required non-empty array of crew names |
-| `allowedCapabilities` | `string[]` | optional; absent imposes no capability filter beyond `allowedCrews`, empty array denies all capabilities |
-| `allowedHarnesses` | `{ [harness]: { models: string[] \| '*', maxEffort } }` | optional; absent denies all `rosterOverrides` |
-| `maxConcurrentAgents` | positive integer | optional concurrent-agent ceiling across directives |
-| `dispatchCap` | positive integer | optional total dispatch-cap ceiling across directives |
-| `approvedSigners` | `{ allowedSignersPath?: absPath, keyIds?: string[] }` | optional; loads OpenSSH `allowed_signers` from `allowedSignersPath` or filters `<configDir>/allowed_signers` to `keyIds`; empty or unreadable fails startup |
+| `allowedCapabilities` | `string[]` | optional; absent imposes no local capability filter beyond `allowedCrews` (advertised as `[]` on the Hub envelope so Hub-side `rosterOverrides` stay denied fail-closed), empty array denies all capabilities |
+| `allowedHarnesses` | `{ [harness]: { models: string[] \| '*', maxEffort } }` | optional; absent denies all directive `rosterOverrides` while leaving local/Hub-synced roster layers unclamped — configure explicitly whenever you want hard harness/model/effort clamping across all layers |
+| `maxConcurrentAgents` | positive integer | optional aggregate concurrent-agent ceiling across all active directives (defaults to `4`) |
+| `dispatchCap` | positive integer | optional aggregate dispatch-cap ceiling across all active directives (defaults to `max(4, maxConcurrentAgents)`) |
+| `approvedSigners` | `{ allowedSignersPath?: absPath, keyIds?: string[] }` | optional; loads OpenSSH `allowed_signers` (`0600`, non-symlink) from `allowedSignersPath` or filters `<configDir>/allowed_signers` to `keyIds`; empty or unreadable fails startup |
 | `pinnedDigests` | `{ [64-hex]: { steps: '*' \| string[] } }` | optional map of approved workflow definition digests and permitted steps |
 | `defApprovalMode` | `'signers' \| 'pinned' \| 'signers+pinned'` | defaults to `'signers+pinned'` if both configured, `'pinned'` if only `pinnedDigests`, `'signers'` if only `approvedSigners`; fails startup if required material is absent |
-| `allowHubAutoFetch` | `boolean` | default `false`; setting `true` requires resolved `approvedSigners` |
-| `localAllowedOperators` | `string[]` | optional; when set, directives whose `updatedBy` is absent or unlisted are reported `policy_denied` |
+| `allowHubAutoFetch` | `boolean` | default `false`; setting `true` requires resolved `approvedSigners` (and still skips unpinned digests when `defApprovalMode` requires pinning) |
+| `localAllowedOperators` | `string[]` | optional; when set, directives whose Hub-asserted `updatedBy` is absent or unlisted are reported `policy_denied`. Note: this is a defense-in-depth / accident-prevention filter against honest-Hub misconfiguration, not a cryptographic boundary against a compromised Hub |
 
 Any Hub `DesiredShift` violating any ceiling dimension (`crew`, `capability`,
 `harness`, `model`, `effort`, `maxConcurrentAgents`, `dispatchCap`, `operator`,

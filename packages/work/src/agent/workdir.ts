@@ -38,6 +38,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isWorkdirWithinAllowedRoots } from '../host/policy.ts';
 
 import { markRunSessionsDead, readSessions } from '../harness/session-store.ts';
 
@@ -199,10 +200,8 @@ export function resolveAllowedWorkdirRoots(
 export function isWorkdirAllowed(workdir: string, roots: string[]): boolean {
   if (roots.length === 0) return true;
   const target = resolve(workdir);
-  return roots.some((root) => {
-    const rel = relative(resolve(root), target);
-    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
-  });
+  const absRoots = roots.map((root) => resolve(root));
+  return isWorkdirWithinAllowedRoots(target, absRoots);
 }
 
 /**

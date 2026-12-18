@@ -544,7 +544,12 @@ test('host reconciler: detects same-revision snapshot policy drift and respawns 
   // Confirm buildHostPolicySnapshot shape stays consistent with persisted snapshot.
   assert.deepEqual(
     persisted.get('shift-a'),
-    buildHostPolicySnapshot({ shiftId: 'shift-a', revision: 1, policy: narrowedRootsPolicy }),
+    buildHostPolicySnapshot({
+      shiftId: 'shift-a',
+      revision: 1,
+      policy: narrowedRootsPolicy,
+      shiftCrews: ['alpha'],
+    }),
   );
 });
 

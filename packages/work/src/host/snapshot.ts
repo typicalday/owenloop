@@ -21,7 +21,6 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   renameSync,
   unlinkSync,
   writeFileSync,
@@ -33,6 +32,7 @@ import { isNeutralPermissionMode, type NeutralPermissionMode } from '../harness/
 import type { HostDefApprovalMode } from '../hub/types.ts';
 import {
   effortRank,
+  readSecureLocalFile,
   type AllowedHarnessRule,
   type HostPolicy,
   type PinnedDigestRule,
@@ -40,6 +40,7 @@ import {
 import { deriveHostShiftId6 } from './validator.ts';
 
 export const HOST_POLICY_SNAPSHOT_ENV = 'OWENLOOP_HOST_POLICY_SNAPSHOT';
+export const HOST_SHIFT_CONTROL_TOKEN_ENV = 'OWENLOOP_HOST_SHIFT_CONTROL_TOKEN';
 export const HOST_POLICY_SNAPSHOT_DIR_NAME = 'h-policy';
 export const HOST_POLICY_SNAPSHOT_VERSION = 1;
 
@@ -49,6 +50,10 @@ export interface HostPolicySnapshotPolicy {
   readonly allowCommandLane: false;
   readonly permissionModeCeiling: NeutralPermissionMode;
   readonly allowedWorkdirRoots: readonly string[];
+  readonly allowedCrews?: readonly string[];
+  readonly shiftCrews?: readonly string[];
+  readonly maxConcurrentAgents?: number;
+  readonly dispatchCap?: number;
   readonly allowedCapabilities?: readonly string[];
   readonly allowedHarnesses?: Readonly<Record<string, AllowedHarnessRule>>;
   readonly pinnedDigests?: Readonly<Record<string, PinnedDigestRule>>;
@@ -158,6 +163,7 @@ export function buildHostPolicySnapshot(params: {
   shiftId: string;
   revision: number;
   policy: HostPolicy;
+  shiftCrews?: readonly string[];
   rosterOverrides?: Roster;
 }): ManagedShiftPolicySnapshot {
   const { shiftId, revision, policy } = params;
@@ -168,6 +174,10 @@ export function buildHostPolicySnapshot(params: {
     allowCommandLane: policy.allowCommandLane,
     permissionModeCeiling: policy.permissionModeCeiling,
     allowedWorkdirRoots: [...policy.allowedWorkdirRoots],
+    allowedCrews: [...policy.allowedCrews],
+    ...(params.shiftCrews !== undefined ? { shiftCrews: [...params.shiftCrews] } : {}),
+    ...(policy.maxConcurrentAgents !== undefined ? { maxConcurrentAgents: policy.maxConcurrentAgents } : {}),
+    ...(policy.dispatchCap !== undefined ? { dispatchCap: policy.dispatchCap } : {}),
     ...(policy.allowedCapabilities !== undefined ? { allowedCapabilities: [...policy.allowedCapabilities] } : {}),
     ...(policy.allowedHarnesses !== undefined
       ? {
@@ -213,11 +223,15 @@ export function writeHostPolicySnapshot(
   snapshot: ManagedShiftPolicySnapshot,
 ): string {
   const snapshotPath = hostPolicySnapshotPath(baseStateDir, snapshot.shiftId);
+  // Validate the serialized object before touching disk so malformed/corrupt
+  // directives can never overwrite a live shift's on-disk policy snapshot.
+  const payload = `${JSON.stringify(snapshot, null, 2)}\n`;
+  validateSnapshotObject(JSON.parse(payload) as unknown, snapshotPath);
+
   const dir = dirname(snapshotPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   const tmpPath = join(dir, `.snapshot.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
-  const payload = `${JSON.stringify(snapshot, null, 2)}\n`;
   let fd: number | undefined;
   try {
     fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
@@ -227,6 +241,7 @@ export function writeHostPolicySnapshot(
     fd = undefined;
     chmodSync(tmpPath, 0o600);
     renameSync(tmpPath, snapshotPath);
+    snapshotCache.delete(snapshotPath);
     return snapshotPath;
   } catch (error) {
     if (fd !== undefined) {
@@ -242,6 +257,22 @@ export function writeHostPolicySnapshot(
       // ignore
     }
     throw error;
+  }
+}
+
+/**
+ * Remove a shift's sealed policy snapshot (used when a shift is stopped or
+ * policy_denied so detached workers fail closed on their next policy read).
+ */
+export function removeHostPolicySnapshot(baseStateDir: string, shiftId: string): void {
+  const snapshotPath = hostPolicySnapshotPath(baseStateDir, shiftId);
+  snapshotCache.delete(snapshotPath);
+  try {
+    unlinkSync(snapshotPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw error;
+    }
   }
 }
 
@@ -297,6 +328,37 @@ function validateSnapshotObject(parsed: unknown, path: string): ManagedShiftPoli
   const roots = rawPolicy['allowedWorkdirRoots'];
   if (!Array.isArray(roots) || roots.length === 0 || !roots.every((r) => typeof r === 'string' && isAbsolute(r))) {
     throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid allowedWorkdirRoots`);
+  }
+  if (
+    rawPolicy['allowedCrews'] !== undefined &&
+    (!Array.isArray(rawPolicy['allowedCrews']) ||
+      rawPolicy['allowedCrews'].length === 0 ||
+      !rawPolicy['allowedCrews'].every((c) => typeof c === 'string' && c.trim().length > 0))
+  ) {
+    throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid allowedCrews`);
+  }
+  if (
+    rawPolicy['shiftCrews'] !== undefined &&
+    (!Array.isArray(rawPolicy['shiftCrews']) ||
+      !rawPolicy['shiftCrews'].every((c) => typeof c === 'string' && c.trim().length > 0))
+  ) {
+    throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid shiftCrews`);
+  }
+  if (
+    rawPolicy['maxConcurrentAgents'] !== undefined &&
+    (typeof rawPolicy['maxConcurrentAgents'] !== 'number' ||
+      !Number.isInteger(rawPolicy['maxConcurrentAgents']) ||
+      rawPolicy['maxConcurrentAgents'] < 1)
+  ) {
+    throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid maxConcurrentAgents`);
+  }
+  if (
+    rawPolicy['dispatchCap'] !== undefined &&
+    (typeof rawPolicy['dispatchCap'] !== 'number' ||
+      !Number.isInteger(rawPolicy['dispatchCap']) ||
+      rawPolicy['dispatchCap'] < 1)
+  ) {
+    throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid dispatchCap`);
   }
   const defApprovalMode = rawPolicy['defApprovalMode'];
   if (defApprovalMode !== 'signers' && defApprovalMode !== 'pinned' && defApprovalMode !== 'signers+pinned') {
@@ -374,6 +436,8 @@ function validateSnapshotObject(parsed: unknown, path: string): ManagedShiftPoli
 
   const snapshot = parsed as unknown as ManagedShiftPolicySnapshot;
   Object.freeze(snapshot.policy.allowedWorkdirRoots);
+  if (snapshot.policy.allowedCrews) Object.freeze(snapshot.policy.allowedCrews);
+  if (snapshot.policy.shiftCrews) Object.freeze(snapshot.policy.shiftCrews);
   if (snapshot.policy.allowedCapabilities) Object.freeze(snapshot.policy.allowedCapabilities);
   if (snapshot.policy.allowedHarnesses) Object.freeze(snapshot.policy.allowedHarnesses);
   if (snapshot.policy.pinnedDigests) Object.freeze(snapshot.policy.pinnedDigests);
@@ -388,6 +452,8 @@ function validateSnapshotObject(parsed: unknown, path: string): ManagedShiftPoli
  * Returns `undefined` when the env var is absent/blank (unmanaged legacy mode).
  * Fails closed (throws `HostPolicySnapshotError`) on any unreadable, wrong-mode,
  * wrong-owner, symlinked, malformed, or incompatible snapshot file.
+ *
+ * Uses `openSync(O_NOFOLLOW) + fstatSync(fd)` to eliminate symlink/TOCTOU races.
  */
 export function readHostPolicySnapshot(
   env: Record<string, string | undefined> = process.env,
@@ -403,33 +469,16 @@ export function readHostPolicySnapshot(
   }
   const snapshotPath = resolve(rawPath);
 
+  let rawText: string;
   let stat;
   try {
-    stat = lstatSync(snapshotPath);
+    const opened = readSecureLocalFile(snapshotPath, 'host policy snapshot');
+    rawText = opened.text;
+    stat = opened.stat;
   } catch (error) {
     snapshotCache.delete(snapshotPath);
     const msg = error instanceof Error ? error.message : String(error);
-    throw new HostPolicySnapshotError(`cannot stat host policy snapshot at ${snapshotPath}: ${msg}`);
-  }
-
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    snapshotCache.delete(snapshotPath);
-    throw new HostPolicySnapshotError(`host policy snapshot at ${snapshotPath} must be a regular file`);
-  }
-
-  // Require no group or world permission bits (0600 or stricter).
-  if ((stat.mode & 0o077) !== 0) {
-    snapshotCache.delete(snapshotPath);
-    throw new HostPolicySnapshotError(
-      `host policy snapshot at ${snapshotPath} has unsafe permissions 0${(stat.mode & 0o777).toString(8)} (expected 0600)`,
-    );
-  }
-
-  if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
-    snapshotCache.delete(snapshotPath);
-    throw new HostPolicySnapshotError(
-      `host policy snapshot at ${snapshotPath} is owned by uid ${stat.uid} (expected ${process.getuid()})`,
-    );
+    throw new HostPolicySnapshotError(msg);
   }
 
   const cached = snapshotCache.get(snapshotPath);
@@ -440,15 +489,6 @@ export function readHostPolicySnapshot(
     cached.size === stat.size
   ) {
     return cached.snapshot;
-  }
-
-  let rawText: string;
-  try {
-    rawText = readFileSync(snapshotPath, 'utf8');
-  } catch (error) {
-    snapshotCache.delete(snapshotPath);
-    const msg = error instanceof Error ? error.message : String(error);
-    throw new HostPolicySnapshotError(`cannot read host policy snapshot at ${snapshotPath}: ${msg}`);
   }
 
   let parsed: unknown;

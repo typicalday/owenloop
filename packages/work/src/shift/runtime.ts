@@ -33,6 +33,7 @@ import {
 import { hostRecoveryFactory } from '../exec/instructions.ts';
 import {
   HOST_POLICY_SNAPSHOT_ENV,
+  HOST_SHIFT_CONTROL_TOKEN_ENV,
   readHostPolicySnapshot,
   type ManagedShiftPolicySnapshot,
 } from '../host/snapshot.ts';
@@ -891,7 +892,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
           rosterSyncIntervalMs: DEFAULT_ROSTER_SYNC_MS,
           rosterSyncTimeoutMs: DEFAULT_HUB_ROSTER_SYNC_TIMEOUT_MS,
         }),
-    ...(hostSnapshot !== undefined ? { initialRevision: hostSnapshot.revision } : {}),
+    ...(hostSnapshot !== undefined ? { initialRevision: hostSnapshot.revision, enforceCrews: true } : {}),
     ...(() => {
       const cs = resolveCandidateSelectionConfig(settings.candidateSelection);
       if (cs.policy === 'first-available' || cs.probeIntervalMs <= 0) return {};
@@ -1103,11 +1104,49 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
       ...(hostSnapshot !== undefined
         ? {
             hostManaged: true,
-            onReconfigure: () => {
-              // Fail closed if the host policy snapshot became unreadable or invalid.
+            ...(env[HOST_SHIFT_CONTROL_TOKEN_ENV] !== undefined && env[HOST_SHIFT_CONTROL_TOKEN_ENV].trim() !== ''
+              ? { controlToken: env[HOST_SHIFT_CONTROL_TOKEN_ENV].trim() }
+              : {}),
+            onReconfigure: (req) => {
+              // Fail closed if the host policy snapshot became unreadable or invalid,
+              // or if the reconfigure payload attempts to widen beyond the sealed snapshot.
               const reloaded = readHostPolicySnapshot(env);
               if (reloaded === undefined) {
                 throw new Error('host policy snapshot is no longer configured');
+              }
+              const allowedCrews = reloaded.policy.allowedCrews;
+              if (allowedCrews !== undefined) {
+                for (const crew of req.crews) {
+                  if (!allowedCrews.includes(crew)) {
+                    throw new Error(`crew '${crew}' is not in sealed host allowedCrews`);
+                  }
+                }
+              }
+              const sealedShiftCrews = reloaded.policy.shiftCrews;
+              if (sealedShiftCrews !== undefined) {
+                for (const crew of req.crews) {
+                  if (!sealedShiftCrews.includes(crew)) {
+                    throw new Error(`crew '${crew}' is not in sealed shift crews`);
+                  }
+                }
+              }
+              if (
+                req.maxConcurrentAgents !== undefined &&
+                reloaded.policy.maxConcurrentAgents !== undefined &&
+                req.maxConcurrentAgents > reloaded.policy.maxConcurrentAgents
+              ) {
+                throw new Error(
+                  `maxConcurrentAgents ${req.maxConcurrentAgents} exceeds sealed ceiling ${reloaded.policy.maxConcurrentAgents}`,
+                );
+              }
+              if (
+                req.dispatchCap !== undefined &&
+                reloaded.policy.dispatchCap !== undefined &&
+                req.dispatchCap > reloaded.policy.dispatchCap
+              ) {
+                throw new Error(
+                  `dispatchCap ${req.dispatchCap} exceeds sealed ceiling ${reloaded.policy.dispatchCap}`,
+                );
               }
             },
           }

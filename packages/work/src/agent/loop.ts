@@ -58,6 +58,8 @@
  */
 import { resolve } from 'node:path';
 
+import { effortRank } from '../host/policy.ts';
+import type { ManagedShiftPolicySnapshot } from '../host/snapshot.ts';
 import { isExistingDirectory, isWorkdirAllowed } from './workdir.ts';
 
 import { createApprovalRequester } from './approvals.ts';
@@ -314,6 +316,8 @@ export interface AgentRunLoopOptions {
   noSubmitNudges?: number;
   /** Opt-in machine-local candidate selection policy (defaults to `first-available`). */
   candidateSelection?: CandidateSelectionConfig;
+  /** Optional sealed host policy snapshot (enforces crews, capabilities, and harnesses fail-closed). */
+  hostPolicySnapshot?: ManagedShiftPolicySnapshot;
   /** Read local quota cache for candidate selection; omitted falls back to empty cache. */
   readQuotaCache?: () => QuotaCacheFile;
   /** Map a roster candidate to its adapter quota pool id (default `'default'`). */
@@ -1359,6 +1363,40 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
      *  closures below. This const carries the narrowing across. */
     const step: NormalizedStepSpec = material;
 
+    // ---- HOST POLICY CREW ENFORCEMENT (verdict-02) ----
+    // When running under a managed host policy snapshot, verify the order's
+    // stamped crews intersect host allowedCrews (and shiftCrews when sealed),
+    // and restrict crew roster resolution exclusively to permitted crews so a
+    // compromised Hub cannot dispatch disallowed crews or smuggle foreign rosters.
+    const hostPolicy = opts.hostPolicySnapshot?.policy;
+    let effectiveResolveCrewRosters = opts.resolveCrewRosters;
+    if (hostPolicy !== undefined) {
+      const allowedCrews = hostPolicy.allowedCrews;
+      const shiftCrews = hostPolicy.shiftCrews;
+      if (allowedCrews !== undefined || shiftCrews !== undefined) {
+        const stamped = packet.crews;
+        if (!Array.isArray(stamped) || stamped.length === 0) {
+          opts.err(
+            `owenloop work agent-run: host policy refuses unstamped order ${order} (crews stamp is required on a managed host) — releasing`,
+          );
+          return releaseWith('crew-policy-denied', 'unstamped-order');
+        }
+        const permittedCrews = stamped.filter(
+          (crew) =>
+            (allowedCrews === undefined || allowedCrews.includes(crew)) &&
+            (shiftCrews === undefined || shiftCrews.includes(crew)),
+        );
+        if (permittedCrews.length === 0) {
+          opts.err(
+            `owenloop work agent-run: host policy refuses order ${order}: stamped crews [${stamped.join(', ')}] do not intersect permitted host/shift crews — releasing`,
+          );
+          return releaseWith('crew-policy-denied', 'unresolvable-crew');
+        }
+        effectiveResolveCrewRosters = (crews) =>
+          opts.resolveCrewRosters(crews.filter((c) => permittedCrews.includes(c)));
+      }
+    }
+
     // ---- ROUTING: select a roster candidate before resolving an adapter ----
     const hasRejectionFeedback = packet.owes.some((owed) => (owed.reasons?.length ?? 0) > 0);
     const priorCandidate =
@@ -1374,7 +1412,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
         : null;
     const routing = resolveOrderRouting(
       packet,
-      opts.resolveCrewRosters,
+      effectiveResolveCrewRosters,
       step.harness,
       opts.harnessAvailable,
       opts.candidateSelection !== undefined
@@ -1424,6 +1462,20 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       return releaseWith('unresolvable-capability', 'unresolvable-capability');
     }
 
+    // ---- HOST POLICY CAPABILITY & HARNESS CEILING ENFORCEMENT (verdict-01) ----
+    if (hostPolicy !== undefined) {
+      if (
+        routing.kind === 'unrouted' &&
+        hostPolicy.allowedCapabilities !== undefined &&
+        !hostPolicy.allowedCapabilities.includes('*')
+      ) {
+        opts.err(
+          `owenloop work agent-run: host policy refuses capability-silent (unrouted) order ${order} under restricted allowedCapabilities — releasing`,
+        );
+        return releaseWith('capability-policy-denied', 'unresolvable-capability');
+      }
+    }
+
     const chosenHarnessId = routing.kind === 'resolved' ? routing.harness : undefined;
     const resolution = opts.resolveAdapter(chosenHarnessId, step.harness);
     adapterId = resolution.id;
@@ -1431,6 +1483,35 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       const known = resolution.registered.length > 0 ? resolution.registered.join(', ') : '<none>';
       opts.err(`owenloop work agent-run: no adapter registered for harness '${resolution.id}' (registered: ${known}) — releasing`);
       return releaseWith('no-harness', 'no-harness');
+    }
+    if (hostPolicy?.allowedHarnesses !== undefined) {
+      if (!Object.prototype.hasOwnProperty.call(hostPolicy.allowedHarnesses, resolution.id)) {
+        opts.err(
+          `owenloop work agent-run: host policy refuses harness '${resolution.id}' for ${order} (not in allowedHarnesses) — releasing`,
+        );
+        return releaseWith('incompatible-harness-policy', 'incompatible-harness-policy');
+      }
+      const harnessRule = hostPolicy.allowedHarnesses[resolution.id]!;
+      const finalModel = routing.kind === 'resolved' ? routing.model : step.permissions.model;
+      if (harnessRule.models !== '*') {
+        if (finalModel === undefined || !harnessRule.models.includes(finalModel)) {
+          opts.err(
+            `owenloop work agent-run: host policy refuses model ${JSON.stringify(finalModel ?? null)} on harness '${resolution.id}' for ${order} — releasing`,
+          );
+          return releaseWith('incompatible-harness-policy', 'incompatible-harness-policy');
+        }
+      }
+      const finalEffort = routing.kind === 'resolved' ? routing.effort : step.permissions.effort;
+      if (finalEffort !== undefined) {
+        const effRank = effortRank(finalEffort);
+        const maxRank = effortRank(harnessRule.maxEffort);
+        if (effRank === undefined || maxRank === undefined || effRank > maxRank) {
+          opts.err(
+            `owenloop work agent-run: host policy refuses effort '${finalEffort}' on harness '${resolution.id}' (maxEffort '${harnessRule.maxEffort}') for ${order} — releasing`,
+          );
+          return releaseWith('incompatible-harness-policy', 'incompatible-harness-policy');
+        }
+      }
     }
     adapter = resolution.adapter;
     /** The same object as `adapter`, but narrowed — the module-scope `adapter`
@@ -1493,7 +1574,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     // the selected adapter's exact capability check. In an eligible recovery
     // firing this is a terminal policy failure and must hold, not re-offer.
     const policyIssues = [
-      ...preflightStepPermissions(permissions),
+      ...preflightStepPermissions(permissions, undefined, active.effectivePermissionMode),
       ...active.preflight(permissions),
     ];
 	if (policyIssues.length > 0 && recoveryEnabled) {

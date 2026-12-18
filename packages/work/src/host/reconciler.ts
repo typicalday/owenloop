@@ -13,8 +13,21 @@
  *  - Any running child shift under `h/*` not in the desired set is ended.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 
 import type { Roster } from '../agent/capability-model.ts';
 import type { DesiredShift, ObservedShiftReport } from '../hub/types.ts';
@@ -22,11 +35,13 @@ import { resolveOwenloopBin } from '../owenloop-bin.ts';
 import { requestShift, ShiftClientError, shiftSocketPath } from '../shift/client.ts';
 import { isShiftError, type ShiftStatus } from '../shift/protocol.ts';
 import { hostManagedShiftsRoot, hostShiftDir } from '../shift/state.ts';
-import type { HostPolicy } from './policy.ts';
+import { readSecureLocalFile, type HostPolicy } from './policy.ts';
 import {
   buildHostPolicySnapshot,
   HOST_POLICY_SNAPSHOT_ENV,
+  HOST_SHIFT_CONTROL_TOKEN_ENV,
   readPersistedHostPolicySnapshot,
+  removeHostPolicySnapshot,
   shiftBootInvariantsChanged,
   snapshotsEqual,
   writeHostPolicySnapshot,
@@ -66,6 +81,8 @@ export interface ReconcilerDeps {
   /** Optional reader for the persisted snapshot on disk to detect policy drift across supervisor restarts. */
   readSnapshot?: (shiftId: string) => PersistedSnapshotState;
   writeSnapshot: (snapshot: ManagedShiftPolicySnapshot) => string;
+  /** Optional removal hook invoked when a shift is stopped or policy_denied. */
+  removeSnapshot?: (shiftId: string) => void;
   spawnShift: (params: SpawnManagedShiftParams) => Promise<ShiftStatus>;
   reconfigureShift: (socketPath: string, params: ReconfigureManagedShiftParams) => Promise<ShiftStatus>;
   drainShift: (socketPath: string, revision?: number) => Promise<ShiftStatus>;
@@ -75,6 +92,41 @@ export interface ReconcilerDeps {
 
 function errMsg(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Sanitize local reconciler errors before sending to the Hub via
+ * `POST /api/host/report_state` so local filesystem paths never leak remotely.
+ * Full details remain in local supervisor logs (`deps.err`).
+ */
+export function sanitizeReconcilerErrorForHub(error: unknown): string {
+  const raw = errMsg(error);
+  if (/timed out waiting for child shift/i.test(raw)) {
+    return 'reconcile_failed: child shift startup timed out';
+  }
+  if (/exited before socket ready/i.test(raw)) {
+    return 'reconcile_failed: child shift exited before ready';
+  }
+  if (/failed to spawn child shift/i.test(raw)) {
+    return 'reconcile_failed: child shift spawn error';
+  }
+  if (/reconfigure failed/i.test(raw)) {
+    return 'reconcile_failed: shift reconfigure rejected';
+  }
+  if (/drain failed/i.test(raw)) {
+    return 'reconcile_failed: shift drain rejected';
+  }
+  if (/end failed/i.test(raw)) {
+    return 'reconcile_failed: shift stop rejected';
+  }
+  // Redact any absolute POSIX or Windows path segments as defense in depth.
+  const redacted = raw
+    .replace(/[A-Za-z]:\\[^\s'",;)}\]]+/g, '<redacted-path>')
+    .replace(/(?:^|[\s(:='"`])(\/[^\s'",;)}\]]+)/g, (match, pathPart: string) =>
+      match.replace(pathPart, '<redacted-path>'),
+    );
+  const trimmed = redacted.trim();
+  return trimmed.length > 240 ? `${trimmed.slice(0, 237)}...` : (trimmed || 'reconcile_failed');
 }
 
 function countActiveAgents(status: ShiftStatus): number {
@@ -151,6 +203,11 @@ export async function reconcileDesiredShifts(
               err(`host reconciler: failed to end denied shift '${id}': ${errMsg(error)}`);
             }
           }
+          try {
+            deps.removeSnapshot?.(id);
+          } catch (error) {
+            err(`host reconciler: failed to remove denied shift snapshot '${id}': ${errMsg(error)}`);
+          }
         }
       }
       reports.push({
@@ -177,6 +234,7 @@ export async function reconcileDesiredShifts(
         shiftId: shift.id,
         revision: shift.revision,
         policy: deps.policy,
+        shiftCrews: shift.crews,
         rosterOverrides: shift.rosterOverrides as Roster | undefined,
       });
 
@@ -239,6 +297,7 @@ export async function reconcileDesiredShifts(
               id: shift.id,
               observedState: 'running',
               appliedRevision: status.applied_revision ?? shift.revision,
+              ...(status.shift_id !== undefined ? { shiftId: status.shift_id } : {}),
               activeAgents: countActiveAgents(status),
               inFlight: countInFlight(status),
               updatedAt: new Date(now()).toISOString(),
@@ -261,6 +320,7 @@ export async function reconcileDesiredShifts(
               id: shift.id,
               observedState: 'running',
               appliedRevision: status.applied_revision ?? shift.revision,
+              ...(status.shift_id !== undefined ? { shiftId: status.shift_id } : {}),
               activeAgents: countActiveAgents(status),
               inFlight: countInFlight(status),
               updatedAt: new Date(now()).toISOString(),
@@ -291,33 +351,52 @@ export async function reconcileDesiredShifts(
         } else {
           const nextSnapshot = buildSnapshot();
           const persisted = deps.readSnapshot?.(shift.id);
-          const snapshotDrifted =
+          const bootInvariantsDrifted =
             persisted !== undefined &&
-            (persisted.kind !== 'present' || !snapshotsEqual(persisted.snapshot, nextSnapshot));
-          if (snapshotDrifted) {
-            deps.writeSnapshot(nextSnapshot);
-          }
-          if (obs.status.draining !== true || obs.status.applied_revision !== shift.revision) {
-            const status = await deps.drainShift(obs.socketPath, shift.revision);
+            (persisted.kind !== 'present' || shiftBootInvariantsChanged(persisted.snapshot, nextSnapshot));
+          if (bootInvariantsDrifted) {
+            // Boot invariants (allowedWorkdirRoots, approvedSigners, allowHubAutoFetch)
+            // tightened while draining: end immediately and clear snapshot so no worker
+            // continues under superseded boot trust.
+            await deps.endShift(obs.socketPath);
+            deps.removeSnapshot?.(shift.id);
             reports.push({
               id: shift.id,
-              observedState: 'draining',
-              appliedRevision: status.applied_revision ?? shift.revision,
-              ...(status.shift_id !== undefined ? { shiftId: status.shift_id } : {}),
-              activeAgents: countActiveAgents(status),
-              inFlight: countInFlight(status),
+              observedState: 'stopped',
+              appliedRevision: shift.revision,
+              activeAgents: 0,
+              inFlight: 0,
               updatedAt: new Date(now()).toISOString(),
             });
           } else {
-            reports.push({
-              id: shift.id,
-              observedState: 'draining',
-              appliedRevision: obs.status.applied_revision ?? shift.revision,
-              ...(obs.status.shift_id !== undefined ? { shiftId: obs.status.shift_id } : {}),
-              activeAgents: countActiveAgents(obs.status),
-              inFlight: countInFlight(obs.status),
-              updatedAt,
-            });
+            const snapshotDrifted =
+              persisted !== undefined &&
+              (persisted.kind !== 'present' || !snapshotsEqual(persisted.snapshot, nextSnapshot));
+            if (snapshotDrifted) {
+              deps.writeSnapshot(nextSnapshot);
+            }
+            if (obs.status.draining !== true || obs.status.applied_revision !== shift.revision) {
+              const status = await deps.drainShift(obs.socketPath, shift.revision);
+              reports.push({
+                id: shift.id,
+                observedState: 'draining',
+                appliedRevision: status.applied_revision ?? shift.revision,
+                ...(status.shift_id !== undefined ? { shiftId: status.shift_id } : {}),
+                activeAgents: countActiveAgents(status),
+                inFlight: countInFlight(status),
+                updatedAt: new Date(now()).toISOString(),
+              });
+            } else {
+              reports.push({
+                id: shift.id,
+                observedState: 'draining',
+                appliedRevision: obs.status.applied_revision ?? shift.revision,
+                ...(obs.status.shift_id !== undefined ? { shiftId: obs.status.shift_id } : {}),
+                activeAgents: countActiveAgents(obs.status),
+                inFlight: countInFlight(obs.status),
+                updatedAt,
+              });
+            }
           }
         }
       } else {
@@ -325,6 +404,7 @@ export async function reconcileDesiredShifts(
         if (obs !== undefined) {
           await deps.endShift(obs.socketPath);
         }
+        deps.removeSnapshot?.(shift.id);
         reports.push({
           id: shift.id,
           observedState: 'stopped',
@@ -342,7 +422,7 @@ export async function reconcileDesiredShifts(
         appliedRevision: obs?.status.applied_revision ?? 0,
         activeAgents: obs !== undefined ? countActiveAgents(obs.status) : 0,
         inFlight: obs !== undefined ? countInFlight(obs.status) : 0,
-        error: errMsg(error),
+        error: sanitizeReconcilerErrorForHub(error),
         updatedAt: new Date(now()).toISOString(),
       });
     }
@@ -414,6 +494,64 @@ export interface DefaultReconcilerOptions {
   err?: (line: string) => void;
 }
 
+function hostControlTokenPath(baseStateDir: string, id6: string): string {
+  return join(resolve(baseStateDir), 'h-control', `${id6}.token`);
+}
+
+function writeHostControlToken(baseStateDir: string, id6: string, token: string): void {
+  const tokenPath = hostControlTokenPath(baseStateDir, id6);
+  const dir = dirname(tokenPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const tmpPath = join(dir, `.token.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  let fd: number | undefined;
+  try {
+    fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+    writeFileSync(fd, `${token}\n`, 'utf8');
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, tokenPath);
+  } catch (error) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw error;
+  }
+}
+
+function readHostControlTokenForSocket(baseStateDir: string, socketPath: string): string | undefined {
+  const id6 = dirname(resolve(socketPath)).split(/[/\\]/).pop();
+  if (id6 === undefined || id6 === '') return undefined;
+  const tokenPath = hostControlTokenPath(baseStateDir, id6);
+  try {
+    const token = readSecureLocalFile(tokenPath, 'shift control token').text.trim();
+    return token.length > 0 ? token : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function removeHostControlTokenForSocket(baseStateDir: string, socketPath: string): void {
+  const id6 = dirname(resolve(socketPath)).split(/[/\\]/).pop();
+  if (id6 === undefined || id6 === '') return;
+  try {
+    unlinkSync(hostControlTokenPath(baseStateDir, id6));
+  } catch {
+    // ignore ENOENT
+  }
+}
+
 /** Build production reconciler dependencies backed by real child shifts and Unix sockets. */
 export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): ReconcilerDeps {
   const bin = opts.owenloopBin ?? resolveOwenloopBin();
@@ -431,7 +569,14 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
     writeSnapshot(snapshot) {
       return writeHostPolicySnapshot(opts.baseStateDir, snapshot);
     },
+    removeSnapshot(shiftId) {
+      removeHostPolicySnapshot(opts.baseStateDir, shiftId);
+    },
     async spawnShift(params) {
+      const id6 = deriveHostShiftId6(params.shift.id);
+      const controlToken = randomBytes(32).toString('hex');
+      writeHostControlToken(opts.baseStateDir, id6, controlToken);
+
       const args: string[] = [
         bin,
         'shift',
@@ -439,8 +584,7 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
         ...params.shift.crews,
         '--state-dir',
         params.stateDir,
-        '--name',
-        params.shift.name,
+        `--name=${params.shift.name}`,
         '--origin',
         opts.origin,
         '--as',
@@ -459,6 +603,7 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
       const childEnv: NodeJS.ProcessEnv = {
         ...baseEnv,
         [HOST_POLICY_SNAPSHOT_ENV]: params.snapshotPath,
+        [HOST_SHIFT_CONTROL_TOKEN_ENV]: controlToken,
       };
       // Ensure stateDir exists and launch the managed child shift with cwd = stateDir
       // so relative socket paths (`shift.sock` / `shift.sock.lock`) always stay well
@@ -505,6 +650,7 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
       );
     },
     async reconfigureShift(socketPath, params) {
+      const controlToken = readHostControlTokenForSocket(opts.baseStateDir, socketPath);
       const response = await requestShift(
         socketPath,
         {
@@ -513,6 +659,7 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
           crews: params.crews,
           ...(params.maxConcurrentAgents !== undefined ? { maxConcurrentAgents: params.maxConcurrentAgents } : {}),
           ...(params.dispatchCap !== undefined ? { dispatchCap: params.dispatchCap } : {}),
+          ...(controlToken !== undefined ? { controlToken } : {}),
         },
         { timeoutMs: socketTimeoutMs },
       );
@@ -525,9 +672,14 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
       return response;
     },
     async drainShift(socketPath, revision) {
+      const controlToken = readHostControlTokenForSocket(opts.baseStateDir, socketPath);
       const response = await requestShift(
         socketPath,
-        { op: 'drain', ...(revision !== undefined ? { revision } : {}) },
+        {
+          op: 'drain',
+          ...(revision !== undefined ? { revision } : {}),
+          ...(controlToken !== undefined ? { controlToken } : {}),
+        },
         { timeoutMs: socketTimeoutMs },
       );
       if (isShiftError(response)) {
@@ -539,13 +691,21 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
       return response;
     },
     async endShift(socketPath) {
+      const controlToken = readHostControlTokenForSocket(opts.baseStateDir, socketPath);
       try {
-        const response = await requestShift(socketPath, { op: 'end' }, { timeoutMs: socketTimeoutMs });
+        const response = await requestShift(
+          socketPath,
+          { op: 'end', ...(controlToken !== undefined ? { controlToken } : {}) },
+          { timeoutMs: socketTimeoutMs },
+        );
         if (isShiftError(response)) {
           throw new Error(`end failed: ${response.error}`);
         }
       } catch (error) {
-        if (error instanceof ShiftClientError && error.absent) return;
+        if (error instanceof ShiftClientError && error.absent) {
+          removeHostControlTokenForSocket(opts.baseStateDir, socketPath);
+          return;
+        }
         throw error;
       }
       // Wait briefly for the shutting-down shift daemon to close its socket so
@@ -556,10 +716,12 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
         try {
           await requestShift(socketPath, { op: 'status' }, { timeoutMs: 250 });
         } catch {
+          removeHostControlTokenForSocket(opts.baseStateDir, socketPath);
           return;
         }
         await new Promise<void>((r) => setTimeout(r, 25));
       }
+      removeHostControlTokenForSocket(opts.baseStateDir, socketPath);
     },
   };
 }
