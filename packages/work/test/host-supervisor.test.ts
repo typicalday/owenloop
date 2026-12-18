@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, test } from 'node:test';
 
+import { packageVersion } from '../../../src/package-version.ts';
 import {
   HOST_POLICY_SNAPSHOT_DIR_NAME,
   hostPolicySnapshotPath,
@@ -422,6 +423,8 @@ test('host-e2e: out-of-ceiling directive is reported policy_denied and spawns no
       'policy_denied report_state',
     );
     assert.equal(hub.envelopes.length >= 1, true);
+    assert.equal(hub.envelopes[0]!.cliVersion, packageVersion());
+    assert.notEqual(hub.envelopes[0]!.cliVersion, '0.0.0');
     assert.equal(hub.envelopes[0]!.policy.allowedWorkdirRootsConfigured, true);
     // Ensure workdir paths are NOT leaked in envelope.
     assert.equal(JSON.stringify(hub.envelopes[0]!).includes(workRoot), false);
