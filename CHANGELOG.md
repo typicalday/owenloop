@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.73](https://github.com/typicalday/owenloop/compare/v0.5.72...v0.5.73) (2026-12-18)
+
+
+### Features
+
+* **host:** add standing host supervisor with policy ceiling and pinning ([#472](https://github.com/typicalday/owenloop/issues/472)) ([870e05a](https://github.com/typicalday/owenloop/commit/870e05a05b0b3b2625d539b75be5363353e0ff68))
+
+
+### Bug Fixes
+
+* **dev:** bootstrap node_modules in .dev/checks.sh for isolated checkouts ([#467](https://github.com/typicalday/owenloop/issues/467)) ([50cbf79](https://github.com/typicalday/owenloop/commit/50cbf79bc833a04a85b2368b18ee1ec3fd792d69))
+* **host:** harden standing host security ceilings and audit findings ([#473](https://github.com/typicalday/owenloop/issues/473)) ([91e8e06](https://github.com/typicalday/owenloop/commit/91e8e06fff9655c80646141660ed7f6b8014e93a))
+
 ## [0.5.72](https://github.com/typicalday/owenloop/compare/v0.5.71...v0.5.72) (2026-12-17)
 
 
