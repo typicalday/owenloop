@@ -24,10 +24,19 @@
  *    `Invalid params: Invalid session ID`).
  */
 import { isNeutralPermissionMode } from './contract.ts';
-import type { HarnessSessionRef, NeutralPermissionModeMap, StepPermissions } from './contract.ts';
+import type {
+  HarnessSessionRef,
+  NeutralPermissionMode,
+  NeutralPermissionModeMap,
+  StepPermissions,
+} from './contract.ts';
 import { register } from './registry.ts';
 import { JsonRpcError } from './jsonrpc-stdio.ts';
-import { createAcpAdapter, type AcpGatePolicy } from './acp-transport.ts';
+import {
+  createAcpAdapter,
+  enforceAcpGatePolicyCeiling,
+  type AcpGatePolicy,
+} from './acp-transport.ts';
 
 export const HARNESS_ID = 'opencode';
 
@@ -52,6 +61,20 @@ export function isOpenCodeResumeMiss(err: unknown): boolean {
   );
 }
 
+export function opencodeEffectivePermissionMode(
+  permissions: StepPermissions,
+): NeutralPermissionMode | undefined {
+  const mode = permissions.permissionMode;
+  if (mode === undefined) {
+    // OpenCode cannot enforce human-gate (`ask`); its narrowest runtime gate is
+    // `auto-safe` (`classifier`), so under an `ask` ceiling preflight fails closed.
+    return 'auto-safe';
+  }
+  if (isNeutralPermissionMode(mode)) return mode;
+  if (mode === 'build' || mode === 'plan') return 'auto-safe';
+  return undefined;
+}
+
 function resolveSessionMode(permissions: StepPermissions): string | undefined {
   const mode = permissions.permissionMode;
   if (mode === undefined) return 'build';
@@ -61,8 +84,8 @@ function resolveSessionMode(permissions: StepPermissions): string | undefined {
 
 function resolveGatePolicy(permissions: StepPermissions): AcpGatePolicy {
   const mode = permissions.permissionMode;
-  if (mode === 'full-access') return 'allow-all';
-  return 'classifier';
+  const raw: AcpGatePolicy = mode === 'full-access' ? 'allow-all' : 'classifier';
+  return enforceAcpGatePolicyCeiling(raw, permissions.permissionModeCeiling);
 }
 
 /**
@@ -74,6 +97,7 @@ export function buildOpenCodeEnv(
   permissions: StepPermissions,
 ): Record<string, string | undefined> {
   const policy = resolveGatePolicy(permissions);
+  const ceiling = permissions.permissionModeCeiling;
   let baseConfig: Record<string, unknown> = {};
   const existing = filteredBaseEnv['OPENCODE_CONFIG_CONTENT'];
   if (typeof existing === 'string' && existing.trim() !== '') {
@@ -86,7 +110,8 @@ export function buildOpenCodeEnv(
       // Malformed inherited override is replaced rather than crashing spawn.
     }
   }
-  const permission = policy === 'allow-all' ? { '*': 'allow' } : { '*': 'ask' };
+  const allowAllPermitted = policy === 'allow-all' && (ceiling === undefined || ceiling === 'full-access');
+  const permission = allowAllPermitted ? { '*': 'allow' } : { '*': 'ask' };
   return {
     ...filteredBaseEnv,
     OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...baseConfig, permission }),
@@ -108,6 +133,7 @@ export const opencodeAdapter = createAcpAdapter({
   },
   resolveSessionMode,
   resolveGatePolicy,
+  effectivePermissionMode: opencodeEffectivePermissionMode,
   isResumeMiss: isOpenCodeResumeMiss,
   resumeCommand(ref: HarnessSessionRef): { command: string; args: string[] } {
     return { command: resolveOpenCodeBin(), args: ['--session', ref.token] };

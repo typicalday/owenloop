@@ -523,3 +523,148 @@ test('file acknowledgement uses sent bytes even if the caller changes its buffer
     assert.equal((await c.putFileArtifact({ workflow: 'wf1', bytes, contentType: 'application/octet-stream' })).hash, hash);
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });
+
+test('hub client: api/host envelope desired_shifts and report_state wire shapes', async () => {
+  const captured: Captured[] = [];
+  const envelopeReq = {
+    hostname: 'mac-studio',
+    platform: 'darwin',
+    cliVersion: '0.5.72',
+    policy: {
+      remoteControl: true,
+      allowedCrews: ['crew-a'],
+      installedHarnesses: ['harness-one'],
+      allowCommandLane: false as const,
+      defPolicy: 'enforce' as const,
+      artifactPolicy: 'enforce' as const,
+      permissionModeCeiling: 'auto-safe' as const,
+      allowedWorkdirRootsConfigured: true,
+      defApprovalMode: 'pinned' as const,
+      approvedSignerKeyIds: [],
+      pinnedDefDigests: ['a'.repeat(64)],
+      allowHubAutoFetch: false,
+    },
+  };
+
+  // POST /api/host/envelope
+  const cEnv = client(fakeFetch(captured, { body: { ok: true, hostId: 'host_1', extra: 'ignored' } }));
+  const envRes = await cEnv.postHostEnvelope!(envelopeReq);
+  assert.equal(envRes.ok, true);
+  assert.equal(envRes.hostId, 'host_1');
+  assert.equal(captured[0]!.method, 'POST');
+  assert.equal(captured[0]!.url, 'https://hub.example/api/host/envelope');
+  assert.equal(captured[0]!.headers['authorization'], 'Bearer tok-123');
+  assert.equal(captured[0]!.headers['content-type'], 'application/json');
+  assert.deepEqual(captured[0]!.body, {
+    ...envelopeReq,
+    policy: {
+      ...envelopeReq.policy,
+      allowedCapabilities: [],
+      allowedHarnesses: {},
+      maxConcurrentAgents: 4,
+      dispatchCap: 4,
+    },
+  });
+
+  // GET /api/host/desired_shifts
+  const desiredPayload = {
+    ok: true,
+    agentId: 'agent_1',
+    revision: 7,
+    shifts: [
+      {
+        id: 'shift-1',
+        name: 'primary',
+        desiredState: 'running',
+        crews: ['crew-a'],
+        rosterOverrides: {},
+        presetId: null,
+        maxConcurrentAgents: 2,
+        dispatchCap: 4,
+        revision: 7,
+        updatedBy: 'op-1',
+        updatedAt: '2026-12-17T00:00:00Z',
+      },
+    ],
+  };
+  const cDesired = client(fakeFetch(captured, { body: desiredPayload }));
+  const desiredRes = await cDesired.getDesiredShifts!();
+  assert.equal(desiredRes.ok, true);
+  assert.equal(desiredRes.agentId, 'agent_1');
+  assert.equal(desiredRes.revision, 7);
+  assert.equal(desiredRes.shifts.length, 1);
+  assert.equal(captured[1]!.method, 'GET');
+  assert.equal(captured[1]!.url, 'https://hub.example/api/host/desired_shifts');
+  assert.equal(captured[1]!.headers['authorization'], 'Bearer tok-123');
+
+  // POST /api/host/report_state
+  const reportReq = {
+    shifts: [
+      {
+        id: 'shift-1',
+        observedState: 'policy_denied' as const,
+        appliedRevision: 7,
+        activeAgents: 0,
+        inFlight: 0,
+        violations: [{ dimension: 'crew', detail: "crew 'bad' denied" }],
+        updatedAt: '2026-12-17T00:00:01Z',
+      },
+    ],
+  };
+  const cReport = client(fakeFetch(captured, { body: { ok: true, serverTime: 12345 } }));
+  const reportRes = await cReport.reportHostState!(reportReq);
+  assert.equal(reportRes.ok, true);
+  assert.equal(captured[2]!.method, 'POST');
+  assert.equal(captured[2]!.url, 'https://hub.example/api/host/report_state');
+  assert.equal(captured[2]!.headers['authorization'], 'Bearer tok-123');
+  assert.deepEqual(captured[2]!.body, {
+    shifts: [
+      {
+        id: 'shift-1',
+        observedState: 'policy_denied',
+        appliedRevision: 7,
+        shiftId: null,
+        reason: "crew: crew 'bad' denied",
+        blockedDefDigests: [],
+        updatedAt: Date.parse('2026-12-17T00:00:01Z'),
+      },
+    ],
+  });
+
+  // Malformed response rejections (non-object, ok !== true, missing desired_shifts fields)
+  const badEnvelope = client(fakeFetch(captured, { body: { ok: false } }));
+  await assert.rejects(badEnvelope.postHostEnvelope!(envelopeReq), (err: unknown) => {
+    assert.ok(err instanceof HubError);
+    assert.equal(err.code, 'malformed_response');
+    return true;
+  });
+
+  const badDesired = client(fakeFetch(captured, { body: { ok: true, agentId: 'agent_1', revision: 1 } }));
+  await assert.rejects(badDesired.getDesiredShifts!(), (err: unknown) => {
+    assert.ok(err instanceof HubError);
+    assert.equal(err.code, 'malformed_response');
+    return true;
+  });
+
+  const badReport = client(fakeFetch(captured, { body: [] }));
+  await assert.rejects(badReport.reportHostState!(reportReq), (err: unknown) => {
+    assert.ok(err instanceof HubError);
+    assert.equal(err.code, 'malformed_response');
+    return true;
+  });
+
+  // HTTP 429 surfaced with Retry-After ms
+  const rateLimited = client(
+    fakeFetch(captured, {
+      status: 429,
+      body: { error: 'rate_limited', message: 'slow down' },
+      headers: { 'retry-after': '12' },
+    }),
+  );
+  await assert.rejects(rateLimited.getDesiredShifts!(), (err: unknown) => {
+    assert.ok(err instanceof HubError);
+    assert.equal(err.status, 429);
+    assert.equal(err.retryAfterMs, 12_000);
+    return true;
+  });
+});

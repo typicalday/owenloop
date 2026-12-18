@@ -61,9 +61,14 @@ import { createHoldMcp, HOLD_MCP_TOOL_NAMES, type HoldMcpToolName } from '../hol
 import { createTrustedInputV2Admission } from '../hosted/trusted-input-admission.ts';
 import { createTrustedReferenceV2Reader, type TrustedReferenceV2Reader } from '../hosted/trusted-reference-v2.ts';
 import { createNativeReviewerFeedback } from '../hosted/reviewer-feedback.ts';
-import { createHubBundleRecoveryHandler } from '../bundle/pull.ts';
 import { createConsumedVerifier } from '../consumed-verifier.ts';
-import { createDefaultStoreInstructionResolver, type InstructionResolver } from '../exec/instructions.ts';
+import {
+  createDefaultStoreInstructionResolver,
+  hostRecoveryFactory,
+  type InstructionResolver,
+} from '../exec/instructions.ts';
+import { isWorkdirWithinAllowedRoots } from '../host/policy.ts';
+import { readHostPolicySnapshot, type ManagedShiftPolicySnapshot } from '../host/snapshot.ts';
 import { validModelOrderFields } from '../order-definition-binding.ts';
 import { parseWorkdirFrom } from '../../../../src/paths.ts';
 import { createMcpServer, pumpStdin, type LineStream } from '../mcp/server.ts';
@@ -294,6 +299,8 @@ export interface RunDeps {
   err?: (line: string) => void;
   /** Environment used for settings and local trust-root resolution. */
   env?: Record<string, string | undefined>;
+  /** Working directory override for tests (default `process.cwd()`). */
+  cwd?: string;
   /** Injected local resolver for model-field binding tests. */
   modelInstructionResolver?: InstructionResolver;
   /** Hermetic read seam; production uses the independent HTTPS reader. */
@@ -336,6 +343,14 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   }
 
   const env = deps.env ?? process.env;
+  let hostSnapshot: ManagedShiftPolicySnapshot | undefined;
+  try {
+    hostSnapshot = readHostPolicySnapshot(env);
+  } catch (e) {
+    err(`owenloop work hold: host policy snapshot invalid: ${errMsg(e)}`);
+    return 1;
+  }
+
   let settings;
   try {
     settings = loadSettings(env);
@@ -392,32 +407,41 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   // human-launched `hold --mcp` is the holder of record and releases; the
   // `agent-run` child is not and does not.
   if (parsed.mcp) {
+    const workdir = deps.cwd ?? process.cwd();
+    if (
+      hostSnapshot !== undefined &&
+      !isWorkdirWithinAllowedRoots(workdir, hostSnapshot.policy.allowedWorkdirRoots)
+    ) {
+      err(`owenloop work hold: workdir '${workdir}' is outside host allowedWorkdirRoots`);
+      return 1;
+    }
     let modelResolver = deps.modelInstructionResolver;
-    const instructionCwd = parsed.neverRelease ? env['OWENLOOP_INSTRUCTION_CWD'] ?? process.cwd() : process.cwd();
+    const instructionCwd = parsed.neverRelease ? env['OWENLOOP_INSTRUCTION_CWD'] ?? workdir : workdir;
     const home = [env.HOME, env.USERPROFILE].find((value) => value !== undefined && value.trim() !== '');
     const getModelResolver = (): InstructionResolver => {
+      const recoveryHandler = deps.hub === undefined && home !== undefined
+        ? hostRecoveryFactory(hostSnapshot, {
+            origin,
+            token,
+            home,
+            projectRoot: join(instructionCwd, 'workflows'),
+            env,
+            warn: (line) => err(`owenloop work hold: ${line}`),
+          })
+        : undefined;
       modelResolver ??= createDefaultStoreInstructionResolver({
         cwd: instructionCwd,
         env,
         warn: (line) => err(`owenloop work hold: ${line}`),
-        ...(deps.hub === undefined && home !== undefined
-          ? {
-              onMissing: createHubBundleRecoveryHandler({
-                origin,
-                token,
-                home,
-                projectRoot: join(instructionCwd, 'workflows'),
-                env,
-                warn: (line) => err(`owenloop work hold: ${line}`),
-              }),
-            }
-          : {}),
+        ...(hostSnapshot !== undefined ? { hostPolicySnapshot: hostSnapshot } : {}),
+        ...(recoveryHandler !== undefined ? { onMissing: recoveryHandler } : {}),
       });
       return modelResolver;
     };
     const consumedVerifier = createConsumedVerifier({
       env,
       now: () => Date.now(),
+      ...(hostSnapshot !== undefined ? { hostPolicySnapshot: hostSnapshot } : {}),
     });
     const reviewerFeedback = nonEmpty(env['OWENLOOP_REVIEWER_WITNESS_SOCKET']) !== undefined
       ? createNativeReviewerFeedback({
@@ -460,7 +484,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
       hub,
       workflow: target.workflow,
       run: target.run,
-      workdir: process.cwd(),
+      workdir,
       ...(parsed.mcpTools !== undefined ? { tools: parsed.mcpTools } : {}),
       origin,
       env,

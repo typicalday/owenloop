@@ -70,6 +70,10 @@ export interface ShiftDaemonOptions {
    * `event-queue-overflow` that is load-bearing: the queue is what overflowed.
    */
   onSynthesized?: (event: ShiftEvent) => void;
+  /** When true, this shift is managed by a host supervisor and rejects direct crew mutations. */
+  hostManaged?: boolean;
+  /** Optional hook invoked before applying a `reconfigure` request (e.g. re-reading sealed host snapshot). */
+  onReconfigure?: (req: Extract<ShiftRequest, { op: 'reconfigure' }>) => Promise<void> | void;
 }
 
 export interface ShiftDaemon {
@@ -302,6 +306,16 @@ function validateRequest(value: unknown): ShiftRequest | ShiftError {
   const obj = value as Record<string, unknown>;
   const op = obj['op'];
   if (op === 'status' || op === 'end') return { op };
+  if (op === 'drain') {
+    const revision = obj['revision'];
+    if (
+      revision !== undefined &&
+      (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 0)
+    ) {
+      return errorResponse('drain revision must be a non-negative integer');
+    }
+    return { op: 'drain', ...(revision !== undefined ? { revision } : {}) };
+  }
   if (op === 'next') {
     const wait = obj['wait_ms'];
     if (typeof wait !== 'number' || !Number.isFinite(wait) || wait < 0) {
@@ -339,6 +353,46 @@ function validateRequest(value: unknown): ShiftRequest | ShiftError {
       if (!deduped.includes(trimmed)) deduped.push(trimmed);
     }
     return { op, crews: deduped };
+  }
+  if (op === 'reconfigure') {
+    const revision = obj['revision'];
+    if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 0) {
+      return errorResponse('reconfigure revision must be a non-negative integer');
+    }
+    const crews = obj['crews'];
+    if (
+      !Array.isArray(crews) ||
+      crews.length === 0 ||
+      !crews.every((crew) => typeof crew === 'string' && crew.trim() !== '' && crew.trim().length <= 200)
+    ) {
+      return errorResponse('reconfigure crews must be a non-empty array of non-empty crew names');
+    }
+    const deduped: string[] = [];
+    for (const raw of crews) {
+      const trimmed = (raw as string).trim();
+      if (!deduped.includes(trimmed)) deduped.push(trimmed);
+    }
+    const maxConcurrentAgents = obj['maxConcurrentAgents'];
+    if (
+      maxConcurrentAgents !== undefined &&
+      (typeof maxConcurrentAgents !== 'number' || !Number.isInteger(maxConcurrentAgents) || maxConcurrentAgents < 1)
+    ) {
+      return errorResponse('reconfigure maxConcurrentAgents must be a positive integer');
+    }
+    const dispatchCap = obj['dispatchCap'];
+    if (
+      dispatchCap !== undefined &&
+      (typeof dispatchCap !== 'number' || !Number.isInteger(dispatchCap) || dispatchCap < 1)
+    ) {
+      return errorResponse('reconfigure dispatchCap must be a positive integer');
+    }
+    return {
+      op: 'reconfigure',
+      revision,
+      crews: deduped,
+      ...(maxConcurrentAgents !== undefined ? { maxConcurrentAgents } : {}),
+      ...(dispatchCap !== undefined ? { dispatchCap } : {}),
+    };
   }
   return errorResponse(typeof op === 'string' ? `unknown operation '${op}'` : 'request requires an operation');
 }
@@ -393,6 +447,9 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
     const snapshot = opts.loop.getStatusSnapshot?.();
     const braked = opts.loop.getBrakedSteps?.();
     const brakedField = braked !== undefined && braked.length > 0 ? { braked_steps: braked } : {};
+    const drainingField = opts.loop.isDraining?.() === true ? { draining: true as const } : {};
+    const appliedRevision = opts.loop.getAppliedRevision?.();
+    const revisionField = appliedRevision !== undefined ? { applied_revision: appliedRevision } : {};
     if (snapshot !== undefined) {
       return {
         name: shift.name,
@@ -410,6 +467,8 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
         cycles_completed: opts.loop.getCyclesCompleted(),
         in_flight: snapshot.inFlight,
         ...brakedField,
+        ...drainingField,
+        ...revisionField,
       };
     }
     const inFlight = opts.loop.getInFlight?.();
@@ -427,6 +486,8 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       cycles_completed: opts.loop.getCyclesCompleted(),
       ...(inFlight !== undefined ? { in_flight: inFlight } : {}),
       ...brakedField,
+      ...drainingField,
+      ...revisionField,
     };
   };
 
@@ -684,6 +745,18 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       respond(socket, errorResponse('shift daemon is ending'));
       return;
     }
+    if (
+      opts.hostManaged === true &&
+      (parsed.op === 'clock_in' || parsed.op === 'add_crews' || parsed.op === 'remove_crews')
+    ) {
+      respond(
+        socket,
+        errorResponse(
+          `cannot run '${parsed.op}' on a host-managed shift: crew scope is controlled via 'reconfigure'`,
+        ),
+      );
+      return;
+    }
     if (parsed.op === 'clock_in') {
       const result = await runSerializedScopeMutation(async (): Promise<ShiftResponse> => {
         if (shutdownStarted) return errorResponse('shift daemon is ending');
@@ -745,6 +818,36 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
           opts.loop.setShift({ serveCrews: remaining });
           await opts.loop.settleScopeChange?.();
         }
+        return status();
+      });
+      respond(socket, result);
+      return;
+    }
+    if (parsed.op === 'reconfigure') {
+      const result = await runSerializedScopeMutation(async (): Promise<ShiftResponse> => {
+        if (shutdownStarted) return errorResponse('shift daemon is ending');
+        try {
+          await opts.onReconfigure?.(parsed);
+        } catch (error) {
+          return errorResponse(`reconfigure rejected: ${errMsg(error)}`);
+        }
+        opts.loop.reconfigure?.({
+          revision: parsed.revision,
+          crews: parsed.crews,
+          ...(parsed.maxConcurrentAgents !== undefined ? { maxConcurrentAgents: parsed.maxConcurrentAgents } : {}),
+          ...(parsed.dispatchCap !== undefined ? { dispatchCap: parsed.dispatchCap } : {}),
+        });
+        await opts.loop.settleScopeChange?.();
+        return status();
+      });
+      respond(socket, result);
+      return;
+    }
+    if (parsed.op === 'drain') {
+      const result = await runSerializedScopeMutation(async (): Promise<ShiftResponse> => {
+        if (shutdownStarted) return errorResponse('shift daemon is ending');
+        opts.loop.drain?.(parsed.revision);
+        await opts.loop.settleScopeChange?.();
         return status();
       });
       respond(socket, result);

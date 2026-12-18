@@ -39,10 +39,15 @@ import { resolveBearer } from '../credentials/resolve.ts';
 import { resolveAllowedWorkdirRoots } from '../agent/workdir.ts';
 import { loadSettings } from '../settings/settings.ts';
 import { createExecLoop, type ExecOutcome } from '../exec/loop.ts';
-import { createDefaultStoreInstructionResolver, type InstructionResolver } from '../exec/instructions.ts';
-import { createHubBundleRecoveryHandler } from '../bundle/pull.ts';
+import {
+  createDefaultStoreInstructionResolver,
+  hostRecoveryFactory,
+  type InstructionResolver,
+} from '../exec/instructions.ts';
 import { createDefaultRunner, type CommandRunner } from '../exec/runner.ts';
 import { createConsumedVerifier, type ConsumedVerifier } from '../consumed-verifier.ts';
+import { isWorkdirWithinAllowedRoots } from '../host/policy.ts';
+import { readHostPolicySnapshot, type ManagedShiftPolicySnapshot } from '../host/snapshot.ts';
 import { resolveShiftId, resolveTarget } from './hold.ts';
 import type { ContactHolder } from '../hub/types.ts';
 import { installSignalHandlers, type SignalHost } from './signals.ts';
@@ -205,6 +210,18 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   }
 
   const env = deps.env ?? process.env;
+  let hostSnapshot: ManagedShiftPolicySnapshot | undefined;
+  try {
+    hostSnapshot = readHostPolicySnapshot(env);
+  } catch (e) {
+    err(`owenloop work exec: host policy snapshot invalid: ${errMsg(e)}`);
+    return 1;
+  }
+  if (hostSnapshot !== undefined && hostSnapshot.policy.allowCommandLane === false) {
+    err('owenloop work exec: command lane is disabled by host policy (allowCommandLane=false)');
+    return 1;
+  }
+
   let settings;
   try {
     settings = loadSettings(env);
@@ -216,6 +233,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   const consumedVerifier = deps.consumedVerifier ?? createConsumedVerifier({
     env,
     now: () => Date.now(),
+    ...(hostSnapshot !== undefined ? { hostPolicySnapshot: hostSnapshot } : {}),
   });
 
   const origin = parsed.origin ?? settings.hubOrigin;
@@ -225,12 +243,18 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
   }
 
   const cwd = deps.cwd ?? process.cwd();
+  if (hostSnapshot !== undefined && !isWorkdirWithinAllowedRoots(cwd, hostSnapshot.policy.allowedWorkdirRoots)) {
+    err(`owenloop work exec: workdir '${cwd}' is outside host allowedWorkdirRoots`);
+    return 1;
+  }
   // Machine policy, resolved from the SAME two sources the shift resolves it
   // from: `OWENLOOP_ALLOWED_WORKDIR_ROOTS` (which `owenloop shift start` exports
   // when the operator passed `--work-root`) then the settings file. An
   // independently launched `owenloop work exec` therefore honours the settings
   // file on its own, with no shift involved.
-  const allowedWorkdirRoots = resolveAllowedWorkdirRoots(env, settings.allowedWorkdirRoots, cwd);
+  const allowedWorkdirRoots = hostSnapshot !== undefined
+    ? [...hostSnapshot.policy.allowedWorkdirRoots]
+    : resolveAllowedWorkdirRoots(env, settings.allowedWorkdirRoots, cwd);
   const envAccount = env['OWENLOOP_ACCOUNT']?.trim();
   const settingsAccount = settings.defaultAccount?.trim();
   const account = (envAccount ? envAccount : undefined) ?? (settingsAccount ? settingsAccount : undefined) ?? 'default';
@@ -248,18 +272,20 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
 	(value) => value !== undefined && value.trim() !== '',
       );
       if (home === undefined) throw new Error('cannot locate the global workflow store: set HOME or USERPROFILE');
+      const recoveryHandler = hostRecoveryFactory(hostSnapshot, {
+	origin,
+	token,
+	home,
+	projectRoot: join(cwd, 'workflows'),
+	env,
+	warn: (line) => err(`owenloop work exec: ${line}`),
+      });
       instructions = createDefaultStoreInstructionResolver({
 	cwd,
 	env,
 	consumedVerifier,
-	onMissing: createHubBundleRecoveryHandler({
-	  origin,
-	  token,
-	  home,
-	  projectRoot: join(cwd, 'workflows'),
-	  env,
-	  warn: (line) => err(`owenloop work exec: ${line}`),
-	}),
+	...(hostSnapshot !== undefined ? { hostPolicySnapshot: hostSnapshot } : {}),
+	...(recoveryHandler !== undefined ? { onMissing: recoveryHandler } : {}),
       });
     } catch (e) {
       err(`owenloop work exec: instruction store unavailable: ${errMsg(e)}`);

@@ -10,7 +10,7 @@ import '../harnesses.ts';
 import { randomUUID } from 'node:crypto';
 import { readdirSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -30,7 +30,12 @@ import {
   DEFAULT_HUB_CALL_TIMEOUT_MS,
   type ShiftLoop,
 } from './loop.ts';
-import { createHubBundleRecoveryHandler } from '../bundle/pull.ts';
+import { hostRecoveryFactory } from '../exec/instructions.ts';
+import {
+  HOST_POLICY_SNAPSHOT_ENV,
+  readHostPolicySnapshot,
+  type ManagedShiftPolicySnapshot,
+} from '../host/snapshot.ts';
 import { createShiftLogSink } from './logsink.ts';
 import { prepareShiftLogDir, shiftLogFile, sweepShiftLogs, unregisterShiftLogOwner } from './logretention.ts';
 import { stampShiftEvent, type ShiftEvent, type ShiftEventBody } from './protocol.ts';
@@ -38,6 +43,7 @@ import { createDefaultSpawner, type Spawner, type WorkerExit, type WorkerFailure
 import {
   cleanupEmptyManagedStateDir,
   ensureStateDir,
+  HOST_MANAGED_SHIFTS_DIR_NAME,
   listManagedStateDirs,
   managedShiftsRoot,
   managedShiftStateDir,
@@ -410,6 +416,52 @@ export function assertShiftDaemonPlatform(platform: NodeJS.Platform = process.pl
  * credential/settings/cache/spawner resolution so the two entry points cannot
  * drift.
  */
+/**
+ * Derive supervised-shift invariants from a host policy snapshot (when present).
+ * Pure helper exported for unit testing alongside `runShiftRuntime`.
+ */
+export function resolveHostSupervisedInvariants(args: {
+  snapshot: ManagedShiftPolicySnapshot | undefined;
+  stateDir: string;
+  baseStateDir: string;
+  requestedExecReserve: number;
+  requestedAllowedWorkdirRoots: string[];
+  requestedServeCommands?: boolean;
+}): {
+  hostManaged: boolean;
+  siblingBaseStateDir: string;
+  execReserve: number;
+  serveCommands: boolean;
+  allowedWorkdirRoots: string[];
+  skipOrgTrustSync: boolean;
+  disableRosterCacheWrites: boolean;
+} {
+  const { snapshot, stateDir, baseStateDir } = args;
+  if (snapshot === undefined) {
+    return {
+      hostManaged: false,
+      siblingBaseStateDir: baseStateDir,
+      execReserve: args.requestedExecReserve,
+      serveCommands: args.requestedServeCommands ?? false,
+      allowedWorkdirRoots: args.requestedAllowedWorkdirRoots,
+      skipOrgTrustSync: false,
+      disableRosterCacheWrites: false,
+    };
+  }
+  const parent = dirname(resolve(stateDir));
+  const siblingBaseStateDir =
+    basename(parent) === HOST_MANAGED_SHIFTS_DIR_NAME ? dirname(parent) : baseStateDir;
+  return {
+    hostManaged: true,
+    siblingBaseStateDir,
+    execReserve: snapshot.policy.allowCommandLane === false ? 0 : args.requestedExecReserve,
+    serveCommands: snapshot.policy.allowCommandLane === false ? false : (args.requestedServeCommands ?? false),
+    allowedWorkdirRoots: [...snapshot.policy.allowedWorkdirRoots],
+    skipOrgTrustSync: true,
+    disableRosterCacheWrites: true,
+  };
+}
+
 export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeOptions = {}): Promise<number> {
   const daemonMode = options.daemon === true;
   const roleLabel = options.role === 'shift' ? 'owenloop shift' : 'owenloop work shift';
@@ -422,6 +474,14 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     }
   }
   const env = process.env;
+  let hostSnapshot: ManagedShiftPolicySnapshot | undefined;
+  try {
+    hostSnapshot = readHostPolicySnapshot(env);
+  } catch (err) {
+    process.stderr.write(`${roleLabel}: invalid host policy snapshot: ${errMsg(err)}\n`);
+    return 1;
+  }
+
   let settings;
   try {
     settings = loadSettings(env);
@@ -583,29 +643,26 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
 
   const cap = resolveCap(parsed.cap, settings.dispatchCap);
   const maxConcurrentAgents = resolveMaxConcurrentAgents(parsed.maxAgents, settings.maxConcurrentAgents);
-  const execReserve = resolveExecReserve(parsed.execReserve, settings.execReserve);
+  const requestedExecReserve = resolveExecReserve(parsed.execReserve, settings.execReserve);
   const localQueueHoldMs = resolveLocalQueueHoldMs(parsed.localQueueHoldMs, settings.localQueueHoldMs);
   const diskFloorBytes = resolveDiskFloorBytes(parsed.diskFloorBytes, settings.diskFloorBytes);
   const workRoot = resolveWorkRoot(env, settings.workRoot, cacheDir);
   const workRepo = resolveWorkRepo(env, settings.workRepo);
-  /**
-   * The operator's filesystem boundary, resolved once here so the loop receives
-   * an already-absolute list and does no precedence work of its own.
-   *
-   * Precedence is `--work-root` (repeatable) > `OWENLOOP_ALLOWED_WORKDIR_ROOTS`
-   * > `settings.allowedWorkdirRoots` > none. Each rung REPLACES the one below
-   * rather than adding to it: a narrowing control that could only ever widen
-   * would not be a safety control at all.
-   *
-   * Relative entries resolve against THIS process's cwd, which is where the
-   * operator typed the flag. `settings.allowedWorkdirRoots` cannot be relative
-   * — `validateSettings` rejects that at load, because a stored boundary that
-   * moves with the launch directory is the exact failure this key removes.
-   */
-  const allowedWorkdirRoots =
+  const requestedAllowedWorkdirRoots =
     parsed.workRoots !== undefined && parsed.workRoots.length > 0
       ? parsed.workRoots.map((entry) => resolve(process.cwd(), entry))
       : resolveAllowedWorkdirRoots(env, settings.allowedWorkdirRoots, process.cwd());
+  const supervised = resolveHostSupervisedInvariants({
+    snapshot: hostSnapshot,
+    stateDir,
+    baseStateDir,
+    requestedExecReserve,
+    requestedAllowedWorkdirRoots,
+    requestedServeCommands: parsed.serveCommands,
+  });
+  const execReserve = supervised.execReserve;
+  const allowedWorkdirRoots = supervised.allowedWorkdirRoots;
+  const siblingBaseStateDir = supervised.siblingBaseStateDir;
   const witnessSocket = (env['OWENLOOP_REVIEWER_WITNESS_SOCKET'] ?? '').trim() !== '';
   const hub = createHubClient({
     origin,
@@ -619,20 +676,23 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
   // Legacy orders and modern agent orders do not need Shift-side instruction
   // lookup. Keep serving those lanes without a home directory; a modern command
   // order still fails closed because its exact digest cannot be resolved.
+  const shiftRecoveryHandler = home === undefined
+    ? undefined
+    : hostRecoveryFactory(hostSnapshot, {
+        origin,
+        token,
+        home,
+        projectRoot: join(process.cwd(), 'workflows'),
+        env,
+        warn: (line) => process.stderr.write(`${roleLabel}: ${line}\n`),
+      });
   const instructionSource = home === undefined
     ? undefined
     : createStoreInstructionSource({
 	projectRoot: join(process.cwd(), 'workflows'),
 	globalRoot: globalStoreRoot(home),
 	verifier: createBundleIngestor(),
-	onMissing: createHubBundleRecoveryHandler({
-	  origin,
-	  token,
-	  home,
-	  projectRoot: join(process.cwd(), 'workflows'),
-	  env,
-	  warn: (line) => process.stderr.write(`${roleLabel}: ${line}\n`),
-	}),
+	...(shiftRecoveryHandler !== undefined ? { onMissing: shiftRecoveryHandler } : {}),
       });
   const resolveOrderStep = async (order: { defDigest?: string; step: string }) => {
     if (
@@ -699,6 +759,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
   };
 
   const syncHubTrustIfConfigured = async (signal?: AbortSignal): Promise<void> => {
+    if (supervised.skipOrgTrustSync) return;
     if (hub.listEnrollments === undefined) return;
     let root;
     try {
@@ -743,13 +804,17 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
   // durable error is buffered until after `parked`: a parked shift's first log
   // record is its self-describing identity, even when this refresh fails.
   let startupRosterSyncFailure: string | undefined;
-  try {
-    await withHubRosterSyncTimeout((signal) => syncHubRosterCache({ client: hub, env, origin, account, signal }));
-  } catch (error) {
-    startupRosterSyncFailure = `roster sync failed at shift start: ${errMsg(error)} (continuing)`;
-    process.stderr.write(`${roleLabel}: ${startupRosterSyncFailure}\n`);
+  if (!supervised.disableRosterCacheWrites) {
+    try {
+      await withHubRosterSyncTimeout((signal) => syncHubRosterCache({ client: hub, env, origin, account, signal }));
+    } catch (error) {
+      startupRosterSyncFailure = `roster sync failed at shift start: ${errMsg(error)} (continuing)`;
+      process.stderr.write(`${roleLabel}: ${startupRosterSyncFailure}\n`);
+    }
   }
-  await withHubRosterSyncTimeout((signal) => syncHubTrustIfConfigured(signal)).catch(() => undefined);
+  if (!supervised.skipOrgTrustSync) {
+    await withHubRosterSyncTimeout((signal) => syncHubTrustIfConfigured(signal)).catch(() => undefined);
+  }
 
   const reportWorkerFailure = (failure: WorkerFailure): void => {
     // A worker failure is detected by the SPAWNER's `exit`/`error` listener, not
@@ -792,6 +857,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
       : undefined,
     allowedWorkdirRoots,
     reportWorkerExit,
+    env[HOST_POLICY_SNAPSHOT_ENV],
   );
   const pollIntervalMs = parsed.pollIntervalMs ?? DEFAULT_POLL_MS;
 
@@ -811,7 +877,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     stateDir,
     cap,
     serveCrews: parsed.serveCrews ?? [],
-    serveCommands: parsed.serveCommands,
+    serveCommands: supervised.serveCommands,
     name,
     shiftOwner,
     commandRouting: settings.commandRouting,
@@ -819,8 +885,13 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     pollIntervalMs,
     ...(parsed.pollIntervalMs === undefined ? { idlePollMaxMs: DEFAULT_IDLE_POLL_MAX_MS } : {}),
     presenceIntervalMs: DEFAULT_PRESENCE_MS,
-    rosterSyncIntervalMs: DEFAULT_ROSTER_SYNC_MS,
-    rosterSyncTimeoutMs: DEFAULT_HUB_ROSTER_SYNC_TIMEOUT_MS,
+    ...(supervised.disableRosterCacheWrites
+      ? { refreshRostersOnWake: true }
+      : {
+          rosterSyncIntervalMs: DEFAULT_ROSTER_SYNC_MS,
+          rosterSyncTimeoutMs: DEFAULT_HUB_ROSTER_SYNC_TIMEOUT_MS,
+        }),
+    ...(hostSnapshot !== undefined ? { initialRevision: hostSnapshot.revision } : {}),
     ...(() => {
       const cs = resolveCandidateSelectionConfig(settings.candidateSelection);
       if (cs.policy === 'first-available' || cs.probeIntervalMs <= 0) return {};
@@ -837,42 +908,46 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
         },
       };
     })(),
-    checkConfigChanged: (() => {
-      const fingerprint = (): string => {
-        const parts: string[] = [];
-        const addStat = (label: string, path: string): void => {
-          try {
-            const st = statSync(path);
-            parts.push(`${label}:${st.ino}:${st.size}:${Math.trunc(st.mtimeMs)}`);
-          } catch {
-            parts.push(`${label}:absent`);
-          }
-        };
-        try {
-          addStat('settings', settingsPath(env));
-          const crewsDir = join(owenloopConfigDir(env), 'crews');
-          let entries: string[] = [];
-          try {
-            entries = readdirSync(crewsDir).sort();
-          } catch {
-            entries = [];
-          }
-          for (const file of entries) {
-            addStat(`crew/${file}`, join(crewsDir, file));
-          }
-        } catch {
-          return '';
-        }
-        return parts.join('|');
-      };
-      let lastFingerprint = fingerprint();
-      return (): boolean => {
-        const current = fingerprint();
-        if (current === '' || current === lastFingerprint) return false;
-        lastFingerprint = current;
-        return true;
-      };
-    })(),
+    ...(supervised.disableRosterCacheWrites
+      ? {}
+      : {
+          checkConfigChanged: (() => {
+            const fingerprint = (): string => {
+              const parts: string[] = [];
+              const addStat = (label: string, path: string): void => {
+                try {
+                  const st = statSync(path);
+                  parts.push(`${label}:${st.ino}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+                } catch {
+                  parts.push(`${label}:absent`);
+                }
+              };
+              try {
+                addStat('settings', settingsPath(env));
+                const crewsDir = join(owenloopConfigDir(env), 'crews');
+                let entries: string[] = [];
+                try {
+                  entries = readdirSync(crewsDir).sort();
+                } catch {
+                  entries = [];
+                }
+                for (const file of entries) {
+                  addStat(`crew/${file}`, join(crewsDir, file));
+                }
+              } catch {
+                return '';
+              }
+              return parts.join('|');
+            };
+            let lastFingerprint = fingerprint();
+            return (): boolean => {
+              const current = fingerprint();
+              if (current === '' || current === lastFingerprint) return false;
+              lastFingerprint = current;
+              return true;
+            };
+          })(),
+        }),
     hubCallTimeoutMs: DEFAULT_HUB_CALL_TIMEOUT_MS,
     heartbeatIntervalMs: DEFAULT_HEARTBEAT_INTERVAL_MS,
     ...(logDirReady
@@ -902,18 +977,22 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
         return [];
       }
     },
-    syncRosters: async (signal) => {
-      // Run trust sync independently of roster cache sync so a roster sync
-      // error never starves revocation updates.
-      let rosterErr: unknown;
-      try {
-        await syncHubRosterCache({ client: hub, env, origin, account, signal });
-      } catch (err) {
-        rosterErr = err;
-      }
-      await syncHubTrustIfConfigured(signal);
-      if (rosterErr !== undefined) throw rosterErr;
-    },
+    ...(supervised.disableRosterCacheWrites
+      ? {}
+      : {
+          syncRosters: async (signal) => {
+            // Run trust sync independently of roster cache sync so a roster sync
+            // error never starves revocation updates.
+            let rosterErr: unknown;
+            try {
+              await syncHubRosterCache({ client: hub, env, origin, account, signal });
+            } catch (err) {
+              rosterErr = err;
+            }
+            await syncHubTrustIfConfigured(signal);
+            if (rosterErr !== undefined) throw rosterErr;
+          },
+        }),
     computeServeCapabilities: (crews) => computeServeCapabilities({
       env,
       crews,
@@ -924,7 +1003,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     execReserve,
     localQueueHoldMs,
     workRoot,
-    siblingStateDirs: () => listManagedStateDirs(baseStateDir).filter((dir) => dir !== stateDir),
+    siblingStateDirs: () => listManagedStateDirs(siblingBaseStateDir).filter((dir) => dir !== stateDir),
     /*
      * Resolved here, not in the loop: `runtime.ts` owns flag/settings/default
      * precedence for every other tunable, and the loop consumes a decision. A
@@ -1021,6 +1100,18 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
       // its own queue. For `event-queue-overflow` that routing is load-bearing
       // rather than merely tidy: its queue is the thing that just overflowed.
       ...(logSink !== undefined ? { onSynthesized: (event: ShiftEvent) => logSink.write(event) } : {}),
+      ...(hostSnapshot !== undefined
+        ? {
+            hostManaged: true,
+            onReconfigure: () => {
+              // Fail closed if the host policy snapshot became unreadable or invalid.
+              const reloaded = readHostPolicySnapshot(env);
+              if (reloaded === undefined) {
+                throw new Error('host policy snapshot is no longer configured');
+              }
+            },
+          }
+        : {}),
     });
     installSignalHandlers(daemon, process, (line) => process.stderr.write(`${line}\n`), {
       role: 'shift',

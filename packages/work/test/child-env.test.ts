@@ -33,6 +33,7 @@ test('the admitted set includes only names with a reachable child consumer', () 
       'OWENLOOP_CONFIG_DIR',
       'OWENLOOP_CREDENTIAL_COMMAND',
       'OWENLOOP_CREDENTIAL_COMMAND_TIMEOUT_MS',
+      'OWENLOOP_HOST_POLICY_SNAPSHOT',
       'OWENLOOP_INSTRUCTION_CWD',
       'OWENLOOP_NO_KEYCHAIN',
       'OWENLOOP_REVIEWER_WITNESS_KEY',
@@ -154,4 +155,17 @@ test('isAdmittedChildEnvKey agrees with the filter, name by name', () => {
   // A name that merely STARTS with the letters is still outside the namespace,
   // because the namespace includes the underscore.
   assert.equal(isAdmittedChildEnvKey('OWENLOOPISH'), true);
+});
+
+test('child-env: OWENLOOP_HOST_POLICY_SNAPSHOT is admitted to child processes', () => {
+  assert.equal(ADMITTED_OWENLOOP_KEYS.has('OWENLOOP_HOST_POLICY_SNAPSHOT'), true);
+  assert.equal(isAdmittedChildEnvKey('OWENLOOP_HOST_POLICY_SNAPSHOT'), true);
+  const filtered = filterOwenloopEnv({
+    OWENLOOP_HOST_POLICY_SNAPSHOT: '/tmp/state/h-policy/abcdef.json',
+    OWENLOOP_TOKEN: 'secret-token',
+    PATH: '/usr/bin',
+  });
+  assert.equal(filtered['OWENLOOP_HOST_POLICY_SNAPSHOT'], '/tmp/state/h-policy/abcdef.json');
+  assert.equal('OWENLOOP_TOKEN' in filtered, false);
+  assert.equal(filtered['PATH'], '/usr/bin');
 });

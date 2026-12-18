@@ -33,9 +33,14 @@ import type {
   AskResponse,
   ConditionalSubmitRequest,
   ConditionalSubmitResponse,
+  DesiredShiftsResponse,
   GetRostersResponse,
+  HostEnvelope,
+  HostEnvelopeResponse,
   ListHarnessModelsResponse,
   ListPendingApprovalsResponse,
+  ReportHostStateRequest,
+  ReportHostStateResponse,
   RequestApprovalRequest,
   RequestApprovalResponse,
   GetOrderRequest,
@@ -138,6 +143,12 @@ export interface HubClient {
   wake(cursor?: number, signal?: AbortSignal, serveCommands?: boolean): Promise<WakeResponse>;
   /** B4 Shift presence register/refresh. */
   presencePing(req: PresencePingRequest, signal?: AbortSignal): Promise<PresencePingResponse>;
+  /** Standing host supervisor: register/refresh local host ceiling envelope. */
+  postHostEnvelope?(env: HostEnvelope, signal?: AbortSignal): Promise<HostEnvelopeResponse>;
+  /** Standing host supervisor: fetch desired managed shifts for this scoped host. */
+  getDesiredShifts?(signal?: AbortSignal): Promise<DesiredShiftsResponse>;
+  /** Standing host supervisor: report observed child shift states and policy denials. */
+  reportHostState?(req: ReportHostStateRequest, signal?: AbortSignal): Promise<ReportHostStateResponse>;
   /**
    * Store opaque bytes as a file artifact and return the envelope naming them.
    *
@@ -317,6 +328,103 @@ export function createHubClient(opts: HubClientOptions): HubClient {
       return get<WakeResponse>('wake', parts.length ? parts.join('&') : undefined, signal);
     },
     presencePing: (req, signal) => post<PresencePingResponse>('presence_ping', req, signal),
+    postHostEnvelope: async (env, signal) => {
+      const normalizedHarnesses: Record<string, { models: string[]; maxEffort: string }> = {};
+      if (env.policy.allowedHarnesses !== undefined) {
+        for (const [harness, rule] of Object.entries(env.policy.allowedHarnesses)) {
+          normalizedHarnesses[harness] = {
+            models: rule.models === '*' ? ['*'] : [...rule.models],
+            maxEffort: rule.maxEffort,
+          };
+        }
+      }
+      const maxConcurrentAgents = env.policy.maxConcurrentAgents ?? 4;
+      const dispatchCap = env.policy.dispatchCap ?? Math.max(4, maxConcurrentAgents);
+      const wireEnvelope = {
+        ...(env.hostId !== undefined ? { hostId: env.hostId } : {}),
+        hostname: env.hostname,
+        platform: env.platform,
+        cliVersion: env.cliVersion,
+        policy: {
+          remoteControl: env.policy.remoteControl,
+          allowedCrews: [...env.policy.allowedCrews],
+          allowedCapabilities: env.policy.allowedCapabilities !== undefined ? [...env.policy.allowedCapabilities] : [],
+          allowedHarnesses: normalizedHarnesses,
+          installedHarnesses: [...env.policy.installedHarnesses],
+          maxConcurrentAgents,
+          dispatchCap,
+          allowCommandLane: env.policy.allowCommandLane,
+          defPolicy: env.policy.defPolicy,
+          artifactPolicy: env.policy.artifactPolicy,
+          permissionModeCeiling: env.policy.permissionModeCeiling,
+          allowedWorkdirRootsConfigured: env.policy.allowedWorkdirRootsConfigured,
+          defApprovalMode: env.policy.defApprovalMode,
+          approvedSignerKeyIds: [...env.policy.approvedSignerKeyIds],
+          pinnedDefDigests: [...env.policy.pinnedDefDigests],
+          allowHubAutoFetch: env.policy.allowHubAutoFetch,
+          ...(env.policy.localAllowedOperators !== undefined
+            ? { localAllowedOperators: [...env.policy.localAllowedOperators] }
+            : {}),
+        },
+      };
+      const res = await post<unknown>('host/envelope', wireEnvelope, signal);
+      if (typeof res !== 'object' || res === null || Array.isArray(res) || (res as Record<string, unknown>)['ok'] !== true) {
+        throw new HubError(200, 'malformed /api/host/envelope response: expected object with ok: true', 'malformed_response');
+      }
+      return res as HostEnvelopeResponse;
+    },
+    getDesiredShifts: async (signal) => {
+      const res = await get<unknown>('host/desired_shifts', undefined, signal);
+      if (typeof res !== 'object' || res === null || Array.isArray(res)) {
+        throw new HubError(200, 'malformed /api/host/desired_shifts response: expected object', 'malformed_response');
+      }
+      const rec = res as Record<string, unknown>;
+      if (
+        rec['ok'] !== true ||
+        typeof rec['agentId'] !== 'string' ||
+        typeof rec['revision'] !== 'number' ||
+        !Number.isFinite(rec['revision']) ||
+        !Array.isArray(rec['shifts'])
+      ) {
+        throw new HubError(
+          200,
+          'malformed /api/host/desired_shifts response: expected { ok: true, agentId, revision, shifts[] }',
+          'malformed_response',
+        );
+      }
+      return res as DesiredShiftsResponse;
+    },
+    reportHostState: async (req, signal) => {
+      const wireShifts = req.shifts.map((entry) => {
+        let reason: string | null = entry.reason ?? null;
+        if (reason === null) {
+          if (entry.violations !== undefined && entry.violations.length > 0) {
+            reason = entry.violations.map((v) => `${v.dimension}: ${v.detail}`).join('; ');
+          } else if (entry.error !== undefined && entry.error.length > 0) {
+            reason = entry.error;
+          }
+        }
+        if (reason !== null && reason.length > 1000) {
+          reason = reason.slice(0, 1000);
+        }
+        const parsedMs = Date.parse(entry.updatedAt);
+        const updatedAt = Number.isFinite(parsedMs) && parsedMs >= 0 ? Math.trunc(parsedMs) : Date.now();
+        return {
+          id: entry.id,
+          observedState: entry.observedState,
+          appliedRevision: entry.appliedRevision,
+          shiftId: entry.shiftId ?? null,
+          reason,
+          blockedDefDigests: entry.blockedDefDigests ?? [],
+          updatedAt,
+        };
+      });
+      const res = await post<unknown>('host/report_state', { shifts: wireShifts }, signal);
+      if (typeof res !== 'object' || res === null || Array.isArray(res) || (res as Record<string, unknown>)['ok'] !== true) {
+        throw new HubError(200, 'malformed /api/host/report_state response: expected object with ok: true', 'malformed_response');
+      }
+      return res as ReportHostStateResponse;
+    },
     putFileArtifact: (req) => postBytes<PutFileArtifactResponse>('/api/file-artifacts', req),
   };
 }

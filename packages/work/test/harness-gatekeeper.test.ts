@@ -17,11 +17,13 @@
 import assert from 'node:assert/strict';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { classifyAcpPermissionRequest, enforceAcpGatePolicyCeiling } from '../src/harness/acp-transport.ts';
 
 import {
   classifyToolCall,
   EXACT_WORKDIR_DENIAL_MESSAGE,
   dangerousCommand,
+  enforceGatePolicyCeiling,
   isInside,
   type GateCall,
   type GatePolicy,
@@ -676,4 +678,52 @@ test('a requester that throws denies rather than hanging, and falls back to the 
     true,
     'the operator has to be able to tell a broken channel from a person saying no',
   );
+});
+
+test('permission-ceiling: gatekeeper clamps tool decisions to the ceiling', () => {
+  // Ask ceiling clamps classifier to human-gate so writes and Bash cannot auto-allow
+  assert.equal(enforceGatePolicyCeiling('classifier', 'ask'), 'human-gate');
+  assert.equal(enforceGatePolicyCeiling('deny-unapproved', 'ask'), 'deny-unapproved');
+  assert.equal(enforceGatePolicyCeiling('classifier', 'auto-safe'), 'classifier');
+
+  const workdir = '/tmp/work';
+  const writeCall = { toolName: 'Write', input: { file_path: '/tmp/work/file.txt' }, workdir };
+  // Normally classifier allows in-workdir Write, but under ask ceiling it MUST escalate
+  assert.equal(classifyToolCall(writeCall, 'classifier').decision, 'allow');
+  assert.equal(classifyToolCall(writeCall, 'classifier', 'ask').decision, 'escalate');
+  assert.equal(
+    classifyToolCall({ ...writeCall, permissionModeCeiling: 'ask' }, 'classifier').decision,
+    'escalate',
+  );
+
+  // Under auto-safe ceiling, containment and dangerous-command checks stay mandatory
+  const outsideWrite = { toolName: 'Write', input: { file_path: '/etc/hosts' }, workdir };
+  assert.equal(classifyToolCall(outsideWrite, 'classifier', 'auto-safe').decision, 'escalate');
+  const dangerousBash = { toolName: 'Bash', input: { command: 'rm -rf /tmp/other' }, workdir };
+  assert.equal(classifyToolCall(dangerousBash, 'classifier', 'auto-safe').decision, 'escalate');
+
+  // ACP transport allow-all shortcut is clamped whenever ceiling !== 'full-access'
+  assert.equal(enforceAcpGatePolicyCeiling('allow-all', 'auto-safe'), 'classifier');
+  assert.equal(enforceAcpGatePolicyCeiling('allow-all', 'ask'), 'human-gate');
+  assert.equal(enforceAcpGatePolicyCeiling('allow-all', 'full-access'), 'allow-all');
+
+  const acpOutside = classifyAcpPermissionRequest(
+    { toolCallId: 'tc-1', name: 'edit', kind: 'edit', locations: ['/etc/hosts'], rawInput: {} },
+    workdir,
+    'allow-all',
+    undefined,
+    false,
+    'auto-safe',
+  );
+  assert.equal(acpOutside.decision, 'escalate');
+
+  const acpInsideAsk = classifyAcpPermissionRequest(
+    { toolCallId: 'tc-2', name: 'edit', kind: 'edit', locations: ['/tmp/work/a.ts'], rawInput: {} },
+    workdir,
+    'allow-all',
+    undefined,
+    false,
+    'ask',
+  );
+  assert.equal(acpInsideAsk.decision, 'escalate');
 });

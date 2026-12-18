@@ -32,8 +32,90 @@
  * eight have no neutral meaning and land in `extensions`, along with every key
  * the bag carries that the known list does not mention.
  */
-import type { PermissionIssue, StepPermissions } from './contract.ts';
+import {
+  isNeutralPermissionMode,
+  type NeutralPermissionMode,
+  type PermissionIssue,
+  type StepPermissions,
+} from './contract.ts';
 import type { LintFinding } from './types.ts';
+
+/** Monotonic security rank across the neutral permission ladder: ask < auto-safe < full-access. */
+export const NEUTRAL_PERMISSION_RANK: Readonly<Record<NeutralPermissionMode, number>> = Object.freeze({
+  ask: 0,
+  'auto-safe': 1,
+  'full-access': 2,
+});
+
+/** When a step omits `permissionMode` under a host ceiling, default to the ceiling itself (never above). */
+export function defaultPermissionModeUnderCeiling(
+  ceiling: NeutralPermissionMode,
+): NeutralPermissionMode {
+  return ceiling;
+}
+
+/** Combine an explicit ceiling with `permissions.permissionModeCeiling`, always choosing the stricter bound. */
+export function resolvePermissionModeCeiling(
+  permissions: StepPermissions,
+  ceiling?: NeutralPermissionMode,
+): NeutralPermissionMode | undefined {
+  const fromPerm = permissions.permissionModeCeiling;
+  if (ceiling === undefined) return fromPerm;
+  if (fromPerm === undefined) return ceiling;
+  return NEUTRAL_PERMISSION_RANK[ceiling] <= NEUTRAL_PERMISSION_RANK[fromPerm] ? ceiling : fromPerm;
+}
+
+export type EffectivePermissionModeResolver =
+  | NeutralPermissionMode
+  | ((permissions: StepPermissions) => NeutralPermissionMode | undefined);
+
+/**
+ * Fail-closed ceiling preflight: returns a `PermissionIssue` naming
+ * `permissionMode` whenever the effective mode exceeds `ceiling` or cannot be
+ * ranked on the neutral ladder.
+ */
+export function preflightPermissionCeiling(
+  permissions: StepPermissions,
+  ceiling: NeutralPermissionMode | undefined,
+  effective?: EffectivePermissionModeResolver,
+): PermissionIssue | undefined {
+  const activeCeiling = resolvePermissionModeCeiling(permissions, ceiling);
+  if (activeCeiling === undefined) return undefined;
+
+  const effectivePermissions: StepPermissions =
+    permissions.permissionModeCeiling === activeCeiling
+      ? permissions
+      : { ...permissions, permissionModeCeiling: activeCeiling };
+
+  let effectiveMode: NeutralPermissionMode | undefined;
+  if (typeof effective === 'function') {
+    effectiveMode = effective(effectivePermissions);
+  } else if (effective !== undefined) {
+    effectiveMode = effective;
+  } else if (permissions.permissionMode === undefined) {
+    effectiveMode = defaultPermissionModeUnderCeiling(activeCeiling);
+  } else if (isNeutralPermissionMode(permissions.permissionMode)) {
+    effectiveMode = permissions.permissionMode;
+  } else {
+    effectiveMode = undefined;
+  }
+
+  if (effectiveMode === undefined || !(effectiveMode in NEUTRAL_PERMISSION_RANK)) {
+    return {
+      field: 'permissionMode',
+      message: `permissionMode '${permissions.permissionMode ?? '<default>'}' cannot be ranked against host permissionModeCeiling '${activeCeiling}'`,
+    };
+  }
+
+  if (NEUTRAL_PERMISSION_RANK[effectiveMode] > NEUTRAL_PERMISSION_RANK[activeCeiling]) {
+    return {
+      field: 'permissionMode',
+      message: `effective permissionMode '${effectiveMode}' exceeds host permissionModeCeiling '${activeCeiling}'`,
+    };
+  }
+
+  return undefined;
+}
 
 /** Fields with a harness-neutral meaning — lifted out of the bag. */
 const NEUTRAL_KEYS = [
@@ -218,7 +300,11 @@ export function validateHarnessOptions(bag: Record<string, unknown>, step: strin
  * became first-class restrictions; running such a cache would silently ignore
  * the authored restriction.
  */
-export function preflightStepPermissions(permissions: StepPermissions): PermissionIssue[] {
+export function preflightStepPermissions(
+  permissions: StepPermissions,
+  ceiling?: NeutralPermissionMode,
+  effective?: EffectivePermissionModeResolver,
+): PermissionIssue[] {
   const issues: PermissionIssue[] = [];
   const overlap = (permissions.tools ?? [])
     .filter((tool) => (permissions.disallowedTools ?? []).includes(tool))
@@ -234,6 +320,23 @@ export function preflightStepPermissions(permissions: StepPermissions): Permissi
 	  `restriction '${key}' is buried in permissions.extensions from an old cache and would be ignored; ` +
 	  'rerun `owenloop work prepare`',
       });
+    }
+  }
+  const activeCeiling = resolvePermissionModeCeiling(permissions, ceiling);
+  if (activeCeiling !== undefined) {
+    // When called with an explicit ceiling/resolver, check every mode strictly
+    // (failing closed on unrankable values). When invoked by the neutral runner
+    // with only `permissions.permissionModeCeiling` and an adapter-native mode,
+    // check neutral/omitted modes here and let the adapter's `preflight` rank
+    // its native mode (or fail closed if unrankable).
+    const shouldCheckHere =
+      ceiling !== undefined ||
+      effective !== undefined ||
+      permissions.permissionMode === undefined ||
+      isNeutralPermissionMode(permissions.permissionMode);
+    if (shouldCheckHere) {
+      const ceilingIssue = preflightPermissionCeiling(permissions, activeCeiling, effective);
+      if (ceilingIssue !== undefined) issues.push(ceilingIssue);
     }
   }
   return issues;

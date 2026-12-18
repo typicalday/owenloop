@@ -29,6 +29,14 @@ export type ShiftRequest =
   | { op: 'clock_in'; serve_crews: string[]; name: string }
   | { op: 'add_crews'; crews: string[] }
   | { op: 'remove_crews'; crews: string[] }
+  | {
+      op: 'reconfigure';
+      revision: number;
+      crews: string[];
+      maxConcurrentAgents?: number;
+      dispatchCap?: number;
+    }
+  | { op: 'drain'; revision?: number }
   | { op: 'end' };
 
 export interface DispatchedEvent {
@@ -425,6 +433,10 @@ export interface ShiftStatus {
   in_flight?: ShiftInFlightItem[];
   /** Steps currently paused by the per-step failure brake / circuit breaker. */
   braked_steps?: ShiftBrakedStep[];
+  /** Present and `true` only while this shift is draining; omitted when false. */
+  draining?: true;
+  /** Last revision applied by a host-supervisor `reconfigure` op. */
+  applied_revision?: number;
 }
 
 export interface ShiftError {

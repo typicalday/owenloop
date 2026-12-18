@@ -165,6 +165,10 @@ export interface ShiftLoopOptions {
   rosterSyncTimeoutMs?: number;
   /** Daemon-owned cache write, injected so failure cannot kill the loop. */
   syncRosters?: (signal: AbortSignal) => Promise<void>;
+  /** When true, refresh rosters immediately on wake cursor change instead of waiting for rosterSyncIntervalMs. */
+  refreshRostersOnWake?: boolean;
+  /** Initial host-supervisor revision when started under a managed policy snapshot. */
+  initialRevision?: number;
   /** Local harness quota-probe cadence; undefined or 0 disables background probing. */
   quotaSyncIntervalMs?: number;
   /** Non-blocking local quota-cache refresh; failures are logged and ignored. */
@@ -511,6 +515,21 @@ export interface ShiftLoop {
   getBrakedSteps?(): ShiftBrakedStep[];
   /** Clear all active step brakes (for example after a local roster/config fix). */
   clearStepBrakes?(): number;
+  /** Atomically reconfigure crews and live caps for a managed host shift. */
+  reconfigure?(next: {
+    revision: number;
+    crews: string[];
+    maxConcurrentAgents?: number;
+    dispatchCap?: number;
+  }): { name: string; serveCrews: string[]; appliedRevision: number };
+  /** Enter draining mode: stop claiming new work while letting in-flight workers finish. */
+  drain?(revision?: number): void;
+  /** Whether the shift is currently draining. */
+  isDraining?(): boolean;
+  /** Last applied host-supervisor revision, if any. */
+  getAppliedRevision?(): number | undefined;
+  /** Promptly refresh rosters / serve capabilities (invoked on wake in managed mode). */
+  refreshRosters?(): Promise<void>;
 }
 
 /** A dispatch candidate carried through classify → spawn. */
@@ -799,13 +818,16 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
   let immediateWake = false;
   let stopped = false;
   let cap = opts.cap;
+  let maxConcurrentAgents = opts.maxConcurrentAgents ?? DEFAULT_MAX_AGENTS;
+  let draining = false;
+  let appliedRevision: number | undefined = opts.initialRevision;
 
   /**
    * The agent lane's live budget. Recomputed per call because `setCap`
-   * rewrites `cap` at runtime.
+   * and `reconfigure` rewrite `cap` and `maxConcurrentAgents` at runtime.
    */
   function agentLane(): { ceiling: number; requested: number; reserve: number } {
-    const requested = opts.maxConcurrentAgents ?? DEFAULT_MAX_AGENTS;
+    const requested = maxConcurrentAgents;
     const reserve = Math.min(
       opts.execReserve ?? DEFAULT_EXEC_RESERVE,
       Math.max(0, cap - 1),
@@ -2562,7 +2584,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       }
     }
     let inFlight = reconcile();
-    let dispatched = drainPending(inFlight.live, inFlight.reserved);
+    let dispatched = draining ? 0 : drainPending(inFlight.live, inFlight.reserved);
     if (dispatched > 0) inFlight = reconcile();
     const live = inFlight.live;
     const reserved = inFlight.reserved;
@@ -2575,6 +2597,11 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     // whether this tick goes on to wake or sweep. The next stretch at capacity
     // is a NEW episode and gets its own record.
     if (k > 0) atCapReported = false;
+
+    // While draining, keep reaping in-flight children without claiming any new orders.
+    if (draining) {
+      return 0;
+    }
 
     // Retry-After suppresses every remaining hub call in the iteration that
     // received it, and every hub call in later iterations before the deadline.
@@ -2606,6 +2633,9 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       wakeSucceeded = true;
       // A successful wake confirms that this host can still reach the hub.
       hubFailureStreak = 0;
+      if (changed && opts.refreshRostersOnWake === true) {
+        await refreshRostersNow();
+      }
     } catch (e) {
       const rateLimited = noteServerBackoff(e);
       opts.err(`wake failed: ${errMsg(e)} (retrying next tick)`);
@@ -2792,6 +2822,20 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     stopTimers();
   }
 
+  async function refreshRostersNow(): Promise<void> {
+    if (opts.syncRosters !== undefined) {
+      try {
+        await withHubRosterSyncTimeout((signal) => opts.syncRosters!(signal), opts.rosterSyncTimeoutMs);
+        lastRosterSync = monotonicNow();
+      } catch (e) {
+        noteServerBackoff(e);
+        opts.err(`roster sync failed on wake: ${errMsg(e)} (continuing)`);
+        emit({ type: 'hub-error', op: 'roster_sync', message: errMsg(e) });
+      }
+    }
+    refreshServeCapabilities();
+  }
+
   return {
     run,
     stop,
@@ -2935,5 +2979,54 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       brakeSweepDueAt = undefined;
       return n;
     },
+    reconfigure: (next: {
+      revision: number;
+      crews: string[];
+      maxConcurrentAgents?: number;
+      dispatchCap?: number;
+    }) => {
+      const previousCrews = serveCrews;
+      const crewsChanged =
+        next.crews.length !== previousCrews.length ||
+        next.crews.some((crew, index) => crew !== previousCrews[index]);
+      const narrowed = didScopeNarrow(previousCrews, next.crews);
+      serveCrews = [...next.crews];
+      if (next.dispatchCap !== undefined) {
+        cap = next.dispatchCap;
+      }
+      if (next.maxConcurrentAgents !== undefined) {
+        maxConcurrentAgents = next.maxConcurrentAgents;
+      }
+      draining = false;
+      appliedRevision = next.revision;
+      refreshServeCapabilities();
+      if (narrowed) {
+        scopeNarrowedGeneration++;
+        const releaseTask = flushStalePendingCandidates();
+        pendingScopeReleases = pendingScopeReleases.then(() => releaseTask, () => releaseTask);
+      }
+      if (crewsChanged) servingFiltersChanged();
+      lastPresence = Number.NEGATIVE_INFINITY;
+      presenceGeneration++;
+      resetIdlePolling();
+      wakeLoop();
+      return { name: shiftName, serveCrews: [...serveCrews], appliedRevision };
+    },
+    drain: (revision?: number): void => {
+      draining = true;
+      if (revision !== undefined) {
+        appliedRevision = revision;
+      }
+      scopeNarrowedGeneration++;
+      const releaseTask = flushStalePendingCandidates();
+      pendingScopeReleases = pendingScopeReleases.then(() => releaseTask, () => releaseTask);
+      lastPresence = Number.NEGATIVE_INFINITY;
+      presenceGeneration++;
+      resetIdlePolling();
+      wakeLoop();
+    },
+    isDraining: (): boolean => draining,
+    getAppliedRevision: (): number | undefined => appliedRevision,
+    refreshRosters: refreshRostersNow,
   };
 }

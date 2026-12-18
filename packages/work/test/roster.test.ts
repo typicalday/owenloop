@@ -5,19 +5,28 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
+  clampRosterLayers,
   crewNameFromEncodedRosterFilename,
   crewNameFromRosterFilename,
   type CrewRosterFilesystem,
   discoverCrewRosterFiles,
   crewRosterPath,
   decodeCrewRosterFilename,
+  effectiveRosterLayers,
   encodedCrewRosterDir,
   encodeCrewRosterFilename,
+  explainRosterShadows,
   isNativeCrewRosterFilename,
   machineRosterLayers,
   mergeRosterLayers,
   type RosterLayer,
 } from '../src/settings/roster.ts';
+import { computeServeCapabilities } from '../src/settings/serving.ts';
+import {
+  HOST_POLICY_SNAPSHOT_ENV,
+  clearHostPolicySnapshotCache,
+  writeHostPolicySnapshot,
+} from '../src/host/snapshot.ts';
 
 const candidate = (harness: string, model: string) => [{ harness, model, effort: 'high' }] as const;
 
@@ -505,5 +514,109 @@ test('machineRosterLayers fails closed for a malformed bounded-hash crew roster'
     );
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('host roster: Layer-0 rosterOverrides win and every layer is clamped to the host ceiling', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-host-roster-'));
+  try {
+    clearHostPolicySnapshotCache();
+    const home = join(dir, 'home');
+    const stateDir = join(dir, 'state');
+    const crewsDir = join(home, '.owenloop', 'crews');
+    mkdirSync(crewsDir, { recursive: true });
+
+    // Machine crew roster has: build (allowed), deploy (disallowed cap), review (exceeds maxEffort / disallowed model)
+    writeFileSync(
+      join(crewsDir, 'crew-a.json'),
+      JSON.stringify({
+        roster: {
+          build: [{ harness: 'harness-a', model: 'm-ok', effort: 'medium' }],
+          deploy: [{ harness: 'harness-a', model: 'm-ok', effort: 'low' }],
+          review: [
+            { harness: 'harness-a', model: 'm-banned', effort: 'low' },
+            { harness: 'harness-a', model: 'm-ok', effort: 'max' },
+            { harness: 'harness-a', model: 'm-ok', effort: 'high' },
+          ],
+          analyze: [{ harness: 'harness-banned', model: 'm-ok', effort: 'low' }],
+        },
+      }),
+    );
+    // Machine settings.json has build + forbidden capability
+    writeFileSync(
+      join(home, '.owenloop', 'settings.json'),
+      JSON.stringify({
+        roster: {
+          build: [{ harness: 'harness-a', model: 'm-settings', effort: 'low' }],
+          secret: [{ harness: 'harness-a', model: 'm-ok', effort: 'low' }],
+        },
+      }),
+    );
+
+    const snapshotPath = writeHostPolicySnapshot(stateDir, {
+      version: 1,
+      shiftId: 'shift-roster-1',
+      revision: 2,
+      approvedSignerKeyIds: [],
+      policy: {
+        defPolicy: 'enforce',
+        artifactPolicy: 'enforce',
+        allowCommandLane: false,
+        permissionModeCeiling: 'auto-safe',
+        allowedWorkdirRoots: [dir],
+        allowedCapabilities: ['build', 'review', 'analyze'],
+        allowedHarnesses: {
+          'harness-a': { models: ['m-ok', 'm-override'], maxEffort: 'high' },
+        },
+        pinnedDigests: { ['a'.repeat(64)]: { steps: '*' } },
+        defApprovalMode: 'pinned',
+        allowHubAutoFetch: false,
+      },
+      rosterOverrides: {
+        build: [{ harness: 'harness-a', model: 'm-override', effort: 'high' }],
+      },
+    });
+
+    const env = { HOME: home, [HOST_POLICY_SNAPSHOT_ENV]: snapshotPath };
+    const layers = effectiveRosterLayers(env, 'crew-a', { origin: undefined, account: 'default' });
+    assert.equal(layers[0]?.source, 'host shift override');
+
+    const merged = mergeRosterLayers(layers);
+    // Layer-0 override wins over machine crew and machine settings
+    assert.equal(merged['build']?.source, 'host shift override');
+    assert.deepEqual(merged['build']?.candidates, [{ harness: 'harness-a', model: 'm-override', effort: 'high' }]);
+
+    // explainRosterShadows reports Layer 0 as winner shadowing weaker layers
+    const shadows = explainRosterShadows(layers);
+    assert.equal(shadows['build']?.winner, 'host shift override');
+    assert.ok(shadows['build']!.shadowed.some((s) => s.source === 'machine crews/crew-a.json'));
+
+    // Disallowed capabilities dropped from every layer
+    assert.equal('deploy' in merged, false);
+    assert.equal('secret' in merged, false);
+
+    // Out-of-ceiling candidates (banned model, effort > maxEffort) dropped while valid candidate survives
+    assert.deepEqual(merged['review']?.candidates, [{ harness: 'harness-a', model: 'm-ok', effort: 'high' }]);
+
+    // Row whose only candidate uses a disallowed harness is dropped completely
+    assert.equal('analyze' in merged, false);
+
+    // serving.ts output is equally clamped
+    const served = computeServeCapabilities({
+      env,
+      crews: ['crew-a'],
+      hub: { origin: undefined, account: 'default' },
+    });
+    assert.deepEqual(served, ['build', 'review']);
+
+    // clampRosterLayers direct unit check preserves non-roster layer metadata
+    const clampedDirect = clampRosterLayers(
+      [{ source: 'empty-layer' }],
+      { allowedCapabilities: ['build'] },
+    );
+    assert.deepEqual(clampedDirect, [{ source: 'empty-layer' }]);
+  } finally {
+    clearHostPolicySnapshotCache();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

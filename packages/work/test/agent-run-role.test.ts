@@ -23,6 +23,11 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
 
 import { exitCodeFor, parseArgs, run as roleRun, type RunDeps } from '../src/roles/agent-run.ts';
+import {
+  HOST_POLICY_SNAPSHOT_ENV,
+  clearHostPolicySnapshotCache,
+  writeHostPolicySnapshot,
+} from '../src/host/snapshot.ts';
 import type { AgentRunOutcome } from '../src/agent/loop.ts';
 import { writeBundle } from '../src/bundle/cache.ts';
 import type { StepPermissions } from '../src/harness/contract.ts';
@@ -1469,4 +1474,84 @@ test('run() runs native v2 admission cleanly for rework orders with real reasons
   assert.ok(startCall && startCall.kind === 'start');
   assert.match(startCall.args.brief, /fix defect on empty input/);
   assert.match(startCall.args.brief, /1 rejected on judgment/);
+});
+
+test('agent-run attaches host permissionModeCeiling from snapshot and refuses steps exceeding it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-agent-ceiling-'));
+  try {
+    clearHostPolicySnapshotCache();
+    const stateDir = join(dir, 'state');
+    const allowedWork = join(dir, 'work');
+    mkdirSync(allowedWork, { recursive: true });
+    const snapshotPath = writeHostPolicySnapshot(stateDir, {
+      version: 1,
+      shiftId: 'shift-agent-ceil',
+      revision: 1,
+      approvedSignerKeyIds: [],
+      policy: {
+        defPolicy: 'enforce',
+        artifactPolicy: 'enforce',
+        allowCommandLane: false,
+        permissionModeCeiling: 'auto-safe',
+        allowedWorkdirRoots: [allowedWork],
+        allowedHarnesses: { fake: { models: '*', maxEffort: 'high' } },
+        pinnedDigests: { ['a'.repeat(64)]: { steps: '*' } },
+        defApprovalMode: 'pinned',
+        allowHubAutoFetch: false,
+      },
+      rosterOverrides: {
+        build: [{ harness: 'fake', model: 'm1', effort: 'medium' }],
+      },
+    });
+
+    const adapter = createFakeAdapter({ id: 'fake' });
+    useAdapter(adapter);
+    const definition = buildDef({
+      name: DEF,
+      inputs: [],
+      steps: [
+        {
+          name: 'builder',
+          consumes: [],
+          produces: ['out'],
+          body: TEMPLATE,
+          x: { harness: { id: 'fake', permissionMode: 'full-access' } },
+        },
+      ],
+    });
+    const local = {
+      ok: true as const,
+      step: definition.steps[0]!,
+      inputNames: [],
+      declaredInputs: [],
+      callsProducers: {},
+    };
+    const instructions: InstructionResolver = {
+      async resolveStep() { return local; },
+      async resolveHostedStep() { return local; },
+      async resolveCommand() { throw new Error('not a command'); },
+    };
+    const res = agentOrder({ defDigest: 'a'.repeat(64) });
+    const probe = probeHub({ responses: [res, noHold('ok')], def: DEF });
+    const errs: string[] = [];
+    const code = await run(
+      ['wf1/run1', '--origin', 'https://hub.example', '--heartbeat-interval', '20', '--confirm-interval', '1', '--submit-grace', '50'],
+      {
+        hub: probe.hub,
+        instructions,
+        signalHost: fakeSignalHost().host,
+        holderId: 'h:ceil',
+        cwd: allowedWork,
+        env: { ...process.env, HOME: dir, [HOST_POLICY_SNAPSHOT_ENV]: snapshotPath },
+        out: () => {},
+        err: (l) => errs.push(l),
+      },
+    );
+    assert.equal(code, 1);
+    assert.equal(adapter.calls.length, 0, 'harness must not launch when step mode exceeds host permissionModeCeiling');
+    assert.match(errs.join('\n'), /permissionModeCeiling|exceeds/i);
+  } finally {
+    clearHostPolicySnapshotCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
