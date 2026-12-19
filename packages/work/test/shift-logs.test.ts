@@ -46,6 +46,9 @@ import {
 } from '../src/shift/protocol.ts';
 import { stripAmbientOwenloopEnv } from './helpers/ambient-env.ts';
 
+// Capture before `beforeEach` calls `stripAmbientOwenloopEnv()`, which deletes `OWENLOOP_*`.
+const SHORT_SOCKET_TMP_BASE = process.env['OWENLOOP_COMMAND_SANDBOX'] === '1' ? tmpdir() : '/tmp';
+
 let root: string;
 let restoreEnv: () => void;
 beforeEach(() => {
@@ -1313,7 +1316,7 @@ test('runLogs resolves --shift across base, s/*, and host-managed h/* (offline a
   assert.deepEqual(slotOut.map((l) => (JSON.parse(l) as { run: string }).run), ['run_s1']);
 
   // 4. Live host-managed shift discovered by socket under h/* (even using a 4-hex id prefix).
-  const liveBase = mkdtempSync(join(process.env['OWENLOOP_COMMAND_SANDBOX'] === '1' ? tmpdir() : '/tmp', 'ol-hl-'));
+  const liveBase = mkdtempSync(join(SHORT_SOCKET_TMP_BASE, 'ol-hl-'));
   const liveHostDir = join(liveBase, 'h', 'beef01');
   mkdirSync(liveHostDir, { recursive: true });
   writeFileSync(
