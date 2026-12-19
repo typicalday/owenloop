@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.77](https://github.com/typicalday/owenloop/compare/v0.5.76...v0.5.77) (2026-12-19)
+
+
+### Performance Improvements
+
+* **shift,host:** wake immediately on clean child exit, align default cap to 5, throttle host no-op cursor bumps ([#482](https://github.com/typicalday/owenloop/issues/482)) ([e574616](https://github.com/typicalday/owenloop/commit/e5746161ae3862d45884bb6d389a8afc892f7f35))
+
 ## [0.5.76](https://github.com/typicalday/owenloop/compare/v0.5.75...v0.5.76) (2026-12-18)
 
 
