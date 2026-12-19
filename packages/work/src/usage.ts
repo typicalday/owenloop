@@ -43,7 +43,7 @@ Options:
                                  settings.defaultAccount, or 'default')
       --name <n>                 Shift name (default <hostname>/<cwd>)
       --workflow <id>            poll one hosted root workflow and its children
-      --cap <n>                  max in-flight exec children (default 3)
+      --cap <n>                  max in-flight children (default 5)
       --poll-interval <ms>       fixed wake poll cadence (default 5000 active, up to 60000 idle)
       --once                     bootstrap wake + one sweep, then exit (demo/e2e)
       --max-agents <n>           max in-flight agent-run children, separate from

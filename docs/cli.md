@@ -355,7 +355,7 @@ one loop sweep and exits instead of keeping the foreground daemon running.
 | `--origin <url>` | use this hub origin; otherwise use `hubOrigin` from the execution settings file; there is no hub-origin fallback |
 | `--as <account>` | use this Scoped Identity account; defaults to `default` |
 | `--name <n>` | use this shift name; otherwise generate one from the host and current directory with a process/shift suffix |
-| `--cap <n>` | dispatch capacity; precedence is flag, then `settings.dispatchCap`, then `3` |
+| `--cap <n>` | dispatch capacity; precedence is flag, then `settings.dispatchCap`, then `5` |
 | `--max-agents <n>` | concurrent agent limit; precedence is flag, then `settings.maxConcurrentAgents`, then `4` |
 | `--exec-reserve <n>` | slots inside `--cap` that `agent-run` children may never occupy, so an exec/command order always has room; precedence is flag, then `settings.execReserve`, then `1`. Clamped to `cap - 1`, so a `--cap 1` shift gets no reserve. `0` disables the reserve and lets agents fill the whole cap. This does not raise the total child ceiling — `--cap` still bounds every child. |
 | `--disk-floor <bytes>` | free space the shift requires on the volume holding its work root before it will START another order; precedence is flag, then `settings.diskFloorBytes`, then `1073741824` (1 GiB). A shift below the floor keeps polling and declines new work, writing one `low-disk` record per episode, and resumes by itself when space returns; children already running are left alone. `0` disables the check. This is a floor for starting work, not a promise that a particular step will fit. |

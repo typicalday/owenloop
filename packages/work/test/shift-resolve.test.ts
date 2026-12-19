@@ -54,10 +54,20 @@ test('public Shift daemon fails explicitly on Windows while direct Shift remains
 // C6 wired settings-file fallbacks into shift's cap + dir resolution. These pin
 // the precedence: CLI flag > env var > settings file > built-in default.
 
-test('resolveCap: --cap beats settings.dispatchCap beats the default 3', () => {
-  assert.equal(resolveCap(7, 5), 7); // flag wins
-  assert.equal(resolveCap(undefined, 5), 5); // settings when no flag
-  assert.equal(resolveCap(undefined, undefined), 3); // built-in default
+test('resolveCap: --cap beats settings.dispatchCap beats the default 5', () => {
+  assert.equal(resolveCap(7, 4), 7); // flag wins
+  assert.equal(resolveCap(undefined, 4), 4); // settings when no flag
+  assert.equal(resolveCap(undefined, undefined), 5); // built-in default
+});
+
+test('default cap aligns with default maxConcurrentAgents + execReserve so agent ceiling is 4', () => {
+  const cap = resolveCap(undefined, undefined);
+  const maxAgents = resolveMaxConcurrentAgents(undefined, undefined);
+  const execReserve = resolveExecReserve(undefined, undefined);
+  assert.equal(cap, 5);
+  assert.equal(maxAgents, 4);
+  assert.equal(execReserve, 1);
+  assert.equal(Math.min(maxAgents, cap - execReserve), 4);
 });
 
 test('resolveStateDirOverride: flag > OWENLOOP_STATE_DIR > settings; else undefined', () => {

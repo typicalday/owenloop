@@ -23,7 +23,7 @@ import { inspectSettings, KNOWN_SETTINGS_KEYS } from '../settings/settings.ts';
  * behaviour that does not exist.
  */
 const DEFAULT_NOTE: Partial<Record<(typeof KNOWN_SETTINGS_KEYS)[number], string>> = {
-  dispatchCap: '3',
+  dispatchCap: '5',
   execReserve: '1',
   localQueueHoldMs: '0',
   commandRouting: 'shift',

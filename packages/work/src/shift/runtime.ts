@@ -79,7 +79,7 @@ import { syncVerifiedEnrollments } from '../../../../src/crypto/trust-ops.ts';
 // implementation lives in the shared signals seam.
 export { installSignalHandlers, type SignalHost };
 
-const DEFAULT_CAP = 3;
+const DEFAULT_CAP = 5;
 const DEFAULT_POLL_MS = 5_000;
 const DEFAULT_IDLE_POLL_MAX_MS = 60_000;
 const DEFAULT_MAX_AGENTS = 4;

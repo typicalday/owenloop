@@ -447,6 +447,11 @@ export interface ShiftLoop {
    * A dispatched worker process ENDED. Frees the dispatch slot it held on every
    * terminal outcome, including a mid-turn completion that exits 0. This is the
    * primary release path; reconciliation remains the crash/restart backstop.
+   *
+   * On a clean exit (`exitStatus === 0` and no terminating signal) while the
+   * shift is neither draining nor stopped, this also resets idle polling and
+   * wakes the loop immediately so newly unblocked downstream steps dispatch
+   * without waiting out the remainder of the poll interval.
    */
   noteChildExited(exit: {
     workflow: string;
@@ -454,6 +459,8 @@ export interface ShiftLoop {
     step?: string;
     kind: 'exec' | 'agent-run';
     pid: number;
+    exitStatus?: number | null;
+    signal?: NodeJS.Signals | null;
   }): void;
   /**
    * A dispatched child exited non-zero. Charges one failure against that run's
@@ -3232,7 +3239,15 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	// The hub's closed-run report is authoritative but carries no record identity.
 	removeRecordUnderDispatchLock(run);
     },
-    noteChildExited: (exit: { workflow: string; run: string; step?: string; kind: 'exec' | 'agent-run'; pid: number }) => {
+    noteChildExited: (exit: {
+      workflow: string;
+      run: string;
+      step?: string;
+      kind: 'exec' | 'agent-run';
+      pid: number;
+      exitStatus?: number | null;
+      signal?: NodeJS.Signals | null;
+    }) => {
       pendingCandidates.delete(exit.run);
       let removed = false;
       try {
@@ -3260,6 +3275,15 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	kind: exit.kind,
 	pid: exit.pid,
       });
+      // Immediately check for newly unblocked downstream work after a clean
+      // child exit instead of sleeping out the rest of pollIntervalMs. Crash /
+      // signal / unknown exits intentionally stay on the normal poll cadence so
+      // broken commands or failing workers cannot hot-loop.
+      const cleanExit = exit.exitStatus === 0 && (exit.signal === undefined || exit.signal === null);
+      if (cleanExit && !draining && !stopped) {
+	resetIdlePolling();
+	wakeLoop();
+      }
     },
     noteWorkerFailure: (failure: WorkerFailure) => {
       const brakeKey = runBrakeKey.get(failure.run);

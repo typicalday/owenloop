@@ -5317,3 +5317,156 @@ test('metadata-unavailable and transient verification-failed release immediately
   assert.deepEqual(spawns.map((s) => s.run), ['run_meta_missing']);
   assert.equal(REFUSAL_COOLDOWN_MAX_MS, 300_000);
 });
+
+test('noteChildExited wakes sleeping shift immediately on clean exit (code 0) to dispatch next step', async () => {
+  cacheBuilderStep();
+  const orders = [wo('run_step_1', 'builder')];
+  let wakeIndex = 0;
+  const { hub } = mockHub({
+    wake: [
+      { changed: true, cursor: 1 },
+      { changed: true, cursor: 2 },
+    ],
+    perWf: agentWf(orders),
+  });
+  const baseWake = hub.wake.bind(hub);
+  hub.wake = async (...args) => {
+    wakeIndex += 1;
+    return baseWake(...args);
+  };
+  const { spawner, spawns } = fakeSpawner();
+  let sleepStarts = 0;
+  let sleepAbortedCount = 0;
+  const holder: { loop?: ShiftLoop } = {};
+
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    workflow: 'wf1',
+    cap: 5,
+    maxConcurrentAgents: 4,
+    pollIntervalMs: 30_000,
+    idlePollMaxMs: 60_000,
+    sleep: (_ms, signal) => new Promise<void>((resolve, reject) => {
+      sleepStarts += 1;
+      if (sleepStarts === 1) {
+        // First sleep after step 1 dispatched: simulate step 1 submitting step 2 and exiting 0 cleanly.
+        const rec = readChildRecords(stateDir)[0]!;
+        orders[0] = wo('run_step_2', 'builder');
+        queueMicrotask(() => {
+          holder.loop?.noteChildExited({
+            workflow: 'wf1',
+            run: rec.run,
+            step: 'builder',
+            kind: 'agent-run',
+            pid: rec.pid,
+            exitStatus: 0,
+            signal: null,
+          });
+        });
+      } else {
+        // Second sleep after step 2 dispatched: stop the loop cleanly.
+        queueMicrotask(() => holder.loop?.stop());
+      }
+      signal.addEventListener('abort', () => {
+        sleepAbortedCount += 1;
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      }, { once: true });
+    }),
+  }));
+  holder.loop = loop;
+
+  const code = await loop.run();
+  assert.equal(code, 0);
+  assert.equal(wakeIndex, 2, 'clean child exit woke the loop immediately for the next step');
+  assert.equal(sleepAbortedCount, 2, 'first sleep aborted by clean child exit, second by stop()');
+  assert.deepEqual(spawns.map((s) => s.run), ['run_step_1', 'run_step_2']);
+});
+
+test('noteChildExited does NOT wake sleeping shift on crash exit, signal kill, or while draining', async () => {
+  cacheBuilderStep();
+  const orders = [wo('run_crash', 'builder'), wo('run_signal', 'builder'), wo('run_drain', 'builder')];
+  const { hub } = mockHub({
+    wake: [{ changed: true, cursor: 1 }],
+    perWf: agentWf(orders),
+  });
+  const { spawner } = fakeSpawner();
+  let sleepStarts = 0;
+  let abortedDuringCrashCheck = false;
+  let abortedDuringDrainCheck = false;
+  const holder: { loop?: ShiftLoop } = {};
+
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    workflow: 'wf1',
+    cap: 5,
+    maxConcurrentAgents: 4,
+    pollIntervalMs: 30_000,
+    sleep: (_ms, signal) => new Promise<void>((resolve, reject) => {
+      sleepStarts += 1;
+      const attempt = sleepStarts;
+      let localAborted = false;
+      signal.addEventListener('abort', () => {
+        localAborted = true;
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      }, { once: true });
+
+      if (attempt === 1) {
+        const records = readChildRecords(stateDir);
+        const crashRec = records.find((r) => r.run === 'run_crash')!;
+        const signalRec = records.find((r) => r.run === 'run_signal')!;
+        queueMicrotask(() => {
+          // 1. Non-zero exit must free slot without waking the loop.
+          holder.loop?.noteChildExited({
+            workflow: 'wf1',
+            run: crashRec.run,
+            step: 'builder',
+            kind: 'agent-run',
+            pid: crashRec.pid,
+            exitStatus: 1,
+            signal: null,
+          });
+          // 2. Signal exit must free slot without waking the loop.
+          holder.loop?.noteChildExited({
+            workflow: 'wf1',
+            run: signalRec.run,
+            step: 'builder',
+            kind: 'agent-run',
+            pid: signalRec.pid,
+            exitStatus: null,
+            signal: 'SIGTERM',
+          });
+          abortedDuringCrashCheck = localAborted;
+          // Transition into draining so the next sleep tests clean exit while draining.
+          holder.loop?.drain?.(2);
+        });
+      } else {
+        const drainRec = readChildRecords(stateDir).find((r) => r.run === 'run_drain')!;
+        queueMicrotask(() => {
+          // 3. Clean exit while already draining must NOT wake the loop.
+          holder.loop?.noteChildExited({
+            workflow: 'wf1',
+            run: drainRec.run,
+            step: 'builder',
+            kind: 'agent-run',
+            pid: drainRec.pid,
+            exitStatus: 0,
+            signal: null,
+          });
+          abortedDuringDrainCheck = localAborted;
+          holder.loop?.stop();
+          resolve();
+        });
+      }
+    }),
+  }));
+  holder.loop = loop;
+
+  const code = await loop.run();
+  assert.equal(code, 0);
+  assert.equal(sleepStarts, 2);
+  assert.equal(abortedDuringCrashCheck, false, 'crash and signal exits must not abort poll sleep');
+  assert.equal(abortedDuringDrainCheck, false, 'clean exit while draining must not abort poll sleep');
+  assert.equal(readChildRecords(stateDir).length, 0);
+});
