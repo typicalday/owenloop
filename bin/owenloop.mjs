@@ -63,6 +63,33 @@ function drain(stream) {
 process.stdout.on('error', handleStreamError);
 process.stderr.on('error', handleStreamError);
 
+// Node 22+ emits `ExperimentalWarning: SQLite is an experimental feature...` on
+// stderr whenever `node:sqlite` loads. Suppress only that specific warning so
+// CLI stderr stays clean for scripts and operators, forwarding all other
+// warnings unchanged.
+const originalEmitWarning = process.emitWarning.bind(process);
+process.emitWarning = function emitWarningFiltered(warning, ...rest) {
+  const first = rest[0];
+  const type =
+    typeof first === 'string'
+      ? first
+      : first !== null && typeof first === 'object' && typeof first.type === 'string'
+        ? first.type
+        : warning instanceof Error
+          ? warning.name
+          : undefined;
+  const message =
+    typeof warning === 'string'
+      ? warning
+      : warning instanceof Error
+        ? warning.message
+        : '';
+  if (type === 'ExperimentalWarning' && /SQLite is an experimental feature/i.test(message)) {
+    return;
+  }
+  return originalEmitWarning(warning, ...rest);
+};
+
 const { mainAsync } = await import('../dist/src/cli.js');
 mainAsync(process.argv.slice(2)).then(async (code) => {
   await Promise.all([drain(process.stdout), drain(process.stderr)]);

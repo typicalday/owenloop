@@ -98,6 +98,7 @@ import { computeRateLimitBackoffMs } from '../../../../src/rate-limit-backoff.ts
 import { sessionsPath } from '../harness/session-store.ts';
 import { checkHost, type HostFault } from './host-preflight.ts';
 import { formatBytes, type DiskSpace } from './disk-floor.ts';
+import { normalizeScopes } from './scopes.ts';
 import type { Spawner, WorkerFailure } from './spawn.ts';
 import {
   stampShiftEvent,
@@ -133,6 +134,8 @@ export interface ShiftLoopOptions {
   /** Serve crews this shift accepts (sent to presence + whats_next). INITIAL
    *  value only — live-mutable via the `ShiftLoop.setShift` (MCP `clock_in`). */
   serveCrews: string[];
+  /** Optional run scopes this shift accepts (sent to presence + whats_next when non-empty). */
+  serveScopes?: string[];
   /** Separate command-only polling; never changes grants or agent routing. */
   serveCommands?: boolean;
   /** Shift name for presence. INITIAL value only — live-mutable via
@@ -378,6 +381,13 @@ interface SweepResult {
    * and never make progress.
    */
   releasedForCapacity: boolean;
+  /**
+   * True when this sweep ran with `worker_kinds: ['command']` or released an
+   * agent order due to `agent-cap-full` while `agentRoom <= 0` (and `ceiling > 0`).
+   * Used to defer re-sweeping for agent work until an agent exits (`agentRoom > 0`)
+   * instead of spinning `sweepOwed = true` on every tick.
+   */
+  agentFiltered: boolean;
 }
 
 export interface ShiftLoop {
@@ -404,6 +414,8 @@ export interface ShiftLoop {
   getShift(): { name: string; serveCrews: string[] };
   /** The derived serving set currently advertised to the hub. */
   getServeCapabilities(): string[];
+  /** Optional run scopes this shift filters for (empty means unfiltered). */
+  getServeScopes?(): string[];
   /** Set the live shift identity (the socket `clock_in` operation). A field left ABSENT is
    *  left unchanged; `serveCrews: []` explicitly means "all crews". Also makes the
    *  next presence ping due immediately, so the new identity reaches the hub on the
@@ -528,6 +540,7 @@ export interface ShiftLoop {
   reconfigure?(next: {
     revision: number;
     crews: string[];
+    scopes?: string[];
     maxConcurrentAgents?: number;
     dispatchCap?: number;
   }): { name: string; serveCrews: string[]; appliedRevision: number };
@@ -931,6 +944,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
   // nor a caller of getShift/setShift can mutate the other's state afterward.
   let shiftName = opts.name;
   let serveCrews = [...opts.serveCrews];
+  let serveScopes = normalizeScopes(opts.serveScopes);
   let serveCapabilities: string[] = [];
   let initial = true;
   let servingGeneration = 0;
@@ -999,12 +1013,19 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
   /** A changed wake whose sweep was skipped or failed must be retried after the
    * cursor is adopted; otherwise the next unchanged wake hides that work. */
   let sweepOwed = false;
+  /**
+   * Set when a sweep withheld or released agent work while `agentRoom <= 0`
+   * (with `ceiling > 0`). Re-triggers a sweep as soon as an agent exits and
+   * `agentRoom > 0`, without spinning `sweepOwed` on every tick while full.
+   */
+  let agentSweepOwed = false;
   /** Earliest monotonic time at which a braked step becomes dispatchable again.
    * Drives a sweep without a hub cursor move, so a brake never waits forever. */
   let brakeSweepDueAt: number | undefined;
   function hasWorkToPoll(): boolean {
     const refusalDue = refusalCooldownDueAt !== undefined && monotonicNow() >= refusalCooldownDueAt;
-    return pendingCandidates.size > 0 || sweepOwed || sweptServingGeneration !== servingGeneration
+    return pendingCandidates.size > 0 || sweepOwed || (agentSweepOwed && agentLane().ceiling > 0)
+      || sweptServingGeneration !== servingGeneration
       || brakeSweepDueAt !== undefined || capacityCooldownDueAt !== undefined || refusalDue;
   }
   /**
@@ -2115,8 +2136,9 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     const polled = new Set<string>();
     const openRuns = new Set<string>();
     let complete = true;
-    let unfiltered = serveCrews.length === 0;
+    let unfiltered = serveCrews.length === 0 && serveScopes.length === 0 && !opts.serveCommands;
     let releasedForCapacity = false;
+    let agentFiltered = false;
     let remaining = budget;
     const liveRuns = new Set([...live.map((r) => r.run), ...reserved.map((r) => r.run)]);
 
@@ -2153,10 +2175,23 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       instances = [{ workflow: opts.workflow }];
     } else {
       try {
+	const inboxServeScopes = [...serveScopes];
+	const inboxWorkerKinds = !opts.serveCommands && agentRoom <= 0 && remaining > 0
+	  ? (['command'] as ('agent' | 'command')[])
+	  : undefined;
+	if (inboxWorkerKinds !== undefined) {
+	  unfiltered = false;
+	  if (ceiling > 0) agentFiltered = true;
+	}
 	const inbox = await hubCall('inbox whats_next', (signal) =>
-	  opts.hub.whatsNext({ serve_capabilities: [...serveCapabilities], ...(opts.serveCommands ? { serve_commands: true } : {}) }, signal));
+	  opts.hub.whatsNext({
+	    serve_capabilities: [...serveCapabilities],
+	    ...(inboxServeScopes.length > 0 ? { serve_scopes: inboxServeScopes } : {}),
+	    ...(inboxWorkerKinds !== undefined ? { worker_kinds: inboxWorkerKinds } : {}),
+	    ...(opts.serveCommands ? { serve_commands: true } : {}),
+	  }, signal));
 	if (scopeNarrowedGeneration !== sweepNarrowedGen) {
-	  return { dispatched, polled, openRuns, complete: false, unfiltered: false, releasedForCapacity };
+	  return { dispatched, polled, openRuns, complete: false, unfiltered: false, releasedForCapacity, agentFiltered };
 	}
 	instances = (inbox.instances ?? []).map((inbox) => ({ workflow: inbox.workflow, inbox }));
       } catch (e) {
@@ -2170,7 +2205,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	// that omission is what distinguishes the untargeted inbox call from a
 	// per-workflow one, since `HubErrorEvent.workflow` is optional.
 	emit({ type: 'hub-error', op: 'whats_next', message: errMsg(e) });
-	return { dispatched, polled, openRuns, complete: false, unfiltered: false, releasedForCapacity };
+	return { dispatched, polled, openRuns, complete: false, unfiltered: false, releasedForCapacity, agentFiltered };
       }
     }
 
@@ -2224,9 +2259,19 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       // immediately re-claiming this stable step while the same capacity class
       // remains unavailable; it neither replaces server Retry-After backoff
       // nor the worker-failure brake.
-      if (reason === 'dispatch-cap-full' || reason === 'agent-cap-full') {
+      if (reason === 'dispatch-cap-full') {
 	armCapacityCooldown(workflow, order, reason);
 	releasedForCapacity = true;
+      } else if (reason === 'agent-cap-full') {
+	armCapacityCooldown(workflow, order, reason);
+	// Defense-in-depth for hubs that ignore `worker_kinds`: do not spin
+	// `sweepOwed = true` immediately while `agentRoom <= 0`; re-arm once an
+	// agent exits (`agentRoom > 0`) or `capacityCooldownDue` fires.
+	if (agentRoom > 0) {
+	  releasedForCapacity = true;
+	} else if (ceiling > 0) {
+	  agentFiltered = true;
+	}
       }
     };
     const releaseStaleOrders = async (workflow: string, staleOrders: readonly WorkOrder[]): Promise<void> => {
@@ -2276,8 +2321,16 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       const requestStartedAt = monotonicNow();
       const requestNarrowedGen = scopeNarrowedGeneration;
       const requestServeCrews = [...serveCrews];
+      const requestServeScopes = [...serveScopes];
       const requestServeCapabilities = [...serveCapabilities];
-      if (requestServeCrews.length > 0) unfiltered = false;
+      const requestWorkerKinds = !opts.serveCommands && agentRoom <= 0 && remaining > 0
+	? (['command'] as ('agent' | 'command')[])
+	: undefined;
+      if (requestWorkerKinds !== undefined) {
+	unfiltered = false;
+	if (ceiling > 0) agentFiltered = true;
+      }
+      if (requestServeCrews.length > 0 || requestServeScopes.length > 0) unfiltered = false;
       let resolveBarrier!: () => void;
       const barrier = {
 	narrowedGeneration: requestNarrowedGen,
@@ -2291,6 +2344,8 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	      workflow: wf,
 	      serve_crews: requestServeCrews,
 	      serve_capabilities: requestServeCapabilities,
+	      ...(requestServeScopes.length > 0 ? { serve_scopes: requestServeScopes } : {}),
+	      ...(requestWorkerKinds !== undefined ? { worker_kinds: requestWorkerKinds } : {}),
 	      ...(opts.serveCommands ? { serve_commands: true } : {}),
 	    }, signal));
 	} catch (e) {
@@ -2605,7 +2660,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     }
 
     if (abortedByScopeChange) {
-      return { dispatched, polled: new Set(), openRuns: new Set(), complete: false, unfiltered: false, releasedForCapacity };
+      return { dispatched, polled: new Set(), openRuns: new Set(), complete: false, unfiltered: false, releasedForCapacity, agentFiltered };
     }
 
     // 'braked' and 'failed' are deliberately NOT queued into pendingCandidates:
@@ -2671,7 +2726,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       }
     }
 
-    return { dispatched, polled, openRuns, complete, unfiltered, releasedForCapacity };
+    return { dispatched, polled, openRuns, complete, unfiltered, releasedForCapacity, agentFiltered };
   }
 
   /**
@@ -2875,6 +2930,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
           opts.hub.presencePing({
             name: shiftName,
             serve_crews: serveCrews,
+            ...(serveScopes.length > 0 ? { serve_scopes: [...serveScopes] } : {}),
             serve_capabilities: [...serveCapabilities],
             ...(opts.shiftId !== undefined ? { shift_id: opts.shiftId } : {}),
             ...(opts.startedAt !== undefined ? { started_at: opts.startedAt } : {}),
@@ -2987,8 +3043,9 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     const refusalCooldownDue = refusalCooldownDueAt !== undefined && monotonicNow() >= refusalCooldownDueAt;
     // A new serving filter can expose an existing order without a hub event.
     const servingFiltersChangedSinceSweep = sweptServingGeneration !== servingGeneration;
+    const agentSweepReady = agentSweepOwed && agentRoom > 0;
     const wantSweep = wakeSucceeded && k > 0 && (
-      changed || sweepOwed || servingFiltersChangedSinceSweep || brakeDue || capacityCooldownDue || capacityBecameReady || refusalCooldownDue
+      changed || sweepOwed || agentSweepReady || servingFiltersChangedSinceSweep || brakeDue || capacityCooldownDue || capacityBecameReady || refusalCooldownDue
     );
     /*
      * Measured ONLY when a sweep would otherwise happen, so a parked or
@@ -3027,6 +3084,11 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       const sweepGeneration = servingGeneration;
       swept = await sweep(k, live, reserved);
       sweptServingGeneration = sweepGeneration;
+      if (swept.agentFiltered) {
+        agentSweepOwed = true;
+      } else if (swept.complete && agentRoom > 0) {
+        agentSweepOwed = false;
+      }
       // A COMPLETE sweep that handed work back for capacity is still unfinished
       // business. Without this the assignment below would clear the very signal
       // the release just raised, and the released order would wait for a cursor
@@ -3174,6 +3236,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     },
     getShift: () => ({ name: shiftName, serveCrews: [...serveCrews] }),
     getServeCapabilities: () => [...serveCapabilities],
+    getServeScopes: () => [...serveScopes],
     setShift: (next: { name?: string; serveCrews?: string[] }) => {
       if (next.name !== undefined) shiftName = next.name;
       if (next.serveCrews !== undefined) {
@@ -3321,6 +3384,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     reconfigure: (next: {
       revision: number;
       crews: string[];
+      scopes?: string[];
       maxConcurrentAgents?: number;
       dispatchCap?: number;
     }) => {
@@ -3328,8 +3392,20 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       const crewsChanged =
         next.crews.length !== previousCrews.length ||
         next.crews.some((crew, index) => crew !== previousCrews[index]);
-      const narrowed = didScopeNarrow(previousCrews, next.crews);
+      const crewsNarrowed = didScopeNarrow(previousCrews, next.crews);
       serveCrews = [...next.crews];
+
+      let scopesChanged = false;
+      let scopesNarrowed = false;
+      if (next.scopes !== undefined) {
+        const nextScopes = normalizeScopes(next.scopes);
+        scopesChanged =
+          nextScopes.length !== serveScopes.length ||
+          nextScopes.some((scope, index) => scope !== serveScopes[index]);
+        scopesNarrowed = didScopeNarrow(serveScopes, nextScopes);
+        serveScopes = nextScopes;
+      }
+
       if (next.dispatchCap !== undefined) {
         cap = next.dispatchCap;
       }
@@ -3339,12 +3415,12 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       draining = false;
       appliedRevision = next.revision;
       refreshServeCapabilities();
-      if (narrowed) {
+      if (crewsNarrowed || scopesNarrowed) {
         scopeNarrowedGeneration++;
         const releaseTask = flushStalePendingCandidates();
         pendingScopeReleases = pendingScopeReleases.then(() => releaseTask, () => releaseTask);
       }
-      if (crewsChanged) servingFiltersChanged();
+      if (crewsChanged || scopesChanged) servingFiltersChanged();
       lastPresence = Number.NEGATIVE_INFINITY;
       presenceGeneration++;
       resetIdlePolling();

@@ -9,6 +9,7 @@
 import { createHash } from 'node:crypto';
 import { parseCapabilityPattern } from '../../../../src/capabilities.ts';
 import type { DesiredShift, DesiredShiftState, RosterCandidateWire } from '../hub/types.ts';
+import { validateScopeList } from '../shift/scopes.ts';
 import {
   DEFAULT_HOST_DISPATCH_CAP,
   DEFAULT_HOST_MAX_CONCURRENT_AGENTS,
@@ -22,6 +23,7 @@ const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 export type ViolationDimension =
   | 'crew'
+  | 'scope'
   | 'capability'
   | 'harness'
   | 'model'
@@ -146,6 +148,50 @@ export function validateDesiredShift(
             detail: `crew '${crew}' is not in allowedCrews`,
           });
         }
+      }
+    }
+  }
+
+  // Optional run scopes filter (accepts Hub's `scopes` or `serveScopes`)
+  const parseScopesField = (raw: unknown, fieldName: string): string[] | undefined => {
+    if (raw === undefined || raw === null) return undefined;
+    const checked = validateScopeList(raw, fieldName);
+    if (!checked.ok) {
+      for (const detail of checked.errors) {
+        violations.push({ dimension: 'shape', detail });
+      }
+      return undefined;
+    }
+    return checked.scopes;
+  };
+  const parsedScopes = parseScopesField(rawShift['scopes'], 'scopes');
+  const parsedServeScopes = parseScopesField(rawShift['serveScopes'], 'serveScopes');
+  if (parsedScopes !== undefined && parsedServeScopes !== undefined) {
+    const same =
+      parsedScopes.length === parsedServeScopes.length &&
+      parsedScopes.every((s, idx) => s === parsedServeScopes[idx]);
+    if (!same) {
+      violations.push({
+        dimension: 'shape',
+        detail: 'scopes and serveScopes disagree when both are provided',
+      });
+    }
+  }
+  const scopes = parsedScopes ?? parsedServeScopes;
+  if (policy.allowedScopes !== undefined) {
+    const effectiveScopes = scopes ?? [];
+    if (effectiveScopes.length === 0 && desiredState !== 'stopped') {
+      violations.push({
+        dimension: 'scope',
+        detail: 'scopes must be non-empty when host policy restricts allowedScopes',
+      });
+    }
+    for (const scope of effectiveScopes) {
+      if (!policy.allowedScopes.includes(scope)) {
+        violations.push({
+          dimension: 'scope',
+          detail: `scope '${scope}' is not in allowedScopes`,
+        });
       }
     }
   }
@@ -295,6 +341,7 @@ export function validateDesiredShift(
     name: name as string,
     desiredState: desiredState as DesiredShiftState,
     crews,
+    ...(scopes !== undefined && scopes.length > 0 ? { scopes } : {}),
     ...(Object.keys(normalizedOverrides).length > 0 ? { rosterOverrides: normalizedOverrides } : {}),
     ...(typeof presetId === 'string' || presetId === null ? { presetId } : {}),
     ...(typeof maxConcurrentAgents === 'number' || maxConcurrentAgents === null ? { maxConcurrentAgents } : {}),

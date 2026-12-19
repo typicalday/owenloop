@@ -266,6 +266,8 @@ export function createHubClient(opts: HubClientOptions): HubClient {
 	: completeGroups ? 'complete_groups/v1/whats_next' : 'whats_next';
       const body = req.serve_commands ? req : {
 	...req,
+	...(req.serve_scopes !== undefined && req.serve_scopes.length > 0 ? { serve_scopes: req.serve_scopes } : {}),
+	...(req.worker_kinds !== undefined && req.worker_kinds.length > 0 ? { worker_kinds: req.worker_kinds } : {}),
 	...(opts.reviewerFeedback ? { reviewer_feedback: 'lease-v1' } : {}),
 	...(completeGroups ? { complete_groups: 'question-hold-v1' } : {}),
       };

@@ -35,6 +35,7 @@ import {
   type ShiftStatus,
 } from './protocol.ts';
 import { shiftSocketAddress, shiftStartupLockPath } from './socket-address.ts';
+import { validateScopeList } from './scopes.ts';
 import { truncateEventToBytes } from './truncate.ts';
 
 export interface ShiftDaemonOptions {
@@ -390,6 +391,15 @@ function validateRequest(value: unknown): ShiftRequest | ShiftError {
       const trimmed = (raw as string).trim();
       if (!deduped.includes(trimmed)) deduped.push(trimmed);
     }
+    const rawScopes = obj['scopes'];
+    let scopes: string[] | undefined;
+    if (rawScopes !== undefined) {
+      const checked = validateScopeList(rawScopes, 'reconfigure scopes');
+      if (!checked.ok) {
+        return errorResponse(checked.errors[0]!);
+      }
+      scopes = checked.scopes;
+    }
     const maxConcurrentAgents = obj['maxConcurrentAgents'];
     if (
       maxConcurrentAgents !== undefined &&
@@ -412,6 +422,7 @@ function validateRequest(value: unknown): ShiftRequest | ShiftError {
       op: 'reconfigure',
       revision,
       crews: deduped,
+      ...(scopes !== undefined ? { scopes } : {}),
       ...(maxConcurrentAgents !== undefined ? { maxConcurrentAgents } : {}),
       ...(dispatchCap !== undefined ? { dispatchCap } : {}),
       ...(controlToken !== undefined ? { controlToken } : {}),
@@ -467,6 +478,8 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
 
   const status = (): ShiftStatus => {
     const shift = opts.loop.getShift();
+    const serveScopes = opts.loop.getServeScopes?.() ?? [];
+    const scopesField = serveScopes.length > 0 ? { serve_scopes: serveScopes } : {};
     const snapshot = opts.loop.getStatusSnapshot?.();
     const braked = opts.loop.getBrakedSteps?.();
     const brakedField = braked !== undefined && braked.length > 0 ? { braked_steps: braked } : {};
@@ -480,6 +493,7 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
         ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
         ...(opts.workflow !== undefined ? { workflow: opts.workflow } : {}),
         serve_crews: shift.serveCrews,
+        ...scopesField,
         cap: snapshot.cap,
         free: snapshot.free,
         running: snapshot.running,
@@ -501,6 +515,7 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
       ...(opts.workflow !== undefined ? { workflow: opts.workflow } : {}),
       serve_crews: shift.serveCrews,
+      ...scopesField,
       ...capacity(),
       agent_ceiling: opts.loop.agentCeiling(),
       attended_at: opts.loop.getAttendedAt() ?? null,
@@ -667,10 +682,12 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
 
   const finalClear = async (): Promise<void> => {
     const shift = opts.loop.getShift();
+    const serveScopes = opts.loop.getServeScopes?.() ?? [];
     try {
       await opts.hub.presencePing({
         name: shift.name,
         serve_crews: shift.serveCrews,
+        ...(serveScopes.length > 0 ? { serve_scopes: serveScopes } : {}),
 	serve_capabilities: opts.loop.getServeCapabilities(),
         ...(opts.shiftId !== undefined ? { shift_id: opts.shiftId } : {}),
         started_at: opts.startedAt,
@@ -870,6 +887,7 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
         opts.loop.reconfigure?.({
           revision: parsed.revision,
           crews: parsed.crews,
+          ...(parsed.scopes !== undefined ? { scopes: parsed.scopes } : {}),
           ...(parsed.maxConcurrentAgents !== undefined ? { maxConcurrentAgents: parsed.maxConcurrentAgents } : {}),
           ...(parsed.dispatchCap !== undefined ? { dispatchCap: parsed.dispatchCap } : {}),
         });

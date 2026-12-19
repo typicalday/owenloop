@@ -668,3 +668,32 @@ test('hub client: api/host envelope desired_shifts and report_state wire shapes'
     return true;
   });
 });
+
+test('whatsNext forwards optional worker_kinds and serve_scopes and omits them when absent', async () => {
+  const captured: Captured[] = [];
+  const c = client(fakeFetch(captured, { body: { text: 'ok', orders: [] } }));
+
+  await c.whatsNext({
+    workflow: 'wf1',
+    serve_crews: ['eng'],
+    serve_scopes: ['repo-a', 'repo-b'],
+    worker_kinds: ['command'],
+    serve_capabilities: ['build'],
+  });
+  assert.deepEqual(captured[0]!.body, {
+    workflow: 'wf1',
+    serve_crews: ['eng'],
+    serve_scopes: ['repo-a', 'repo-b'],
+    worker_kinds: ['command'],
+    serve_capabilities: ['build'],
+  });
+
+  await c.whatsNext({
+    serve_capabilities: ['build'],
+  });
+  assert.deepEqual(captured[1]!.body, {
+    serve_capabilities: ['build'],
+  });
+  assert.equal(Object.hasOwn(captured[1]!.body as object, 'worker_kinds'), false);
+  assert.equal(Object.hasOwn(captured[1]!.body as object, 'serve_scopes'), false);
+});

@@ -212,11 +212,40 @@ export function createTrustedInputV2Admission(args: {
     }
     signal?.throwIfAborted();
     canonicalWorkflow ??= direct.workflow;
+    const immutableClaimPacket = (order: OrderPacket) => ({
+      workflow: order.workflow, run: order.run, step: order.step, key: order.key,
+      index: order.index ?? null, defDigest: order.defDigest,
+      inputs: order.inputs, outputs: order.outputs, consumes: order.consumes,
+      consumedFingerprint: order.consumedFingerprint ?? null, workdir: order.workdir ?? null,
+      cause: order.cause ?? null,
+      offer: Object.fromEntries(CLAIM_FACING_FIELDS.filter(field => Object.hasOwn(order, field))
+	.map(field => [field, (order as unknown as Record<string, unknown>)[field]])),
+      owes: order.owes.map(owed => ({
+        path: owed.path,
+        version: owed.version ?? null,
+        judgmentRejects: owed.judgmentRejects,
+        // Same-claim schema validation rejections keep the claim open and mutate
+        // `owes[].schemaRejects` and append engine validation `schema-reject`
+        // entries to `owes[].reasons`. `dynamic()` above still enforces exact
+        // equality between `privateOrder` and Service v2 on every read, while
+        // the cross-call `packetDigest` stays strictly bound to immutable claim
+        // inputs, order identity, owed paths/versions, and all non-schema-reject
+        // rework feedback.
+        reasons: owed.reasons.filter(
+          (entry) => !(
+            entry.action === 'schema-reject' &&
+            entry.kind === 'validation' &&
+            entry.by === 'engine' &&
+            entry.requested === undefined
+          ),
+        ),
+      })),
+    });
     return {
       ok: true,
       order: privateOrder,
       step,
-      packetDigest: valueDigestHex(dynamic(direct)),
+      packetDigest: valueDigestHex(immutableClaimPacket(direct)),
       witnessDigest: bound.witnessDigest,
       observedAt: started.wall,
       expiresAt: started.wall + MAX_OBSERVATION_MS,

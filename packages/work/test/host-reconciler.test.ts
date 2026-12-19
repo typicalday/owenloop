@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { createHostLoop } from '../src/host/loop.ts';
 import type { HostPolicy } from '../src/host/policy.ts';
 import {
+  buildManagedShiftSpawnArgs,
   reconcileDesiredShifts,
   type ObservedChildShift,
   type ReconcilerDeps,
@@ -12,7 +13,7 @@ import {
   buildHostPolicySnapshot,
   type ManagedShiftPolicySnapshot,
 } from '../src/host/snapshot.ts';
-import { deriveHostShiftId6 } from '../src/host/validator.ts';
+import { deriveHostShiftId6, validateDesiredShift } from '../src/host/validator.ts';
 import type { HubClient } from '../src/hub/client.ts';
 import {
   HubError,
@@ -977,4 +978,171 @@ test('host loop: applies positive poll jitter and preserves 429 exponential back
   assert.equal(sleeps[1], 22_000);
   // Attempt 3 (clean iteration): streak resets, normal jittered poll = 5_000 + 0.5 * 1_000 = 5_500.
   assert.equal(sleeps[2], 5_500);
+});
+
+test('host validator and reconciler thread optional scopes through validation, drift detection, snapshot, and reconfigure', async () => {
+  const policy = samplePolicy();
+  const makeDesired = (overrides: Partial<DesiredShift> = {}): DesiredShift => ({
+    id: 'shift-a',
+    name: 'shift-a',
+    desiredState: 'running',
+    crews: ['alpha'],
+    revision: 1,
+    ...overrides,
+  });
+
+  // Accepts both `scopes` and `serveScopes`, trims/dedupes/sorts canonically, and rejects invalid shapes.
+  const okScopes = validateDesiredShift(policy, makeDesired({ scopes: [' repo-b ', 'repo-a', 'repo-b'] }));
+  assert.equal(okScopes.ok, true);
+  if (okScopes.ok) assert.deepEqual(okScopes.shift.scopes, ['repo-a', 'repo-b']);
+
+  const okServeScopes = validateDesiredShift(policy, makeDesired({ serveScopes: ['repo-x'] }));
+  assert.equal(okServeScopes.ok, true);
+  if (okServeScopes.ok) assert.deepEqual(okServeScopes.shift.scopes, ['repo-x']);
+
+  assert.equal(validateDesiredShift(policy, makeDesired({ scopes: ['repo-a'], serveScopes: ['repo-b'] })).ok, false);
+  for (const bad of [[''], ['-leading-dash'], ['line\nbreak'], ['ctrl\x07char'], ['x'.repeat(201)]]) {
+    assert.equal(validateDesiredShift(policy, makeDesired({ scopes: bad })).ok, false);
+  }
+
+  // HostPolicy.allowedScopes ceiling denies unfiltered shifts and out-of-policy scopes.
+  const scopedPolicy: HostPolicy = { ...policy, allowedScopes: ['repo-a', 'repo-b'] };
+  assert.equal(validateDesiredShift(scopedPolicy, makeDesired({})).ok, false);
+  assert.equal(validateDesiredShift(scopedPolicy, makeDesired({ scopes: ['repo-c'] })).ok, false);
+  assert.equal(validateDesiredShift(scopedPolicy, makeDesired({ scopes: ['repo-a'] })).ok, true);
+  assert.throws(
+    () => buildHostPolicySnapshot({ shiftId: 'shift-a', revision: 1, policy: scopedPolicy, shiftCrews: ['alpha'] }),
+    /cannot omit scopes/,
+  );
+  assert.throws(
+    () =>
+      buildHostPolicySnapshot({
+        shiftId: 'shift-a',
+        revision: 1,
+        policy: scopedPolicy,
+        shiftCrews: ['alpha'],
+        shiftScopes: ['repo-c'],
+      }),
+    /not in host policy allowedScopes/,
+  );
+
+  // Reconciler spawns with scopes, persists shiftScopes in snapshot, narrows live, and restarts cleanly on widen/clear.
+  const spawnedShifts: DesiredShift[] = [];
+  const reconfigCalls: Array<{ revision: number; crews: string[]; scopes?: string[] }> = [];
+  const endedSockets: string[] = [];
+  const persisted = new Map<string, ManagedShiftPolicySnapshot>();
+  const live = new Map<string, ObservedChildShift>();
+
+  const deps: ReconcilerDeps = {
+    policy,
+    baseStateDir: '/tmp/base',
+    readSnapshot: (shiftId) => {
+      const snap = persisted.get(shiftId);
+      return snap === undefined ? { kind: 'missing' } : { kind: 'present', snapshot: snap };
+    },
+    writeSnapshot: (snap) => {
+      persisted.set(snap.shiftId, snap);
+      return `/tmp/base/h-policy/${deriveHostShiftId6(snap.shiftId)}.json`;
+    },
+    spawnShift: async (params) => {
+      spawnedShifts.push(params.shift);
+      const id6 = deriveHostShiftId6(params.shift.id);
+      const status = makeShiftStatus({
+        name: params.shift.name,
+        serve_crews: params.shift.crews,
+        ...(params.shift.scopes !== undefined ? { serve_scopes: params.shift.scopes } : {}),
+        applied_revision: params.shift.revision,
+      });
+      live.set(id6, { id6, stateDir: params.stateDir, socketPath: params.socketPath, status });
+      return status;
+    },
+    reconfigureShift: async (socketPath, params) => {
+      reconfigCalls.push({ revision: params.revision, crews: params.crews, ...(params.scopes !== undefined ? { scopes: params.scopes } : {}) });
+      for (const entry of live.values()) {
+        if (entry.socketPath === socketPath) {
+          entry.status = {
+            ...entry.status,
+            serve_crews: params.crews,
+            ...(params.scopes !== undefined && params.scopes.length > 0
+              ? { serve_scopes: params.scopes }
+              : { serve_scopes: undefined }),
+            applied_revision: params.revision,
+          };
+          return entry.status;
+        }
+      }
+      throw new Error('missing');
+    },
+    drainShift: async () => makeShiftStatus({ draining: true }),
+    endShift: async (socketPath) => {
+      endedSockets.push(socketPath);
+    },
+  };
+
+  const s1 = makeDesired({ scopes: ['repo-b', 'repo-a'] });
+  await reconcileDesiredShifts([s1], [], deps);
+  assert.equal(spawnedShifts.length, 1);
+  assert.deepEqual(spawnedShifts[0]!.scopes, ['repo-a', 'repo-b']);
+  assert.deepEqual(persisted.get('shift-a')?.policy.shiftScopes, ['repo-a', 'repo-b']);
+
+  // Canonical order-insensitivity: ['repo-a', 'repo-b'] vs ['repo-b', 'repo-a'] is an idempotent no-op.
+  await reconcileDesiredShifts([makeDesired({ scopes: ['repo-a', 'repo-b'] })], [...live.values()], deps);
+  assert.equal(reconfigCalls.length, 0);
+  assert.equal(endedSockets.length, 0);
+
+  // Strict scope narrowing at same revision triggers live reconfigure + updated snapshot (no restart).
+  const s1Narrowed = makeDesired({ scopes: ['repo-a'] });
+  await reconcileDesiredShifts([s1Narrowed], [...live.values()], deps);
+  assert.deepEqual(reconfigCalls, [{ revision: 1, crews: ['alpha'], scopes: ['repo-a'] }]);
+  assert.equal(endedSockets.length, 0);
+  assert.deepEqual(persisted.get('shift-a')?.policy.shiftScopes, ['repo-a']);
+
+  // Widening scopes beyond sealed shiftScopes requires a clean restart (end + snapshot + respawn), never live widen!
+  const s1Widened = makeDesired({ scopes: ['repo-a', 'repo-b'], revision: 2 });
+  await reconcileDesiredShifts([s1Widened], [...live.values()], deps);
+  assert.equal(reconfigCalls.length, 1, 'widening must NOT use live reconfigure');
+  assert.equal(endedSockets.length, 1);
+  assert.equal(spawnedShifts.length, 2);
+  assert.deepEqual(persisted.get('shift-a')?.policy.shiftScopes, ['repo-a', 'repo-b']);
+
+  // Clearing scopes back to unfiltered ALSO requires a clean restart (end + snapshot + respawn)!
+  const s1Unfiltered = makeDesired({ revision: 3 });
+  await reconcileDesiredShifts([s1Unfiltered], [...live.values()], deps);
+  assert.equal(reconfigCalls.length, 1, 'clearing scopes must NOT use live reconfigure');
+  assert.equal(endedSockets.length, 2);
+  assert.equal(spawnedShifts.length, 3);
+  assert.equal(persisted.get('shift-a')?.policy.shiftScopes, undefined);
+
+  // buildManagedShiftSpawnArgs passes safe `--scope=<scope>` flags in canonical sorted order.
+  const spawnArgs = buildManagedShiftSpawnArgs(
+    '/bin/owenloop',
+    {
+      shift: makeDesired({ scopes: ['repo-b', 'repo-a'] }),
+      stateDir: '/tmp/base/h/abc123',
+      socketPath: '/tmp/base/h/abc123/shift.sock',
+      snapshotPath: '/tmp/base/h-policy/abc123.json',
+      effectiveDispatchCap: 4,
+      effectiveMaxConcurrentAgents: 2,
+    },
+    { origin: 'https://hub.example', account: 'default' },
+  );
+  assert.deepEqual(spawnArgs, [
+    '/bin/owenloop',
+    'shift',
+    'start',
+    'alpha',
+    '--state-dir',
+    '/tmp/base/h/abc123',
+    '--name=shift-a',
+    '--origin',
+    'https://hub.example',
+    '--as',
+    'default',
+    '--scope=repo-a',
+    '--scope=repo-b',
+    '--cap',
+    '4',
+    '--max-agents',
+    '2',
+  ]);
 });
