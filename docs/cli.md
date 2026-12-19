@@ -86,8 +86,8 @@ require stronger evidence under their own explicit policies.
 | `verify-pr-approval <approval.dsse\|-> (--allowed-signers <file> \| --allowed-key <pubkey-path\|line>)… [--repo <owner/repo>] [--pr <n>] [--base <sha>] [--head <sha>] [--tree <sha>] [--workflow <wf>] [--protected-path <path>…]` | verify a signed PR approval against explicit allowed signer keys and optional PR expectations (never reads ambient `~/.owenloop/allowed_signers`) — see [`approve-pr` and `verify-pr-approval`](#approve-pr-and-verify-pr-approval--human-signed-pr-approvals) |
 | `logout [--hub <url>] [--as <slot>]` | delete the stored credential for a hub |
 | `agent new <name> [--crews <a,b>] [--scopes <a,b>] [--shift] [--hub <url>]` | mint a new Scoped Identity on the hub and store its token in slot `agent:<name>` — the token is never printed; `--shift` = `--scopes work,run` — see [Hub](#hub-login--connect--push--logout) |
-| `capability bind <capability> <crew> [--hub <url>]` | add a crew to a workflow capability on the hub org — a capability may route to many crews (admin; human credential) — see [Capability routes](#capability-routes) |
-| `capability unbind <capability> <crew> [--hub <url>]` | remove one `(capability, crew)` route — see [Capability routes](#capability-routes) |
+| `capability bind <capability> <crew> [--scope <scope>] [--hub <url>]` | add a crew to a workflow capability on the hub org — a capability may route to many crews; `--scope` makes the route scoped instead of org-wide (admin; human credential) — see [Capability routes](#capability-routes) |
+| `capability unbind <capability> <crew> [--scope <scope>] [--hub <url>]` | remove one `(capability, crew)` route (the scoped one with `--scope`) — see [Capability routes](#capability-routes) |
 | `capability list [--hub <url>]` | list the hub org's capability routes — see [Capability routes](#capability-routes) |
 | `catalog visibility <name> visible\|hidden [--hub <url>]` | set whether one published workflow definition appears in catalog discovery (admin; human credential) — see [Workflow catalog visibility](#workflow-catalog-visibility) |
 | `interface register <name> <version> --signature <file> [--hub <url>]` | register one immutable hub interface signature (admin; human credential) — see [Interface catalog](#interface-catalog) |
@@ -2712,6 +2712,9 @@ already bound is a normal success — the hub answers `200` with `alreadyBound:
 true` and changes nothing (the original row keeps its creator and timestamp).
 `boundCrewCount` reports how many **live** crews the capability binds after the write.
 
+**`--scope <scope>`** binds a **scoped** route instead of an org-wide one. See
+[Scoped routes (`--scope`)](#scoped-routes---scope) below.
+
 ### `capability unbind <capability> <crew>`
 
 `POST /api/remove_capability_route`, authenticated as your **human** credential;
@@ -2734,6 +2737,39 @@ matched neither a live crew name nor one of the capability's own rows.
 **Removing the last live route parks the capability**, and stderr says so. See
 "These edits take effect on work already in flight" above.
 
+**`--scope <scope>`** removes the **scoped** route instead of the org-wide one. See
+[Scoped routes (`--scope`)](#scoped-routes---scope) below.
+
+### Scoped routes (`--scope`)
+
+`capability bind` and `capability unbind` accept an optional `--scope <scope>`.
+Without it, the command acts on the **org-wide** route, and the request body is
+exactly `{ "capability": …, "crew": … }`, as before.
+
+With `--scope`, the CLI checks the value **before any network call** using the
+same rules as shift scopes. A value that breaks a rule exits `1` and nothing is
+sent:
+
+- surrounding whitespace is trimmed, and the trimmed value must not be empty;
+- at most 200 characters;
+- must not start with `-`;
+- no control characters or newlines.
+
+The trimmed value is sent as `scope` in the same request body:
+`{ "capability": …, "crew": …, "scope": "team-a" }`.
+
+Other `--scope` usage errors also exit `1` with nothing sent: `--scope` with no
+value, `--scope` given more than once, or `--scope` on `capability list`. The
+list always returns every route, with each row's `scope`.
+
+**The hub must confirm the scope.** When you pass `--scope`, the CLI compares it
+with the `scope` the hub echoes back. If they differ, the command exits `1` and
+prints nothing on stdout. An absent echo counts as different, because it reads
+as `null`. This catches a hub that does not support scoped routes. Such a hub may
+have ignored the field and acted on the **org-wide** route instead: `bind` may
+have stored it, and `unbind` may have removed it. The error says which, and you
+can check the result with `owenloop capability list --hub <origin>`.
+
 ### `capability list`
 
 `GET /api/capability_routes`, authenticated as your **human** credential. Lists the
@@ -2746,7 +2782,8 @@ deleted. Such a row routes nothing and never widens access, and it is shown
 rather than hidden precisely so you can clean it up — remove it with `capability unbind
 <capability> <crewId>`.
 
-**Flags.** `--hub <url>` only (plus the global `--db`/`--defs`).
+**Flags.** `--hub <url>` on every subcommand, and `--scope <scope>` on `capability
+bind` and `capability unbind` only (plus the global `--db`/`--defs`).
 
 **Which hub gets acted on (`--hub`).** Resolution is deliberately narrow — the
 same stance `agent new` takes, because a route written against the wrong org
@@ -2771,9 +2808,9 @@ works. Human progress lines (the two `capability unbind` warnings) go to stderr 
 
 | subcommand | stdout |
 |---|---|
-| `capability bind` | `{ "ok": true, "hub": "<origin>", "capability": "gpu", "crew": "ml-crew", "alreadyBound": false, "boundCrewCount": 2 }` |
-| `capability unbind` | `{ "ok": true, "hub": "<origin>", "capability": "gpu", "crewId": "crw_1", "removed": true, "remainingCrewIds": ["crw_2"] }` |
-| `capability list` | `{ "ok": true, "hub": "<origin>", "routes": [ { "capability": "gpu", "crewId": "crw_1", "crewName": "ml-crew", "createdBy": "u_1", "createdAt": 1738000000000 } ] }` |
+| `capability bind` | `{ "ok": true, "hub": "<origin>", "capability": "gpu", "crew": "ml-crew", "scope": null, "alreadyBound": false, "boundCrewCount": 2 }` |
+| `capability unbind` | `{ "ok": true, "hub": "<origin>", "capability": "gpu", "crewId": "crw_1", "scope": null, "removed": true, "remainingCrewIds": ["crw_2"] }` |
+| `capability list` | `{ "ok": true, "hub": "<origin>", "routes": [ { "capability": "gpu", "crewId": "crw_1", "crewName": "ml-crew", "createdBy": "u_1", "createdAt": 1738000000000, "scope": "team-a" } ] }` |
 
 Every added field carries the **hub's own name**, verbatim — the same words its
 audit log and the web console use — so correlating stdout against them never
@@ -2796,13 +2833,20 @@ needs a translation step.
 - `capability` and `crew` (`capability bind`) are the values the **hub** echoed back, not
   your argv: if the hub normalized either, stdout tells the truth about what was
   stored.
+- `scope` (all three subcommands; on every `routes` row for `capability list`) —
+  the route's scope as the **hub** reports it. A string is a scoped route. `null`
+  is an org-wide route, and a hub that sends no `scope` field reads as `null`.
+  `bind` and `unbind` print the scope the hub echoed. With `--scope`, that is
+  always the value you passed, because a different echo exits `1` instead.
+  Any `scope` that is not a non-empty string or `null` is a malformed response
+  (exit `1`).
 
 **Exit codes.**
 
 | code | meaning |
 |---|---|
 | `0` | the crew was added to the capability (or was already bound), the route was removed (or was already absent), or the routes were listed |
-| `1` | runtime or hub error — an unknown crew name (`capability bind` only; `capability unbind` answers a tolerant `removed: false` instead), a capability that fails the hub's name rules, a `403` for a non-admin, a malformed response, or a network timeout |
+| `1` | runtime or hub error — an unknown crew name (`capability bind` only; `capability unbind` answers a tolerant `removed: false` instead), a capability that fails the hub's name rules, a `403` for a non-admin, a malformed response, a network timeout, an invalid or misplaced `--scope` (nothing sent), or a hub that did not confirm the requested `--scope` |
 | `2` | the hub couldn't be resolved (no `--hub` and not exactly one stored hub) |
 | `3` | the human credential is missing or irrecoverable — the error names the remedy `owenloop login --hub <origin>` |
 
