@@ -772,9 +772,20 @@ test('v2 admission keeps packetDigest stable across same-claim engine schema rej
   const resMutatedForged = await makeAdmission(mutatedForgedReason).observe({ ...mutatedForgedReason.order });
   assert.equal(resMutatedForged.ok, true);
 
-  if (before.ok && resMutatedInput.ok && resMutatedJudgment.ok && resMutatedForged.ok) {
+  const mutatedRequestedSchemaReason = structuredClone(afterSchemaReject);
+  mutatedRequestedSchemaReason.order.owes[0]!.reasons = [
+    ...mutatedRequestedSchemaReason.order.owes[0]!.reasons,
+    { at: 502, action: 'schema-reject', kind: 'validation', by: 'engine', text: 'escalate', requested: 'deep' },
+  ];
+  const resMutatedRequested = await makeAdmission(mutatedRequestedSchemaReason).observe({
+    ...mutatedRequestedSchemaReason.order,
+  });
+  assert.equal(resMutatedRequested.ok, true);
+
+  if (before.ok && resMutatedInput.ok && resMutatedJudgment.ok && resMutatedForged.ok && resMutatedRequested.ok) {
     assert.notEqual(resMutatedInput.packetDigest, before.packetDigest);
     assert.notEqual(resMutatedJudgment.packetDigest, before.packetDigest);
     assert.notEqual(resMutatedForged.packetDigest, before.packetDigest);
+    assert.notEqual(resMutatedRequested.packetDigest, before.packetDigest);
   }
 });

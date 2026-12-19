@@ -35,6 +35,7 @@ import {
   type ShiftStatus,
 } from './protocol.ts';
 import { shiftSocketAddress, shiftStartupLockPath } from './socket-address.ts';
+import { validateScopeList } from './scopes.ts';
 import { truncateEventToBytes } from './truncate.ts';
 
 export interface ShiftDaemonOptions {
@@ -393,17 +394,11 @@ function validateRequest(value: unknown): ShiftRequest | ShiftError {
     const rawScopes = obj['scopes'];
     let scopes: string[] | undefined;
     if (rawScopes !== undefined) {
-      if (
-        !Array.isArray(rawScopes) ||
-        !rawScopes.every((scope) => typeof scope === 'string' && scope.trim() !== '' && scope.trim().length <= 200)
-      ) {
-        return errorResponse('reconfigure scopes must be an array of non-empty scope names');
+      const checked = validateScopeList(rawScopes, 'reconfigure scopes');
+      if (!checked.ok) {
+        return errorResponse(checked.errors[0]!);
       }
-      scopes = [];
-      for (const raw of rawScopes) {
-        const trimmed = (raw as string).trim();
-        if (!scopes.includes(trimmed)) scopes.push(trimmed);
-      }
+      scopes = checked.scopes;
     }
     const maxConcurrentAgents = obj['maxConcurrentAgents'];
     if (

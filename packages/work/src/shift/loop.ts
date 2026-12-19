@@ -98,6 +98,7 @@ import { computeRateLimitBackoffMs } from '../../../../src/rate-limit-backoff.ts
 import { sessionsPath } from '../harness/session-store.ts';
 import { checkHost, type HostFault } from './host-preflight.ts';
 import { formatBytes, type DiskSpace } from './disk-floor.ts';
+import { normalizeScopes } from './scopes.ts';
 import type { Spawner, WorkerFailure } from './spawn.ts';
 import {
   stampShiftEvent,
@@ -943,13 +944,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
   // nor a caller of getShift/setShift can mutate the other's state afterward.
   let shiftName = opts.name;
   let serveCrews = [...opts.serveCrews];
-  let serveScopes: string[] = [];
-  if (opts.serveScopes !== undefined) {
-    for (const raw of opts.serveScopes) {
-      const trimmed = raw.trim();
-      if (trimmed !== '' && !serveScopes.includes(trimmed)) serveScopes.push(trimmed);
-    }
-  }
+  let serveScopes = normalizeScopes(opts.serveScopes);
   let serveCapabilities: string[] = [];
   let initial = true;
   let servingGeneration = 0;
@@ -2141,7 +2136,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     const polled = new Set<string>();
     const openRuns = new Set<string>();
     let complete = true;
-    let unfiltered = serveCrews.length === 0 && serveScopes.length === 0;
+    let unfiltered = serveCrews.length === 0 && serveScopes.length === 0 && !opts.serveCommands;
     let releasedForCapacity = false;
     let agentFiltered = false;
     let remaining = budget;
@@ -2184,7 +2179,10 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	const inboxWorkerKinds = !opts.serveCommands && agentRoom <= 0 && remaining > 0
 	  ? (['command'] as ('agent' | 'command')[])
 	  : undefined;
-	if (inboxWorkerKinds !== undefined && ceiling > 0) agentFiltered = true;
+	if (inboxWorkerKinds !== undefined) {
+	  unfiltered = false;
+	  if (ceiling > 0) agentFiltered = true;
+	}
 	const inbox = await hubCall('inbox whats_next', (signal) =>
 	  opts.hub.whatsNext({
 	    serve_capabilities: [...serveCapabilities],
@@ -2328,7 +2326,10 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       const requestWorkerKinds = !opts.serveCommands && agentRoom <= 0 && remaining > 0
 	? (['command'] as ('agent' | 'command')[])
 	: undefined;
-      if (requestWorkerKinds !== undefined && ceiling > 0) agentFiltered = true;
+      if (requestWorkerKinds !== undefined) {
+	unfiltered = false;
+	if (ceiling > 0) agentFiltered = true;
+      }
       if (requestServeCrews.length > 0 || requestServeScopes.length > 0) unfiltered = false;
       let resolveBarrier!: () => void;
       const barrier = {
@@ -3397,11 +3398,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       let scopesChanged = false;
       let scopesNarrowed = false;
       if (next.scopes !== undefined) {
-        const nextScopes: string[] = [];
-        for (const raw of next.scopes) {
-          const trimmed = raw.trim();
-          if (trimmed !== '' && !nextScopes.includes(trimmed)) nextScopes.push(trimmed);
-        }
+        const nextScopes = normalizeScopes(next.scopes);
         scopesChanged =
           nextScopes.length !== serveScopes.length ||
           nextScopes.some((scope, index) => scope !== serveScopes[index]);

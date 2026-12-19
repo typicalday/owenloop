@@ -2976,7 +2976,11 @@ test('a workflow cooldown leaves inbox and sibling workflows observable, but del
     2,
     'the untargeted inbox request stays outside the targeted cooldown',
   );
-  assert.deepEqual([...reapers.at(-1)!.workflows], ['wfB'], 'the reaper sees the observed sibling, not skipped wfA');
+  assert.equal(
+    reapers.length,
+    0,
+    'command-only worker_kinds sweep while agentRoom <= 0 must not invoke the work-dir reaper',
+  );
   assert.equal(spawns.some((spawn) => spawn.run === 'run_command_a_delayed'), false);
 
   monotonic = 30_000;
@@ -2991,12 +2995,9 @@ test('a workflow cooldown leaves inbox and sibling workflows observable, but del
 test('a sweep with only a cooled workflow does not call the work-directory reaper', async () => {
   cacheBuilderStep();
   let monotonic = 0;
-  writeChildRecord(stateDir, {
-    workflow: 'wf1', run: 'run_agent_blocker', pid: process.pid, spawnedAt: 0, kind: 'agent-run', step: 'builder',
-  });
   const { hub, calls } = mockHub({
     wake: [{ changed: true, cursor: 1 }, { changed: true, cursor: 2 }],
-    perWf: agentWf([wo('run_agent_released', 'builder')]),
+    perWf: agentWf([wo('run_agent_first', 'builder'), wo('run_agent_released', 'builder')]),
   });
   const { spawner } = fakeSpawner();
   const reapers: SweepOpts[] = [];
@@ -5703,4 +5704,56 @@ test('serveScopes threads serve_scopes into inbox whats_next, targeted whats_nex
   await loop.iterate();
   assert.deepEqual(pings[2], {});
   assert.deepEqual(wnCalls.slice(4), [{}, { workflow: 'wf1' }]);
+});
+
+test('reapWorkDirs preserves open agent workdirs during a worker_kinds: [command] sweep', async () => {
+  cacheBuilderStep();
+  writeChildRecord(stateDir, {
+    workflow: 'wf0',
+    run: 'run_agent_busy',
+    pid: process.pid,
+    spawnedAt: 0,
+    kind: 'agent-run',
+    step: 'builder',
+  });
+  let reaperCalls = 0;
+  const { spawner } = fakeSpawner();
+  const hub: HubClient = {
+    async wake() { return { text: 'ok', changed: true, cursor: 1 }; },
+    async whatsNext(req) {
+      if (req.workflow === undefined) {
+        return { text: 'ok', instances: [{ workflow: 'wf1', def: 'demo', done: false, eligible: 1, blocked: 0, owedSeededInputs: [] }] };
+      }
+      // Hub withholds open agent orders when worker_kinds is ['command'].
+      assert.deepEqual(req.worker_kinds, ['command']);
+      return { text: 'ok', workflow: 'wf1', def: 'demo', orders: [] };
+    },
+    async getOrder() { throw new Error('unused'); },
+    async heartbeat() { throw new Error('unused'); },
+    async release() { return { text: 'ok', released: true }; },
+    async submit() { throw new Error('unused'); },
+    async reject() { throw new Error('unused'); },
+    async ask() { throw new Error('unused'); },
+    async requestApproval() { throw new Error('unused'); },
+    async answerApproval() { throw new Error('unused'); },
+    async listPendingApprovals() { throw new Error('unused'); },
+    async reportResolution() { throw new Error('unused'); },
+    async whoami() { throw new Error('unused'); },
+    async presencePing() { return { text: 'ok', ok: true, name: 'shift', lastSeen: 0 }; },
+    async putFileArtifact() { throw new Error('unused'); },
+  };
+
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    cap: 2,
+    maxConcurrentAgents: 1,
+    execReserve: 1,
+    workRoot: join(cacheDir, 'work'),
+    sweepWorkDirs: () => {
+      reaperCalls += 1;
+      return [];
+    },
+  }));
+
+  await loop.iterate();
+  assert.equal(reaperCalls, 0, 'work-dir reaper must NOT run on a worker_kinds-filtered sweep');
 });

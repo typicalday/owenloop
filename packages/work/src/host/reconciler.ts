@@ -35,6 +35,7 @@ import { resolveOwenloopBin } from '../owenloop-bin.ts';
 import { requestShift, ShiftClientError, shiftSocketPath } from '../shift/client.ts';
 import { isShiftError, type ShiftStatus } from '../shift/protocol.ts';
 import { hostManagedShiftsRoot, hostShiftDir } from '../shift/state.ts';
+import { normalizeScopes, scopesWidenedOrCleared } from '../shift/scopes.ts';
 import { readSecureLocalFile, type HostPolicy } from './policy.ts';
 import {
   buildHostPolicySnapshot,
@@ -149,13 +150,7 @@ function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
 }
 
 function desiredShiftScopes(shift: DesiredShift): string[] {
-  const raw = shift.scopes ?? shift.serveScopes ?? [];
-  const deduped: string[] = [];
-  for (const entry of raw) {
-    const trimmed = entry.trim();
-    if (trimmed !== '' && !deduped.includes(trimmed)) deduped.push(trimmed);
-  }
-  return deduped;
+  return normalizeScopes(shift.scopes ?? shift.serveScopes ?? []);
 }
 
 function extractRawId(raw: unknown, index: number): { id: string; validId: boolean } {
@@ -280,9 +275,11 @@ export async function reconcileDesiredShifts(
           const snapshotDrifted =
             persisted !== undefined &&
             (persisted.kind !== 'present' || !snapshotsEqual(persisted.snapshot, nextSnapshot));
+          const observedScopesWidened = scopesWidenedOrCleared(obs.status.serve_scopes, desiredScopes);
           const bootInvariantsDrifted =
-            persisted !== undefined &&
-            (persisted.kind !== 'present' || shiftBootInvariantsChanged(persisted.snapshot, nextSnapshot));
+            observedScopesWidened ||
+            (persisted !== undefined &&
+              (persisted.kind !== 'present' || shiftBootInvariantsChanged(persisted.snapshot, nextSnapshot)));
 
           const capsDrifted =
             (effDispatchCap !== undefined && obs.status.cap !== effDispatchCap) ||
@@ -369,9 +366,11 @@ export async function reconcileDesiredShifts(
         } else {
           const nextSnapshot = buildSnapshot();
           const persisted = deps.readSnapshot?.(shift.id);
+          const observedScopesWidened = scopesWidenedOrCleared(obs.status.serve_scopes, desiredScopes);
           const bootInvariantsDrifted =
-            persisted !== undefined &&
-            (persisted.kind !== 'present' || shiftBootInvariantsChanged(persisted.snapshot, nextSnapshot));
+            observedScopesWidened ||
+            (persisted !== undefined &&
+              (persisted.kind !== 'present' || shiftBootInvariantsChanged(persisted.snapshot, nextSnapshot)));
           if (bootInvariantsDrifted) {
             // Boot invariants (allowedWorkdirRoots, approvedSigners, allowHubAutoFetch)
             // tightened while draining: end immediately and clear snapshot so no worker
@@ -589,7 +588,7 @@ export function buildManagedShiftSpawnArgs(
     opts.account,
   ];
   for (const scope of desiredShiftScopes(params.shift)) {
-    args.push('--scope', scope);
+    args.push(`--scope=${scope}`);
   }
   if (params.effectiveDispatchCap !== undefined) {
     args.push('--cap', String(params.effectiveDispatchCap));

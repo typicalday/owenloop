@@ -232,7 +232,12 @@ export function createTrustedInputV2Admission(args: {
         // inputs, order identity, owed paths/versions, and all non-schema-reject
         // rework feedback.
         reasons: owed.reasons.filter(
-          (entry) => !(entry.action === 'schema-reject' && entry.kind === 'validation' && entry.by === 'engine'),
+          (entry) => !(
+            entry.action === 'schema-reject' &&
+            entry.kind === 'validation' &&
+            entry.by === 'engine' &&
+            entry.requested === undefined
+          ),
         ),
       })),
     });

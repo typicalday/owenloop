@@ -9,6 +9,7 @@
 import { createHash } from 'node:crypto';
 import { parseCapabilityPattern } from '../../../../src/capabilities.ts';
 import type { DesiredShift, DesiredShiftState, RosterCandidateWire } from '../hub/types.ts';
+import { validateScopeList } from '../shift/scopes.ts';
 import {
   DEFAULT_HOST_DISPATCH_CAP,
   DEFAULT_HOST_MAX_CONCURRENT_AGENTS,
@@ -22,6 +23,7 @@ const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 export type ViolationDimension =
   | 'crew'
+  | 'scope'
   | 'capability'
   | 'harness'
   | 'model'
@@ -153,30 +155,21 @@ export function validateDesiredShift(
   // Optional run scopes filter (accepts Hub's `scopes` or `serveScopes`)
   const parseScopesField = (raw: unknown, fieldName: string): string[] | undefined => {
     if (raw === undefined || raw === null) return undefined;
-    if (!Array.isArray(raw)) {
-      violations.push({ dimension: 'shape', detail: `${fieldName} must be an array of non-empty strings` });
+    const checked = validateScopeList(raw, fieldName);
+    if (!checked.ok) {
+      for (const detail of checked.errors) {
+        violations.push({ dimension: 'shape', detail });
+      }
       return undefined;
     }
-    const list: string[] = [];
-    for (const [idx, entry] of raw.entries()) {
-      if (!isNonEmptyString(entry) || entry.trim().length > 200) {
-        violations.push({
-          dimension: 'shape',
-          detail: `${fieldName}[${idx}] must be a non-empty string of at most 200 characters`,
-        });
-      } else {
-        const trimmed = entry.trim();
-        if (!list.includes(trimmed)) list.push(trimmed);
-      }
-    }
-    return list;
+    return checked.scopes;
   };
   const parsedScopes = parseScopesField(rawShift['scopes'], 'scopes');
   const parsedServeScopes = parseScopesField(rawShift['serveScopes'], 'serveScopes');
   if (parsedScopes !== undefined && parsedServeScopes !== undefined) {
     const same =
       parsedScopes.length === parsedServeScopes.length &&
-      parsedScopes.every((s) => parsedServeScopes.includes(s));
+      parsedScopes.every((s, idx) => s === parsedServeScopes[idx]);
     if (!same) {
       violations.push({
         dimension: 'shape',
@@ -185,6 +178,23 @@ export function validateDesiredShift(
     }
   }
   const scopes = parsedScopes ?? parsedServeScopes;
+  if (policy.allowedScopes !== undefined) {
+    const effectiveScopes = scopes ?? [];
+    if (effectiveScopes.length === 0 && desiredState !== 'stopped') {
+      violations.push({
+        dimension: 'scope',
+        detail: 'scopes must be non-empty when host policy restricts allowedScopes',
+      });
+    }
+    for (const scope of effectiveScopes) {
+      if (!policy.allowedScopes.includes(scope)) {
+        violations.push({
+          dimension: 'scope',
+          detail: `scope '${scope}' is not in allowedScopes`,
+        });
+      }
+    }
+  }
 
   // Concurrency ceiling
   const maxConcurrentAgents = rawShift['maxConcurrentAgents'];

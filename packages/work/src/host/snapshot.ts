@@ -38,6 +38,11 @@ import {
   type PinnedDigestRule,
 } from './policy.ts';
 import { deriveHostShiftId6 } from './validator.ts';
+import {
+  normalizeScopes,
+  scopesWidenedOrCleared,
+  validateScopeList,
+} from '../shift/scopes.ts';
 
 export const HOST_POLICY_SNAPSHOT_ENV = 'OWENLOOP_HOST_POLICY_SNAPSHOT';
 export const HOST_SHIFT_CONTROL_TOKEN_ENV = 'OWENLOOP_HOST_SHIFT_CONTROL_TOKEN';
@@ -51,6 +56,7 @@ export interface HostPolicySnapshotPolicy {
   readonly permissionModeCeiling: NeutralPermissionMode;
   readonly allowedWorkdirRoots: readonly string[];
   readonly allowedCrews?: readonly string[];
+  readonly allowedScopes?: readonly string[];
   readonly shiftCrews?: readonly string[];
   readonly shiftScopes?: readonly string[];
   readonly maxConcurrentAgents?: number;
@@ -125,6 +131,15 @@ export function shiftBootInvariantsChanged(
   if (canonicalSerialize(prev.policy.allowedWorkdirRoots) !== canonicalSerialize(next.policy.allowedWorkdirRoots)) {
     return true;
   }
+  if (
+    canonicalSerialize(prev.policy.allowedScopes ?? null) !==
+    canonicalSerialize(next.policy.allowedScopes ?? null)
+  ) {
+    return true;
+  }
+  if (scopesWidenedOrCleared(prev.policy.shiftScopes, next.policy.shiftScopes)) {
+    return true;
+  }
   return false;
 }
 
@@ -170,6 +185,27 @@ export function buildHostPolicySnapshot(params: {
 }): ManagedShiftPolicySnapshot {
   const { shiftId, revision, policy } = params;
   const rosterOverrides = params.rosterOverrides ?? {};
+  const normalizedAllowedScopes =
+    policy.allowedScopes !== undefined ? normalizeScopes(policy.allowedScopes) : undefined;
+  const normalizedShiftScopes =
+    params.shiftScopes !== undefined ? normalizeScopes(params.shiftScopes) : [];
+  if (normalizedAllowedScopes !== undefined) {
+    if (normalizedAllowedScopes.length === 0) {
+      throw new HostPolicySnapshotError('host policy allowedScopes cannot be empty');
+    }
+    if (normalizedShiftScopes.length === 0) {
+      throw new HostPolicySnapshotError(
+        `shift '${shiftId}' cannot omit scopes when host policy restricts allowedScopes`,
+      );
+    }
+    for (const scope of normalizedShiftScopes) {
+      if (!normalizedAllowedScopes.includes(scope)) {
+        throw new HostPolicySnapshotError(
+          `shift '${shiftId}' scope '${scope}' is not in host policy allowedScopes`,
+        );
+      }
+    }
+  }
   const snapshotPolicy: HostPolicySnapshotPolicy = {
     defPolicy: policy.defPolicy,
     artifactPolicy: policy.artifactPolicy,
@@ -177,10 +213,9 @@ export function buildHostPolicySnapshot(params: {
     permissionModeCeiling: policy.permissionModeCeiling,
     allowedWorkdirRoots: [...policy.allowedWorkdirRoots],
     allowedCrews: [...policy.allowedCrews],
+    ...(normalizedAllowedScopes !== undefined ? { allowedScopes: normalizedAllowedScopes } : {}),
     ...(params.shiftCrews !== undefined ? { shiftCrews: [...params.shiftCrews] } : {}),
-    ...(params.shiftScopes !== undefined && params.shiftScopes.length > 0
-      ? { shiftScopes: [...params.shiftScopes] }
-      : {}),
+    ...(normalizedShiftScopes.length > 0 ? { shiftScopes: normalizedShiftScopes } : {}),
     ...(policy.maxConcurrentAgents !== undefined ? { maxConcurrentAgents: policy.maxConcurrentAgents } : {}),
     ...(policy.dispatchCap !== undefined ? { dispatchCap: policy.dispatchCap } : {}),
     ...(policy.allowedCapabilities !== undefined ? { allowedCapabilities: [...policy.allowedCapabilities] } : {}),
@@ -342,6 +377,14 @@ function validateSnapshotObject(parsed: unknown, path: string): ManagedShiftPoli
   ) {
     throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid allowedCrews`);
   }
+  let validatedAllowedScopes: string[] | undefined;
+  if (rawPolicy['allowedScopes'] !== undefined) {
+    const checked = validateScopeList(rawPolicy['allowedScopes'], 'allowedScopes');
+    if (!checked.ok || checked.scopes.length === 0) {
+      throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid allowedScopes`);
+    }
+    validatedAllowedScopes = checked.scopes;
+  }
   if (
     rawPolicy['shiftCrews'] !== undefined &&
     (!Array.isArray(rawPolicy['shiftCrews']) ||
@@ -349,12 +392,29 @@ function validateSnapshotObject(parsed: unknown, path: string): ManagedShiftPoli
   ) {
     throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid shiftCrews`);
   }
-  if (
-    rawPolicy['shiftScopes'] !== undefined &&
-    (!Array.isArray(rawPolicy['shiftScopes']) ||
-      !rawPolicy['shiftScopes'].every((s) => typeof s === 'string' && s.trim().length > 0))
-  ) {
-    throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid shiftScopes`);
+  if (rawPolicy['shiftScopes'] !== undefined) {
+    const checked = validateScopeList(rawPolicy['shiftScopes'], 'shiftScopes');
+    if (!checked.ok) {
+      throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid shiftScopes`);
+    }
+    if (validatedAllowedScopes !== undefined) {
+      if (checked.scopes.length === 0) {
+        throw new HostPolicySnapshotError(
+          `host policy snapshot at ${path} has empty shiftScopes while allowedScopes is restricted`,
+        );
+      }
+      for (const scope of checked.scopes) {
+        if (!validatedAllowedScopes.includes(scope)) {
+          throw new HostPolicySnapshotError(
+            `host policy snapshot at ${path} has shiftScope '${scope}' outside allowedScopes`,
+          );
+        }
+      }
+    }
+  } else if (validatedAllowedScopes !== undefined) {
+    throw new HostPolicySnapshotError(
+      `host policy snapshot at ${path} omits shiftScopes while allowedScopes is restricted`,
+    );
   }
   if (
     rawPolicy['maxConcurrentAgents'] !== undefined &&
@@ -449,6 +509,7 @@ function validateSnapshotObject(parsed: unknown, path: string): ManagedShiftPoli
   const snapshot = parsed as unknown as ManagedShiftPolicySnapshot;
   Object.freeze(snapshot.policy.allowedWorkdirRoots);
   if (snapshot.policy.allowedCrews) Object.freeze(snapshot.policy.allowedCrews);
+  if (snapshot.policy.allowedScopes) Object.freeze(snapshot.policy.allowedScopes);
   if (snapshot.policy.shiftCrews) Object.freeze(snapshot.policy.shiftCrews);
   if (snapshot.policy.shiftScopes) Object.freeze(snapshot.policy.shiftScopes);
   if (snapshot.policy.allowedCapabilities) Object.freeze(snapshot.policy.allowedCapabilities);

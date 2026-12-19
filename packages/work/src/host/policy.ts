@@ -32,6 +32,7 @@ import { parseCapabilityPattern } from '../../../../src/capabilities.ts';
 import { parseAllowedSigners } from '../../../../src/crypto/allowed-signers.ts';
 import { keyidFromBlob } from '../../../../src/crypto/keys.ts';
 import { EFFORT_LADDER, type Effort } from '../agent/capability-model.ts';
+import { validateScopeList } from '../shift/scopes.ts';
 import {
   NEUTRAL_PERMISSION_MODES,
   isNeutralPermissionMode,
@@ -58,6 +59,7 @@ const ALLOWED_POLICY_KEYS = new Set([
   'permissionModeCeiling',
   'allowedWorkdirRoots',
   'allowedCrews',
+  'allowedScopes',
   'allowedCapabilities',
   'allowedHarnesses',
   'maxConcurrentAgents',
@@ -101,6 +103,7 @@ export interface HostPolicy {
   readonly permissionModeCeiling: NeutralPermissionMode;
   readonly allowedWorkdirRoots: readonly string[];
   readonly allowedCrews: readonly string[];
+  readonly allowedScopes?: readonly string[];
   readonly allowedCapabilities?: readonly string[];
   readonly allowedHarnesses?: Readonly<Record<string, AllowedHarnessRule>>;
   readonly maxConcurrentAgents?: number;
@@ -439,6 +442,7 @@ export function resolveApprovedSigners(
 function deepFreezePolicy(policy: HostPolicy): HostPolicy {
   Object.freeze(policy.allowedWorkdirRoots);
   Object.freeze(policy.allowedCrews);
+  if (policy.allowedScopes) Object.freeze(policy.allowedScopes);
   if (policy.allowedCapabilities) Object.freeze(policy.allowedCapabilities);
   if (policy.allowedHarnesses) {
     for (const rule of Object.values(policy.allowedHarnesses)) {
@@ -568,6 +572,20 @@ export function loadHostPolicy(
       } else if (!allowedCrews.includes(entry)) {
         allowedCrews.push(entry);
       }
+    }
+  }
+
+  // allowedScopes: optional non-empty array of strict scope strings (sorted, deduped)
+  let allowedScopes: string[] | undefined;
+  const rawScopes = parsed['allowedScopes'];
+  if (rawScopes !== undefined) {
+    const checked = validateScopeList(rawScopes, 'allowedScopes');
+    if (!checked.ok) {
+      violations.push(...checked.errors);
+    } else if (checked.scopes.length === 0) {
+      violations.push('allowedScopes must be a non-empty array of scope names when provided');
+    } else {
+      allowedScopes = checked.scopes;
     }
   }
 
@@ -861,6 +879,7 @@ export function loadHostPolicy(
     permissionModeCeiling,
     allowedWorkdirRoots,
     allowedCrews,
+    ...(allowedScopes !== undefined ? { allowedScopes } : {}),
     ...(allowedCapabilities !== undefined ? { allowedCapabilities } : {}),
     ...(allowedHarnesses !== undefined ? { allowedHarnesses } : {}),
     maxConcurrentAgents: resolvedMaxConcurrentAgents,

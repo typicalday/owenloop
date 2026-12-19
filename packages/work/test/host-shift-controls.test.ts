@@ -13,7 +13,7 @@ import type { HubClient } from '../src/hub/client.ts';
 import { requestShift } from '../src/shift/client.ts';
 import { createShiftLoop } from '../src/shift/loop.ts';
 import type { ShiftStatus } from '../src/shift/protocol.ts';
-import { resolveHostSupervisedInvariants } from '../src/shift/runtime.ts';
+import { resolveHostSupervisedInvariants, validateHostSupervisedScopes } from '../src/shift/runtime.ts';
 import { createShiftDaemon } from '../src/shift/server.ts';
 import { buildSpawnPlan } from '../src/shift/spawn.ts';
 import {
@@ -276,6 +276,128 @@ test('host shift controls: reconfigure and drain ops, h/* discovery, execReserve
     }
   } finally {
     clearHostPolicySnapshotCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('host-managed shift scope ceilings fail closed at startup and reject live widening/clearing even if snapshot is rewritten', async () => {
+  // Startup & reconfigure pure ceiling helper checks
+  assert.equal(
+    validateHostSupervisedScopes(['repo-a'], { allowedScopes: ['repo-a', 'repo-b'], shiftScopes: ['repo-a'] }),
+    undefined,
+  );
+  assert.match(
+    validateHostSupervisedScopes([], { allowedScopes: ['repo-a', 'repo-b'] }) ?? '',
+    /cannot run unfiltered/,
+  );
+  assert.match(
+    validateHostSupervisedScopes(['repo-c'], { allowedScopes: ['repo-a', 'repo-b'] }) ?? '',
+    /not in sealed host allowedScopes/,
+  );
+  assert.match(
+    validateHostSupervisedScopes([], { shiftScopes: ['repo-a'] }) ?? '',
+    /cannot omit or clear sealed shiftScopes/,
+  );
+  assert.match(
+    validateHostSupervisedScopes(['repo-a', 'repo-b'], { shiftScopes: ['repo-a'] }) ?? '',
+    /not in sealed shiftScopes/,
+  );
+
+  // Daemon-level proof: even if the on-disk snapshot is rewritten with wider scopes,
+  // boot-sealed ceilings reject live widening/clearing while permitting strict narrowing.
+  const dir = shortTempDir('ol-hsc-s-');
+  try {
+    const stateDir = join(dir, 'h', 'aa11bb');
+    mkdirSync(stateDir, { recursive: true });
+    const socketPath = join(stateDir, 'shift.sock');
+    const fakeHub = makeFakeHub();
+    const bootAllowedScopes = Object.freeze(['repo-a', 'repo-b', 'repo-c']);
+    const bootShiftScopes = Object.freeze(['repo-a', 'repo-b']);
+    const loop = createShiftLoop({
+      hub: fakeHub.hub,
+      spawner: () => ({ pid: 99999 }),
+      sleep: (ms, signal) =>
+        new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, ms);
+          signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            },
+            { once: true },
+          );
+        }),
+      now: () => 1_000,
+      out: () => {},
+      err: () => {},
+      cacheDir: join(dir, 'cache'),
+      stateDir,
+      cap: 4,
+      maxConcurrentAgents: 2,
+      execReserve: 0,
+      serveCrews: ['crew-a'],
+      serveScopes: ['repo-a', 'repo-b'],
+      name: 'scoped-host-shift',
+      pollIntervalMs: 60_000,
+      presenceIntervalMs: 60_000,
+      initialRevision: 1,
+    });
+    let listening!: () => void;
+    const ready = new Promise<void>((r) => { listening = r; });
+    const daemon = createShiftDaemon({
+      socketPath,
+      stateDir,
+      loop,
+      hub: fakeHub.hub,
+      now: () => 1_000,
+      startedAt: 1_000,
+      hostManaged: true,
+      err: () => {},
+      onListening: () => listening(),
+      onReconfigure: (req) => {
+        const effectiveNext = req.scopes !== undefined ? req.scopes : (loop.getServeScopes?.() ?? []);
+        const bootErr = validateHostSupervisedScopes(effectiveNext, {
+          allowedScopes: bootAllowedScopes,
+          shiftScopes: bootShiftScopes,
+        });
+        if (bootErr !== undefined) throw new Error(bootErr);
+      },
+    });
+    const daemonPromise = daemon.run();
+    try {
+      await ready;
+
+      // Widening beyond bootShiftScopes rejected even though repo-c is in allowedScopes.
+      const widened = (await requestShift(
+        socketPath,
+        { op: 'reconfigure', revision: 2, crews: ['crew-a'], scopes: ['repo-a', 'repo-c'] },
+        { timeoutMs: 2_000 },
+      )) as { error?: string };
+      assert.match(widened.error ?? '', /not in sealed shiftScopes/);
+
+      // Clearing scopes rejected.
+      const cleared = (await requestShift(
+        socketPath,
+        { op: 'reconfigure', revision: 2, crews: ['crew-a'], scopes: [] },
+        { timeoutMs: 2_000 },
+      )) as { error?: string };
+      assert.match(cleared.error ?? '', /cannot run unfiltered|cannot omit or clear sealed shiftScopes/);
+
+      // Strict narrowing succeeds.
+      const narrowed = (await requestShift(
+        socketPath,
+        { op: 'reconfigure', revision: 2, crews: ['crew-a'], scopes: ['repo-a'] },
+        { timeoutMs: 2_000 },
+      )) as ShiftStatus;
+      assert.deepEqual(narrowed.serve_scopes, ['repo-a']);
+    } finally {
+      daemon.stop('end');
+      await daemonPromise;
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

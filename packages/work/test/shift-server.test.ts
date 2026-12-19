@@ -840,16 +840,18 @@ test('status, reconfigure, and final presence clear carry serve_scopes when conf
   assert.ok('serve_crews' in st1);
   assert.deepEqual(st1.serve_scopes, ['repo-a', 'repo-b']);
 
-  const badScopes = await requestShift(socketPath, { op: 'reconfigure', revision: 2, crews: ['eng'], scopes: [''] });
-  assert.ok('error' in badScopes);
-  assert.match(badScopes.error, /reconfigure scopes/);
+  for (const bad of [[''], ['-flag'], ['bad\nscope'], ['bad\x00scope'], ['x'.repeat(201)]]) {
+    const badScopes = await requestShift(socketPath, { op: 'reconfigure', revision: 2, crews: ['eng'], scopes: bad });
+    assert.ok('error' in badScopes);
+    assert.match(badScopes.error, /reconfigure scopes/);
+  }
 
-  const st2 = await requestShift(socketPath, { op: 'reconfigure', revision: 2, crews: ['eng'], scopes: ['repo-c', 'repo-c'] });
+  const st2 = await requestShift(socketPath, { op: 'reconfigure', revision: 2, crews: ['eng'], scopes: ['repo-z', 'repo-c', 'repo-z'] });
   assert.ok('serve_crews' in st2);
-  assert.deepEqual(st2.serve_scopes, ['repo-c']);
+  assert.deepEqual(st2.serve_scopes, ['repo-c', 'repo-z']);
 
   const ended = await requestShift(socketPath, { op: 'end' });
   assert.deepEqual(ended, { ok: true, ended: true });
   await runPromise;
-  assert.deepEqual(finalPings, [{ serve_scopes: ['repo-c'] }]);
+  assert.deepEqual(finalPings, [{ serve_scopes: ['repo-c', 'repo-z'] }]);
 });

@@ -65,6 +65,7 @@ import {
 import { installSignalHandlers, type SignalHost } from '../roles/signals.ts';
 import { shiftSocketPath } from './client.ts';
 import { discoverActiveShifts } from './registry.ts';
+import { normalizeScopes, validateScopeValue } from './scopes.ts';
 import { shiftSocketAddress, shiftStartupLockPath } from './socket-address.ts';
 import { createShiftDaemon, type ShiftDaemon } from './server.ts';
 import {
@@ -301,10 +302,9 @@ export function parseArgs(args: string[]): ParsedArgs {
         } else if (name === '--serve-crews') {
           parsed.serveCrews = r.value.split(',').map((s) => s.trim()).filter((s) => s !== '');
         } else if (name === '--scope') {
-          const scope = r.value.trim();
-          if (scope === '') return { error: '--scope requires a non-empty value' };
-          const list = (parsed.serveScopes ??= []);
-          if (!list.includes(scope)) list.push(scope);
+          const checked = validateScopeValue(r.value);
+          if (!checked.ok) return { error: `invalid --scope value: ${checked.error}` };
+          parsed.serveScopes = normalizeScopes([...(parsed.serveScopes ?? []), checked.value]);
         } else if (name === '--workflow') parsed.workflow = r.value;
         else if (name === '--cache-dir') parsed.cacheDir = r.value;
         else if (name === '--state-dir') parsed.stateDir = r.value;
@@ -471,6 +471,47 @@ export function resolveHostSupervisedInvariants(args: {
   };
 }
 
+/**
+ * Validate a host-managed shift's requested scopes against sealed host policy
+ * ceilings (`allowedScopes` and `shiftScopes`). Returns an error message on
+ * violation or `undefined` when permitted.
+ */
+export function validateHostSupervisedScopes(
+  requestedScopes: readonly string[] | undefined,
+  ceilings: {
+    allowedScopes?: readonly string[];
+    shiftScopes?: readonly string[];
+  },
+): string | undefined {
+  const scopes = normalizeScopes(requestedScopes);
+  if (ceilings.allowedScopes !== undefined) {
+    const allowed = normalizeScopes(ceilings.allowedScopes);
+    if (allowed.length === 0) {
+      return 'sealed host allowedScopes is empty';
+    }
+    if (scopes.length === 0) {
+      return 'host policy restricts allowedScopes; shift cannot run unfiltered';
+    }
+    for (const scope of scopes) {
+      if (!allowed.includes(scope)) {
+        return `scope '${scope}' is not in sealed host allowedScopes`;
+      }
+    }
+  }
+  if (ceilings.shiftScopes !== undefined && ceilings.shiftScopes.length > 0) {
+    const sealedShift = normalizeScopes(ceilings.shiftScopes);
+    if (scopes.length === 0) {
+      return 'cannot omit or clear sealed shiftScopes on a scoped host-managed shift';
+    }
+    for (const scope of scopes) {
+      if (!sealedShift.includes(scope)) {
+        return `scope '${scope}' is not in sealed shiftScopes`;
+      }
+    }
+  }
+  return undefined;
+}
+
 export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeOptions = {}): Promise<number> {
   const daemonMode = options.daemon === true;
   const roleLabel = options.role === 'shift' ? 'owenloop shift' : 'owenloop work shift';
@@ -489,6 +530,28 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
   } catch (err) {
     process.stderr.write(`${roleLabel}: invalid host policy snapshot: ${errMsg(err)}\n`);
     return 1;
+  }
+  // Capture immutable boot-sealed scope ceilings once at startup so a later
+  // on-disk snapshot rewrite can never widen or clear this process's scopes
+  // without a clean supervisor restart.
+  const bootAllowedScopes =
+    hostSnapshot?.policy.allowedScopes !== undefined
+      ? Object.freeze(normalizeScopes(hostSnapshot.policy.allowedScopes))
+      : undefined;
+  const bootShiftScopes =
+    hostSnapshot?.policy.shiftScopes !== undefined && hostSnapshot.policy.shiftScopes.length > 0
+      ? Object.freeze(normalizeScopes(hostSnapshot.policy.shiftScopes))
+      : undefined;
+  const normalizedServeScopes = normalizeScopes(parsed.serveScopes);
+  if (hostSnapshot !== undefined) {
+    const scopeErr = validateHostSupervisedScopes(normalizedServeScopes, {
+      allowedScopes: bootAllowedScopes,
+      shiftScopes: bootShiftScopes,
+    });
+    if (scopeErr !== undefined) {
+      process.stderr.write(`${roleLabel}: host policy scope refusal: ${scopeErr}\n`);
+      return 1;
+    }
   }
 
   let settings;
@@ -886,7 +949,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     stateDir,
     cap,
     serveCrews: parsed.serveCrews ?? [],
-    ...(parsed.serveScopes !== undefined && parsed.serveScopes.length > 0 ? { serveScopes: parsed.serveScopes } : {}),
+    ...(normalizedServeScopes.length > 0 ? { serveScopes: normalizedServeScopes } : {}),
     serveCommands: supervised.serveCommands,
     name,
     shiftOwner,
@@ -1058,7 +1121,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
         origin,
         cap,
         serveCrews: parsed.serveCrews ?? [],
-        ...(parsed.serveScopes !== undefined && parsed.serveScopes.length > 0 ? { serveScopes: parsed.serveScopes } : {}),
+        ...(normalizedServeScopes.length > 0 ? { serveScopes: normalizedServeScopes } : {}),
         hostname: hostname(),
         cwd: process.cwd(),
       }),
@@ -1140,16 +1203,21 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
                   }
                 }
               }
-              const sealedShiftScopes = reloaded.policy.shiftScopes;
-              if (sealedShiftScopes !== undefined && sealedShiftScopes.length > 0) {
-                if (req.scopes === undefined || req.scopes.length === 0) {
-                  throw new Error('reconfigure cannot widen sealed shift scopes to unfiltered');
-                }
-                for (const scope of req.scopes) {
-                  if (!sealedShiftScopes.includes(scope)) {
-                    throw new Error(`scope '${scope}' is not in sealed shift scopes`);
-                  }
-                }
+              const effectiveNextScopes =
+                req.scopes !== undefined ? req.scopes : (loop.getServeScopes?.() ?? []);
+              const bootScopeErr = validateHostSupervisedScopes(effectiveNextScopes, {
+                allowedScopes: bootAllowedScopes,
+                shiftScopes: bootShiftScopes,
+              });
+              if (bootScopeErr !== undefined) {
+                throw new Error(bootScopeErr);
+              }
+              const reloadedScopeErr = validateHostSupervisedScopes(effectiveNextScopes, {
+                allowedScopes: reloaded.policy.allowedScopes,
+                shiftScopes: reloaded.policy.shiftScopes,
+              });
+              if (reloadedScopeErr !== undefined) {
+                throw new Error(reloadedScopeErr);
               }
               if (
                 req.maxConcurrentAgents !== undefined &&

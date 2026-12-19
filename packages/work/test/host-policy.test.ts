@@ -486,3 +486,54 @@ test('host-snapshot: round-trip, 0600 permissions, disjoint h-policy dir, and fa
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('host-policy: allowedScopes enforces strict validation, canonical sorting, and DesiredShift ceiling', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-host-scopes-'));
+  try {
+    const policyPath = join(dir, 'host-policy.json');
+    const basePolicy = {
+      remoteControl: true,
+      defPolicy: 'enforce',
+      allowedWorkdirRoots: [join(dir, 'work')],
+      allowedCrews: ['crew-alpha'],
+      pinnedDigests: { [DIGEST_A]: { steps: '*' } },
+    };
+
+    // Valid allowedScopes is canonically sorted & deduped.
+    writeFileSync(
+      policyPath,
+      JSON.stringify({ ...basePolicy, allowedScopes: [' repo-b ', 'repo-a', 'repo-b'] }),
+      { mode: 0o600 },
+    );
+    const loaded = loadHostPolicy(policyPath, { OWENLOOP_CONFIG_DIR: dir });
+    assert.deepEqual(loaded.allowedScopes, ['repo-a', 'repo-b']);
+
+    // DesiredShift must specify scopes within allowedScopes (omitting or widening fails closed).
+    const baseShift = {
+      id: 'shift-1',
+      name: 'primary',
+      desiredState: 'running',
+      crews: ['crew-alpha'],
+      revision: 1,
+    };
+    assert.equal(validateDesiredShift(loaded, { ...baseShift, scopes: ['repo-b', 'repo-a'] }).ok, true);
+    const missingScopes = validateDesiredShift(loaded, baseShift);
+    assert.equal(missingScopes.ok, false);
+    if (!missingScopes.ok) {
+      assert.ok(missingScopes.violations.some((v) => v.dimension === 'scope'));
+    }
+    const disallowedScope = validateDesiredShift(loaded, { ...baseShift, scopes: ['repo-a', 'repo-evil'] });
+    assert.equal(disallowedScope.ok, false);
+    if (!disallowedScope.ok) {
+      assert.ok(disallowedScope.violations.some((v) => v.dimension === 'scope' && v.detail.includes('repo-evil')));
+    }
+
+    // Invalid allowedScopes values fail closed on policy load.
+    for (const bad of [[], [''], ['-bad'], ['a\nb'], ['a\x00b'], ['x'.repeat(201)]]) {
+      writeFileSync(policyPath, JSON.stringify({ ...basePolicy, allowedScopes: bad }), { mode: 0o600 });
+      assert.throws(() => loadHostPolicy(policyPath, { OWENLOOP_CONFIG_DIR: dir }), HostPolicyError);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

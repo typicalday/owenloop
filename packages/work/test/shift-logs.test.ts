@@ -1183,15 +1183,33 @@ test('parseLogsArgs accepts --lines as alias for --tail and parseStartArgs/parse
   assert.deepEqual(parseLogsArgs(['--lines=7']), { tail: 7, follow: false });
   assert.match(parseLogsArgs(['--lines', '-2']).error ?? '', /--lines must be a non-negative integer/);
 
-  const startParsed = parseStartArgs(['eng', '--scope', ' repo-a ', '--scope=repo-b', '--scope', 'repo-a']);
+  const startParsed = parseStartArgs(['eng', '--scope', ' repo-b ', '--scope=repo-a', '--scope', 'repo-b']);
   assert.equal(startParsed.error, undefined);
   assert.deepEqual(startParsed.serveScopes, ['repo-a', 'repo-b']);
   assert.match(parseStartArgs(['eng', '--scope', '   ']).error ?? '', /missing value for --scope/);
+  for (const badArgs of [
+    ['eng', '--scope', '-bad'],
+    ['eng', '--scope=--origin'],
+    ['eng', '--scope', 'line\nbreak'],
+    ['eng', '--scope', 'ctrl\x00char'],
+    ['eng', '--scope', 'x'.repeat(201)],
+  ]) {
+    assert.ok(parseStartArgs(badArgs).error !== undefined, `expected error for ${JSON.stringify(badArgs)}`);
+  }
 
-  const workParsed = parseArgs(['--serve-crews', 'eng', '--scope', ' repo-a ', '--scope=repo-b', '--scope', 'repo-a']);
+  const workParsed = parseArgs(['--serve-crews', 'eng', '--scope', ' repo-b ', '--scope=repo-a', '--scope', 'repo-b']);
   assert.equal(workParsed.error, undefined);
   assert.deepEqual(workParsed.serveScopes, ['repo-a', 'repo-b']);
-  assert.match(parseArgs(['--scope=   ']).error ?? '', /--scope requires a non-empty value/);
+  for (const badArgs of [
+    ['--scope=   '],
+    ['--scope', '--origin', 'https://hub.example'],
+    ['--scope=-dash'],
+    ['--scope=line\nbreak'],
+    ['--scope=ctrl\x07char'],
+    [`--scope=${'x'.repeat(201)}`],
+  ]) {
+    assert.ok(parseArgs(badArgs).error !== undefined, `expected error for ${JSON.stringify(badArgs)}`);
+  }
 });
 
 test('runLogs resolves --shift across base, s/*, and host-managed h/* (offline and live) and scans rotated shift.log.1..3 chronologically', async () => {
@@ -1350,9 +1368,65 @@ test('runLogs resolves --shift across base, s/*, and host-managed h/* (offline a
     });
     assert.equal(liveCode, 0);
     assert.deepEqual(liveOut.map((l) => (JSON.parse(l) as { run: string }).run), ['run_live_1']);
+
+    // 5. Ambiguous live selector across s/* and h/* reports an explicit ambiguity error.
+    const liveStandaloneDir = join(liveBase, 's', 'dead02');
+    mkdirSync(liveStandaloneDir, { recursive: true });
+    let resolveRun2!: () => void;
+    const runDone2 = new Promise<void>((r) => { resolveRun2 = r; });
+    const fakeLoop2 = {
+      ...fakeLoop,
+      run: async () => { await runDone2; return 0; },
+      stop: () => resolveRun2(),
+      getShift: () => ({ name: 'live-standalone-shift', serveCrews: ['eng'] }),
+    } as unknown as ShiftLoop;
+    let listening2!: () => void;
+    const ready2 = new Promise<void>((r) => { listening2 = r; });
+    const daemon2 = createShiftDaemon({
+      socketPath: shiftSocketPath(liveStandaloneDir),
+      stateDir: liveStandaloneDir,
+      loop: fakeLoop2,
+      hub: fakeHub,
+      now: () => 2000,
+      startedAt: 2000,
+      shiftId: 'shf_dead99999999',
+      err: () => {},
+      onListening: () => listening2(),
+    });
+    const running2 = daemon2.run();
+    try {
+      await ready2;
+      const ambigErrs: string[] = [];
+      const ambigCode = await runLogs(['--shift', 'shf_dead', '--lines', '5'], {
+        env: { HOME: root, OWENLOOP_STATE_DIR: liveBase },
+        out: () => {},
+        err: (l) => ambigErrs.push(l),
+      });
+      assert.equal(ambigCode, 1);
+      assert.match(ambigErrs.join('\n'), /matches multiple shifts/);
+    } finally {
+      daemon2.stop('signal');
+      await running2;
+    }
   } finally {
     daemon.stop('signal');
     await running;
     rmSync(liveBase, { recursive: true, force: true });
   }
+
+  // 6. --tail 0 / --lines 0 when ONLY rotated shift.log.1 exists exits 0 and emits 0 lines (no slice(-0) bug).
+  const rotOnlyDir = join(root, 'rot-only');
+  mkdirSync(rotOnlyDir, { recursive: true });
+  writeFileSync(
+    `${shiftLogFile(rotOnlyDir)}.1`,
+    `${makeLine('rot-shift', 'shf_rot1', 'wf_r', 'run_r1', 8_000)}\n`,
+  );
+  const rotZeroOut: string[] = [];
+  const rotZeroCode = await runLogs(['--log-dir', rotOnlyDir, '--lines', '0'], {
+    env: { HOME: root },
+    out: (l) => rotZeroOut.push(l),
+    err: () => {},
+  });
+  assert.equal(rotZeroCode, 0);
+  assert.deepEqual(rotZeroOut, []);
 });

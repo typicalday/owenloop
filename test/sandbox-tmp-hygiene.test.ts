@@ -29,8 +29,28 @@ function listTestFiles(): string[] {
   return files.sort();
 }
 
+/**
+ * Strip `//` and `/* ... *\/` comments while preserving newlines so line numbers
+ * remain accurate when reporting violations on multiline expressions.
+ */
+function stripCommentsPreservingLines(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//gu, (block) => block.replace(/[^\n]/gu, ' '))
+    .replace(/(^|[^:\\])\/\/[^\n]*/gu, (match, prefix: string) => `${prefix}${' '.repeat(match.length - prefix.length)}`);
+}
+
+// Catches single-line and multiline fs write/create calls targeting hardcoded `/tmp`,
+// including via `join('/tmp', ...)` or `resolve('/tmp', ...)`.
 const DIRECT_FS_TMP_RE =
-  /\b(?:mkdtempSync|mkdtemp|mkdirSync|mkdir|writeFileSync|writeFile|appendFileSync|appendFile|openSync|open|createWriteStream|symlinkSync|symlink|linkSync|link|copyFileSync|copyFile)\s*\(\s*(?:join\s*\(\s*)?['"`]\/tmp(?:\/|['"`])/;
+  /\b(?:mkdtempSync|mkdtemp|mkdirSync|mkdir|writeFileSync|writeFile|appendFileSync|appendFile|openSync|open|createWriteStream|symlinkSync|symlink|linkSync|link|copyFileSync|copyFile)\s*\(\s*(?:(?:join|resolve)\s*\(\s*)?['"`]\/tmp(?:\/|['"`])/gu;
+
+function lineNumberAt(text: string, offset: number): number {
+  let line = 1;
+  for (let i = 0; i < offset; i++) {
+    if (text.charCodeAt(i) === 0x0a) line++;
+  }
+  return line;
+}
 
 test('no test file creates files directly under hardcoded /tmp without an OWENLOOP_COMMAND_SANDBOX / tmpdir() guard', () => {
   const violations: string[] = [];
@@ -38,15 +58,21 @@ test('no test file creates files directly under hardcoded /tmp without an OWENLO
   for (const absPath of listTestFiles()) {
     const relPath = relative(REPO_ROOT, absPath).replaceAll('\\', '/');
     if (relPath === 'test/sandbox-tmp-hygiene.test.ts') continue;
-    const lines = readFileSync(absPath, 'utf8').split(/\r?\n/u);
+    const raw = readFileSync(absPath, 'utf8');
+    const stripped = stripCommentsPreservingLines(raw);
+
+    DIRECT_FS_TMP_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = DIRECT_FS_TMP_RE.exec(stripped)) !== null) {
+      const lineNo = lineNumberAt(stripped, match.index);
+      const snippet = match[0].replace(/\s+/gu, ' ').trim();
+      violations.push(`${relPath}:${lineNo}: direct fs write/create under hardcoded /tmp: ${snippet}`);
+    }
+
+    const lines = stripped.split(/\r?\n/u);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       const trimmed = line.trim();
-      if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
-      if (DIRECT_FS_TMP_RE.test(line)) {
-        violations.push(`${relPath}:${i + 1}: direct fs write/create under hardcoded /tmp: ${trimmed}`);
-      }
-      // Also catch `const base = '/tmp'` followed by fs creation without sandbox guard.
       if (
         /\b(?:const|let|var)\s+\w+\s*=\s*['"`]\/tmp['"`]\s*;?$/u.test(trimmed) &&
         !line.includes('OWENLOOP_COMMAND_SANDBOX') &&
@@ -73,4 +99,19 @@ test('short-socket test files guard /tmp fallback with OWENLOOP_COMMAND_SANDBOX 
       `${relPath} must guard short-path /tmp usage with OWENLOOP_COMMAND_SANDBOX === '1' ? tmpdir() : '/tmp'`,
     );
   }
+});
+
+test('hygiene matcher catches multiline mkdtempSync and resolve(/tmp, ...) calls while ignoring comments', () => {
+  const sample = stripCommentsPreservingLines(`
+    // mkdtempSync('/tmp/comment-ignored')
+    /* writeFileSync('/tmp/block-comment-ignored', 'x') */
+    const a = mkdtempSync(
+      '/tmp/multiline-bad-'
+    );
+    mkdirSync(resolve('/tmp', 'sub-bad'));
+  `);
+  const matches = [...sample.matchAll(DIRECT_FS_TMP_RE)].map((m) => m[0].replace(/\s+/gu, ' '));
+  assert.equal(matches.length, 2);
+  assert.match(matches[0]!, /mkdtempSync\( '\/tmp\//);
+  assert.match(matches[1]!, /mkdirSync\(resolve\('\/tmp'/);
 });
