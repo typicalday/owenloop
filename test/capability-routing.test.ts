@@ -29,7 +29,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mainAsync } from '../src/cli.ts';
+import { mainAsync, USAGE } from '../src/cli.ts';
 import { credentialFilePath, writeCredentialFile } from '../src/hub.ts';
 import type { Credential } from '../src/hub.ts';
 import { kcHuman, makeIo, OAUTH_METADATA, routedFetch, stallingFetch } from './hubkit.ts';
@@ -143,6 +143,7 @@ test('capability bind: a fresh add POSTs add_capability_route and prints already
     hub: ORIGIN,
     capability: 'gpu',
     crew: 'ml-crew',
+    scope: null,
     alreadyBound: false,
     boundCrewCount: 1,
   });
@@ -176,6 +177,7 @@ test('capability bind: a REPEAT add is a normal success — alreadyBound: true, 
     hub: ORIGIN,
     capability: 'gpu',
     crew: 'ml-crew',
+    scope: null,
     alreadyBound: true,
     boundCrewCount: 2,
   });
@@ -217,6 +219,7 @@ test('capability unbind: POSTs remove_capability_route with {capability, crew} a
     hub: ORIGIN,
     capability: 'gpu',
     crewId: 'crw_1',
+    scope: null,
     removed: true,
     remainingCrewIds: ['crw_2'],
   });
@@ -239,6 +242,7 @@ test('capability unbind: removing the LAST live capability PARKS the capability 
     hub: ORIGIN,
     capability: 'gpu',
     crewId: 'crw_1',
+    scope: null,
     removed: true,
     remainingCrewIds: [],
   });
@@ -271,6 +275,7 @@ test('capability unbind: a pair that was never bound is exit 0 with removed: fal
     hub: ORIGIN,
     capability: 'gpu',
     crewId: null,
+    scope: null,
     removed: false,
     remainingCrewIds: ['crw_1'],
   });
@@ -347,6 +352,7 @@ test('the two capability payloads are read under the HUB\'s own field names, byt
     hub: ORIGIN,
     capability: 'wise',
     crew: 'wise',
+    scope: null,
     alreadyBound: false,
     boundCrewCount: 1,
   });
@@ -365,7 +371,7 @@ test('capability list: GETs capability_routes and prints the guard-narrowed rows
   assert.equal(req.body, undefined, 'a GET carries no request body');
   assert.equal(req.authorization, 'Bearer mcpat_x');
 
-  assert.deepEqual(stdoutJson(t), { ok: true, hub: ORIGIN, routes: [ROW_A, ROW_B] });
+  assert.deepEqual(stdoutJson(t), { ok: true, hub: ORIGIN, routes: [{ ...ROW_A, scope: null }, { ...ROW_B, scope: null }] });
 });
 
 test('capability list: MANY rows for ONE capability all survive to stdout, in wire order', async () => {
@@ -379,7 +385,11 @@ test('capability list: MANY rows for ONE capability all survive to stdout, in wi
   assert.equal(code, 0, t.err.join('\n'));
 
   const routes = stdoutJson(t).routes as Record<string, unknown>[];
-  assert.deepEqual(routes, [ROW_A, ROW_A2, ROW_B, ROW_DANGLING], 'every row survives, in the order the hub sent them');
+  assert.deepEqual(
+    routes,
+    [ROW_A, ROW_A2, ROW_B, ROW_DANGLING].map((row) => ({ ...row, scope: null })),
+    'every row survives, in the order the hub sent them',
+  );
   assert.equal(routes.filter((b) => b.capability === 'gpu').length, 3, 'all three gpu rows are present');
 });
 
@@ -392,7 +402,7 @@ test('capability list: a DANGLING row (crewName: null) is PRINTED, not dropped a
 
   const code = await mainAsync(['capability', 'list', '--hub', HUB], t.io);
   assert.equal(code, 0, t.err.join('\n'));
-  assert.deepEqual(stdoutJson(t), { ok: true, hub: ORIGIN, routes: [ROW_DANGLING] });
+  assert.deepEqual(stdoutJson(t), { ok: true, hub: ORIGIN, routes: [{ ...ROW_DANGLING, scope: null }] });
   assert.equal((stdoutJson(t).routes as Record<string, unknown>[])[0]!.crewName, null);
 });
 
@@ -815,4 +825,146 @@ test('capability: every request sets redirect: error — proof it went through h
     const req = calls.find((c) => c.pathname === pathname)!;
     assert.equal(req.redirect, 'error', `${pathname} must be fetched with redirect: 'error'`);
   }
+});
+
+// ---- --scope: scoped vs org-wide routes -------------------------------------
+
+test('capability bind --scope forwards the validated, trimmed scope and prints the hub-echoed scope', async () => {
+  const { fetch, calls } = routedFetch({ 'POST /api/add_capability_route': addOk({ scope: 'team-a' }) });
+  const t = makeIo({ fetch });
+  seedHumanOauth(t);
+
+  const code = await mainAsync(['capability', 'bind', 'gpu', 'ml-crew', '--scope', '  team-a  ', '--hub', HUB], t.io);
+  assert.equal(code, 0, t.err.join('\n'));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0]!.body!), { capability: 'gpu', crew: 'ml-crew', scope: 'team-a' });
+  assert.deepEqual(stdoutJson(t), {
+    ok: true,
+    hub: ORIGIN,
+    capability: 'gpu',
+    crew: 'ml-crew',
+    scope: 'team-a',
+    alreadyBound: false,
+    boundCrewCount: 1,
+  });
+});
+
+test('capability unbind --scope forwards scope and prints the hub-echoed scope', async () => {
+  const { fetch, calls } = routedFetch({ 'POST /api/remove_capability_route': removeOk({ scope: 'team-a' }) });
+  const t = makeIo({ fetch });
+  seedHumanOauth(t);
+
+  const code = await mainAsync(['capability', 'unbind', 'gpu', 'ml-crew', '--scope=team-a', '--hub', HUB], t.io);
+  assert.equal(code, 0, t.err.join('\n'));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0]!.body!), { capability: 'gpu', crew: 'ml-crew', scope: 'team-a' });
+  assert.deepEqual(stdoutJson(t), {
+    ok: true,
+    hub: ORIGIN,
+    capability: 'gpu',
+    crewId: 'crw_1',
+    scope: 'team-a',
+    removed: true,
+    remainingCrewIds: ['crw_2'],
+  });
+});
+
+test('capability bind and unbind without --scope send exactly {capability, crew} and print scope: null', async () => {
+  for (const [sub, route, handler] of [
+    ['bind', 'POST /api/add_capability_route', addOk()],
+    ['unbind', 'POST /api/remove_capability_route', removeOk()],
+  ] as [string, string, RouteHandler][]) {
+    const { fetch, calls } = routedFetch({ [route]: handler });
+    const t = makeIo({ fetch });
+    seedHumanOauth(t);
+
+    const code = await mainAsync(['capability', sub, 'gpu', 'ml-crew', '--hub', HUB], t.io);
+    assert.equal(code, 0, t.err.join('\n'));
+    assert.equal(calls.length, 1);
+    const body = JSON.parse(calls[0]!.body!) as Record<string, unknown>;
+    assert.deepEqual(body, { capability: 'gpu', crew: 'ml-crew' }, `${sub}: the unscoped body is unchanged`);
+    assert.equal('scope' in body, false, `${sub}: no scope key when --scope is absent`);
+    assert.equal(stdoutJson(t).scope, null, `${sub}: an org-wide route prints scope: null`);
+  }
+});
+
+test('capability bind and unbind --scope fail closed when the hub does not echo the requested scope', async () => {
+  for (const [sub, route, handler] of [
+    ['bind', 'POST /api/add_capability_route', addOk()],
+    ['unbind', 'POST /api/remove_capability_route', removeOk()],
+    ['bind', 'POST /api/add_capability_route', addOk({ scope: 'team-b' })],
+    ['unbind', 'POST /api/remove_capability_route', removeOk({ scope: 'team-b' })],
+  ] as [string, string, RouteHandler][]) {
+    const { fetch, calls } = routedFetch({ [route]: handler });
+    const t = makeIo({ fetch });
+    seedHumanOauth(t);
+
+    const code = await mainAsync(['capability', sub, 'gpu', 'ml-crew', '--scope', 'team-a', '--hub', HUB], t.io);
+    assert.equal(code, 1, `${sub}: a mismatched echo is exit 1`);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(t.out, [], `${sub}: nothing on stdout`);
+    assert.match(t.err.join('\n'), /did not confirm scope 'team-a'/);
+    assert.match(t.err.join('\n'), /owenloop capability list --hub/);
+  }
+});
+
+test('capability --scope usage errors are exit 1 with ZERO network calls', async () => {
+  for (const argv of [
+    ['capability', 'bind', 'gpu', 'ml-crew', '--scope'],
+    ['capability', 'bind', 'gpu', 'ml-crew', '--scope='],
+    ['capability', 'bind', 'gpu', 'ml-crew', '--scope', '   '],
+    ['capability', 'bind', 'gpu', 'ml-crew', '--scope', '-x'],
+    ['capability', 'unbind', 'gpu', 'ml-crew', '--scope', 'a\nb'],
+    ['capability', 'bind', 'gpu', 'ml-crew', '--scope', 'x'.repeat(201)],
+    ['capability', 'unbind', 'gpu', 'ml-crew', '--scope', 'a', '--scope', 'b'],
+    ['capability', 'list', '--scope', 'a'],
+  ]) {
+    const { fetch, calls } = routedFetch({
+      'POST /api/add_capability_route': addOk(),
+      'POST /api/remove_capability_route': removeOk(),
+      'GET /api/capability_routes': listOk(),
+    });
+    const t = makeIo({ fetch });
+    seedHumanOauth(t);
+
+    const code = await mainAsync([...argv, '--hub', HUB], t.io);
+    assert.equal(code, 1, `argv ${JSON.stringify(argv)}`);
+    assert.equal(calls.length, 0, `no network on a --scope usage error: ${JSON.stringify(argv)}`);
+    assert.match(t.err.join('\n'), /--scope/, `the error names --scope: ${JSON.stringify(argv)}`);
+  }
+});
+
+test('capability list preserves scope per row: scoped rows print the string, org-wide and scope-less rows print null', async () => {
+  const scoped = { ...ROW_A, scope: 'team-a' };
+  const orgWide = { ...ROW_A2, scope: null };
+  const { fetch } = routedFetch({ 'GET /api/capability_routes': listOk([scoped, orgWide, ROW_B]) });
+  const t = makeIo({ fetch });
+  seedHumanOauth(t);
+
+  const code = await mainAsync(['capability', 'list', '--hub', HUB], t.io);
+  assert.equal(code, 0, t.err.join('\n'));
+  assert.deepEqual(stdoutJson(t), {
+    ok: true,
+    hub: ORIGIN,
+    routes: [scoped, orgWide, { ...ROW_B, scope: null }],
+  });
+});
+
+test('capability list: a row whose scope is a non-string or empty string is exit 1 naming that field', async () => {
+  for (const bad of [42, '', ['team-a'], { name: 'team-a' }]) {
+    const { fetch } = routedFetch({ 'GET /api/capability_routes': listOk([ROW_A, { ...ROW_B, scope: bad }]) });
+    const t = makeIo({ fetch });
+    seedHumanOauth(t);
+
+    const code = await mainAsync(['capability', 'list', '--hub', HUB], t.io);
+    assert.equal(code, 1, `scope ${JSON.stringify(bad)}`);
+    assert.deepEqual(t.out, []);
+    assert.match(t.err.join('\n'), /capability_routes: malformed response — bindings\[1\] scope must be a non-empty string or null/);
+  }
+});
+
+test('capability usage advertises --scope on bind and unbind', () => {
+  assert.match(USAGE, /capability bind <capability> <crew> \[--scope <scope>\]/);
+  assert.match(USAGE, /capability unbind <capability> <crew> \[--scope <scope>\]/);
+  assert.doesNotMatch(USAGE, /capability list \[--scope/);
 });

@@ -1430,6 +1430,19 @@ export interface CapabilityRouteWire {
   crewName: string | null;
   createdBy: string;
   createdAt: number;
+  /** Route scope: a string for a scoped route, `null` for an org-wide one (absent on the wire reads as `null`). */
+  scope: string | null;
+}
+
+/**
+ * Narrow an optional hub `scope` field leniently: absent or `null` is `null` (org-wide), because a
+ * hub without scope support only has org-wide routes. Anything else must be a non-empty string;
+ * the error names the field only, never the value.
+ */
+function asCapabilityRouteScope(value: unknown, message: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || value === '') throw new Error(message);
+  return value;
 }
 
 /**
@@ -1462,7 +1475,7 @@ export interface CapabilityRouteAddedWire {
 }
 
 /**
- * Validate the five common `CapabilityRouteWire` fields on one row. `prefix` is the
+ * Validate the common `CapabilityRouteWire` fields on one row. `prefix` is the
  * endpoint-qualified lead-in the caller wants (e.g.
  * `add_capability_route: malformed success response`) and `where` names the
  * offending position (`binding`, or `bindings[2]`) — a FIELD/INDEX name only,
@@ -1495,12 +1508,14 @@ function asCapabilityRouteRow(entry: unknown, prefix: string, where: string): Ca
     }
     crewName = e.crewName;
   }
+  const scope = asCapabilityRouteScope(e.scope, `${prefix} — ${where} scope must be a non-empty string or null`);
   return {
     capability: e.capability as string,
     crewId: e.crewId as string,
     crewName,
     createdBy: e.createdBy as string,
     createdAt: e.createdAt,
+    scope,
   };
 }
 
@@ -1573,7 +1588,7 @@ export function asCapabilityRouteAdded(body: unknown): CapabilityRouteAddedWire 
  */
 export function asCapabilityRouteRemoved(
   body: unknown,
-): { capability: string; crewId: string | null; removed: boolean; remainingCrewIds: string[] } {
+): { capability: string; crewId: string | null; removed: boolean; remainingCrewIds: string[]; scope: string | null } {
   const prefix = 'remove_capability_route: malformed success response';
   if (typeof body !== 'object' || body === null) {
     throw new Error(`${prefix} — not an object`);
@@ -1601,7 +1616,8 @@ export function asCapabilityRouteRemoved(
     }
     return entry;
   });
-  return { capability: b.capability, crewId, removed: b.removed, remainingCrewIds };
+  const scope = asCapabilityRouteScope(b.scope, `${prefix} — scope must be a non-empty string or null`);
+  return { capability: b.capability, crewId, removed: b.removed, remainingCrewIds, scope };
 }
 
 /**
