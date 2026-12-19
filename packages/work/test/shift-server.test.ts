@@ -780,3 +780,76 @@ test('next with workflow filter only returns matching workflow events and leaves
   assert.deepEqual(remaining.events.map((e) => (e as { run?: string }).run), ['r1']);
   await stop(f);
 });
+
+test('status, reconfigure, and final presence clear carry serve_scopes when configured', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ol-ss-'));
+  roots.push(root);
+  const socketPath = join(root, 'shift.sock');
+  let scopes: string[] = ['repo-a', 'repo-b'];
+  let crews: string[] = ['eng'];
+  let rev = 1;
+  let resolveRun: ((code: number) => void) | undefined;
+  const finalPings: Array<{ serve_scopes?: string[] }> = [];
+  const loop = {
+    run: () => new Promise<number>((resolve) => { resolveRun = resolve; }),
+    stop: () => { resolveRun?.(0); },
+    iterate: async () => 0,
+    freeCapacity: () => 3,
+    getCap: () => 3,
+    agentCeiling: () => 2,
+    setCap: () => {},
+    getShift: () => ({ name: 'scoped-shift', serveCrews: [...crews] }),
+    getServeCapabilities: () => ['build'],
+    getServeScopes: () => [...scopes],
+    setShift: () => ({ name: 'scoped-shift', serveCrews: [...crews] }),
+    noteAttended: () => {},
+    getAttendedAt: () => undefined,
+    getCyclesCompleted: () => 1,
+    getLastPollAt: () => 1000,
+    noteRunEnded: () => {},
+    getAppliedRevision: () => rev,
+    reconfigure: (next: { revision: number; crews: string[]; scopes?: string[] }) => {
+      rev = next.revision;
+      crews = [...next.crews];
+      if (next.scopes !== undefined) scopes = [...next.scopes];
+      return { name: 'scoped-shift', serveCrews: [...crews], appliedRevision: rev };
+    },
+  } as unknown as ShiftLoop;
+  const pings: Array<Record<string, unknown>> = [];
+  let onReady!: () => void;
+  const ready = new Promise<void>((r) => { onReady = r; });
+  const daemon = createShiftDaemon({
+    socketPath,
+    stateDir: root,
+    loop,
+    hostManaged: true,
+    hub: fakeHub(pings, (req) => {
+      finalPings.push({ ...(req['serve_scopes'] !== undefined ? { serve_scopes: req['serve_scopes'] as string[] } : {}) });
+    }),
+    now: () => 1234,
+    startedAt: 99,
+    shiftId: 'shf_scopes',
+    origin: 'https://hub.example',
+    err: () => {},
+    onListening: () => onReady(),
+  });
+  const runPromise = daemon.run();
+  await ready;
+
+  const st1 = await requestShift(socketPath, { op: 'status' });
+  assert.ok('serve_crews' in st1);
+  assert.deepEqual(st1.serve_scopes, ['repo-a', 'repo-b']);
+
+  const badScopes = await requestShift(socketPath, { op: 'reconfigure', revision: 2, crews: ['eng'], scopes: [''] });
+  assert.ok('error' in badScopes);
+  assert.match(badScopes.error, /reconfigure scopes/);
+
+  const st2 = await requestShift(socketPath, { op: 'reconfigure', revision: 2, crews: ['eng'], scopes: ['repo-c', 'repo-c'] });
+  assert.ok('serve_crews' in st2);
+  assert.deepEqual(st2.serve_scopes, ['repo-c']);
+
+  const ended = await requestShift(socketPath, { op: 'end' });
+  assert.deepEqual(ended, { ok: true, ended: true });
+  await runPromise;
+  assert.deepEqual(finalPings, [{ serve_scopes: ['repo-c'] }]);
+});

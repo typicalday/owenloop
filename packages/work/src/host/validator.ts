@@ -150,6 +150,42 @@ export function validateDesiredShift(
     }
   }
 
+  // Optional run scopes filter (accepts Hub's `scopes` or `serveScopes`)
+  const parseScopesField = (raw: unknown, fieldName: string): string[] | undefined => {
+    if (raw === undefined || raw === null) return undefined;
+    if (!Array.isArray(raw)) {
+      violations.push({ dimension: 'shape', detail: `${fieldName} must be an array of non-empty strings` });
+      return undefined;
+    }
+    const list: string[] = [];
+    for (const [idx, entry] of raw.entries()) {
+      if (!isNonEmptyString(entry) || entry.trim().length > 200) {
+        violations.push({
+          dimension: 'shape',
+          detail: `${fieldName}[${idx}] must be a non-empty string of at most 200 characters`,
+        });
+      } else {
+        const trimmed = entry.trim();
+        if (!list.includes(trimmed)) list.push(trimmed);
+      }
+    }
+    return list;
+  };
+  const parsedScopes = parseScopesField(rawShift['scopes'], 'scopes');
+  const parsedServeScopes = parseScopesField(rawShift['serveScopes'], 'serveScopes');
+  if (parsedScopes !== undefined && parsedServeScopes !== undefined) {
+    const same =
+      parsedScopes.length === parsedServeScopes.length &&
+      parsedScopes.every((s) => parsedServeScopes.includes(s));
+    if (!same) {
+      violations.push({
+        dimension: 'shape',
+        detail: 'scopes and serveScopes disagree when both are provided',
+      });
+    }
+  }
+  const scopes = parsedScopes ?? parsedServeScopes;
+
   // Concurrency ceiling
   const maxConcurrentAgents = rawShift['maxConcurrentAgents'];
   if (maxConcurrentAgents !== undefined && maxConcurrentAgents !== null) {
@@ -295,6 +331,7 @@ export function validateDesiredShift(
     name: name as string,
     desiredState: desiredState as DesiredShiftState,
     crews,
+    ...(scopes !== undefined && scopes.length > 0 ? { scopes } : {}),
     ...(Object.keys(normalizedOverrides).length > 0 ? { rosterOverrides: normalizedOverrides } : {}),
     ...(typeof presetId === 'string' || presetId === null ? { presetId } : {}),
     ...(typeof maxConcurrentAgents === 'number' || maxConcurrentAgents === null ? { maxConcurrentAgents } : {}),

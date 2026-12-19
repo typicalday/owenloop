@@ -70,6 +70,7 @@ export interface SpawnManagedShiftParams {
 export interface ReconfigureManagedShiftParams {
   revision: number;
   crews: string[];
+  scopes?: string[];
   maxConcurrentAgents?: number;
   dispatchCap?: number;
 }
@@ -137,14 +138,24 @@ function countInFlight(status: ShiftStatus): number {
   return (status.in_flight ?? []).length;
 }
 
-function sameCrewSet(a: readonly string[], b: readonly string[]): boolean {
+function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
   const setA = new Set(a);
   const setB = new Set(b);
   if (setA.size !== setB.size) return false;
-  for (const crew of setA) {
-    if (!setB.has(crew)) return false;
+  for (const item of setA) {
+    if (!setB.has(item)) return false;
   }
   return true;
+}
+
+function desiredShiftScopes(shift: DesiredShift): string[] {
+  const raw = shift.scopes ?? shift.serveScopes ?? [];
+  const deduped: string[] = [];
+  for (const entry of raw) {
+    const trimmed = entry.trim();
+    if (trimmed !== '' && !deduped.includes(trimmed)) deduped.push(trimmed);
+  }
+  return deduped;
 }
 
 function extractRawId(raw: unknown, index: number): { id: string; validId: boolean } {
@@ -228,6 +239,7 @@ export async function reconcileDesiredShifts(
     const obs = observedById6.get(id6);
     const effMaxAgents = effectiveCap(shift.maxConcurrentAgents, deps.policy.maxConcurrentAgents);
     const effDispatchCap = effectiveCap(shift.dispatchCap, deps.policy.dispatchCap);
+    const desiredScopes = desiredShiftScopes(shift);
 
     const buildSnapshot = (): ManagedShiftPolicySnapshot =>
       buildHostPolicySnapshot({
@@ -235,6 +247,7 @@ export async function reconcileDesiredShifts(
         revision: shift.revision,
         policy: deps.policy,
         shiftCrews: shift.crews,
+        ...(desiredScopes.length > 0 ? { shiftScopes: desiredScopes } : {}),
         rosterOverrides: shift.rosterOverrides as Roster | undefined,
       });
 
@@ -275,7 +288,8 @@ export async function reconcileDesiredShifts(
             (effDispatchCap !== undefined && obs.status.cap !== effDispatchCap) ||
             (effMaxAgents !== undefined &&
               obs.status.agent_ceiling !== Math.min(effMaxAgents, effDispatchCap ?? obs.status.cap));
-          const crewsDrifted = !sameCrewSet(obs.status.serve_crews, shift.crews);
+          const crewsDrifted = !sameStringSet(obs.status.serve_crews, shift.crews);
+          const scopesDrifted = !sameStringSet(obs.status.serve_scopes ?? [], desiredScopes);
 
           if (bootInvariantsDrifted) {
             // Boot-time shift invariants (allowHubAutoFetch, approvedSigners,
@@ -307,12 +321,16 @@ export async function reconcileDesiredShifts(
             obs.status.draining === true ||
             snapshotDrifted ||
             capsDrifted ||
-            crewsDrifted
+            crewsDrifted ||
+            scopesDrifted
           ) {
             deps.writeSnapshot(nextSnapshot);
             const status = await deps.reconfigureShift(obs.socketPath, {
               revision: shift.revision,
               crews: shift.crews,
+              ...(desiredScopes.length > 0 || (obs.status.serve_scopes?.length ?? 0) > 0
+                ? { scopes: desiredScopes }
+                : {}),
               ...(effMaxAgents !== undefined ? { maxConcurrentAgents: effMaxAgents } : {}),
               ...(effDispatchCap !== undefined ? { dispatchCap: effDispatchCap } : {}),
             });
@@ -552,6 +570,39 @@ function removeHostControlTokenForSocket(baseStateDir: string, socketPath: strin
   }
 }
 
+export function buildManagedShiftSpawnArgs(
+  bin: string,
+  params: SpawnManagedShiftParams,
+  opts: { origin: string; account: string; pollIntervalMs?: number },
+): string[] {
+  const args: string[] = [
+    bin,
+    'shift',
+    'start',
+    ...params.shift.crews,
+    '--state-dir',
+    params.stateDir,
+    `--name=${params.shift.name}`,
+    '--origin',
+    opts.origin,
+    '--as',
+    opts.account,
+  ];
+  for (const scope of desiredShiftScopes(params.shift)) {
+    args.push('--scope', scope);
+  }
+  if (params.effectiveDispatchCap !== undefined) {
+    args.push('--cap', String(params.effectiveDispatchCap));
+  }
+  if (params.effectiveMaxConcurrentAgents !== undefined) {
+    args.push('--max-agents', String(params.effectiveMaxConcurrentAgents));
+  }
+  if (opts.pollIntervalMs !== undefined) {
+    args.push('--poll-interval', String(opts.pollIntervalMs));
+  }
+  return args;
+}
+
 /** Build production reconciler dependencies backed by real child shifts and Unix sockets. */
 export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): ReconcilerDeps {
   const bin = opts.owenloopBin ?? resolveOwenloopBin();
@@ -577,28 +628,7 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
       const controlToken = randomBytes(32).toString('hex');
       writeHostControlToken(opts.baseStateDir, id6, controlToken);
 
-      const args: string[] = [
-        bin,
-        'shift',
-        'start',
-        ...params.shift.crews,
-        '--state-dir',
-        params.stateDir,
-        `--name=${params.shift.name}`,
-        '--origin',
-        opts.origin,
-        '--as',
-        opts.account,
-      ];
-      if (params.effectiveDispatchCap !== undefined) {
-        args.push('--cap', String(params.effectiveDispatchCap));
-      }
-      if (params.effectiveMaxConcurrentAgents !== undefined) {
-        args.push('--max-agents', String(params.effectiveMaxConcurrentAgents));
-      }
-      if (opts.pollIntervalMs !== undefined) {
-        args.push('--poll-interval', String(opts.pollIntervalMs));
-      }
+      const args = buildManagedShiftSpawnArgs(bin, params, opts);
 
       const childEnv: NodeJS.ProcessEnv = {
         ...baseEnv,
@@ -657,6 +687,7 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
           op: 'reconfigure',
           revision: params.revision,
           crews: params.crews,
+          ...(params.scopes !== undefined ? { scopes: params.scopes } : {}),
           ...(params.maxConcurrentAgents !== undefined ? { maxConcurrentAgents: params.maxConcurrentAgents } : {}),
           ...(params.dispatchCap !== undefined ? { dispatchCap: params.dispatchCap } : {}),
           ...(controlToken !== undefined ? { controlToken } : {}),

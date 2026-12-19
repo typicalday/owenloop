@@ -2077,3 +2077,116 @@ test('batch reject forwards rejections array atomically and stops the lease loop
   assert.equal(badEmpty.isError, true);
   assert.match(parse(badEmpty).error, /non-empty array/);
 });
+
+test('hold --mcp allows retrying submit after a same-claim schema rejection while failing closed on any actual input or identity mutation', async () => {
+  // (a) Schema rejection on submit #1 keeps claim open, mutates owes[].schemaRejects & appends engine schema-reject reason;
+  //     retrying submit #2 (and re-reading get_order) succeeds without false `claim input observation changed` refusal.
+  const f = optionalInputHolder({ supplied: true, requireTrustedInputV2: true });
+  let submitAttempt = 0;
+  f.hub.submit = async (req) => {
+    submitAttempt += 1;
+    f.calls.push({ verb: 'submit', arg: req });
+    if (submitAttempt === 1) {
+      const schemaReason = {
+        at: 1000,
+        action: 'schema-reject' as const,
+        kind: 'validation' as const,
+        by: 'engine',
+        text: 'expected object with required field "summary"',
+      };
+      f.response.order!.owes[0]!.schemaRejects = 1;
+      f.response.order!.owes[0]!.reasons = [schemaReason];
+      f.wire.order.owes[0]!.schemaRejects = 1;
+      f.wire.order.owes[0]!.reasons = [schemaReason];
+      return { text: 'schema rejected', outcome: 'schema-rejected', closed: false };
+    }
+    return { text: 'accepted', outcome: 'green', closed: true };
+  };
+
+  const get = tool(f.mount.tools, 'get_order');
+  const submit = tool(f.mount.tools, 'submit');
+
+  const firstGet = await get.handler({}, ctx);
+  assert.equal(firstGet.isError, undefined);
+
+  const firstSubmit = await submit.handler({ path: 'plan', value: { wrong: true } }, ctx);
+  assert.equal(firstSubmit.isError, undefined);
+  assert.equal(parse(firstSubmit).outcome, 'schema-rejected');
+  assert.equal(parse(firstSubmit).closed, false);
+
+  // Calling get_order after schema rejection sees updated schemaRejects & reason and stays admitted.
+  const secondGet = await get.handler({}, ctx);
+  assert.equal(secondGet.isError, undefined);
+  assert.equal(parse(secondGet).order.owes[0].schemaRejects, 1);
+
+  // Retrying submit with valid payload succeeds and closes the run!
+  const retrySubmit = await submit.handler({ path: 'plan', value: { summary: 'fixed' } }, ctx);
+  assert.equal(retrySubmit.isError, undefined);
+  assert.equal(parse(retrySubmit).outcome, 'green');
+  assert.equal(parse(retrySubmit).closed, true);
+  assert.equal(submitAttempt, 2);
+
+  // (b) ANY mutation to actual inputs, artifact values/versions, workdir, or order identity STILL fails closed.
+  const mutations: Array<{ name: string; mutate: (holder: ReturnType<typeof optionalInputHolder>) => void }> = [
+    {
+      name: 'consumed input value changed',
+      mutate: (h) => {
+        h.response.order!.consumes = { optional: 'mutated input' };
+        h.wire.order.consumes = { optional: 'mutated input' };
+        h.wire.inputs[0]!.value = 'mutated input';
+      },
+    },
+    {
+      name: 'consumed input version changed',
+      mutate: (h) => {
+        h.response.order!.consumedFingerprint = { optional: 2 };
+        h.wire.order.consumedFingerprint = { optional: 2 };
+        h.wire.inputs[0]!.version = 2;
+      },
+    },
+    {
+      name: 'order defDigest changed',
+      mutate: (h) => {
+        const otherDigest = 'b'.repeat(64);
+        h.response.order!.defDigest = otherDigest;
+        h.wire.order.defDigest = otherDigest;
+      },
+    },
+    {
+      name: 'owed version changed',
+      mutate: (h) => {
+        h.response.order!.owes[0]!.version = 2;
+        h.wire.order.owes[0]!.version = 2;
+      },
+    },
+    {
+      name: 'non-schema-reject reason injected',
+      mutate: (h) => {
+        const injected = { at: 2000, action: 'reject' as const, kind: 'judgment' as const, by: 'reviewer', text: 'injected' };
+        h.response.order!.owes[0]!.reasons = [injected];
+        h.wire.order.owes[0]!.reasons = [injected];
+      },
+    },
+  ];
+
+  for (const { name, mutate } of mutations) {
+    const h = optionalInputHolder({ supplied: true, requireTrustedInputV2: true });
+    assert.equal((await tool(h.mount.tools, 'get_order').handler({}, ctx)).isError, undefined, name);
+    mutate(h);
+    const refused = await tool(h.mount.tools, 'submit').handler({ path: 'plan', value: { summary: 'ok' } }, ctx);
+    assert.equal(refused.isError, true, `${name}: must fail closed`);
+    assert.match(parse(refused).error, /claim input observation changed/, name);
+    assert.equal(h.calls.some((c) => c.verb === 'submit'), false, `${name}: must never submit`);
+  }
+
+  // Workdir mutation also still fails closed.
+  const wdHolder = unconsumedInputWorkdirHolder();
+  assert.equal((await tool(wdHolder.mount.tools, 'get_order').handler({}, ctx)).isError, undefined);
+  wdHolder.wire.workdirInput.value = { path: '/tmp/other-workdir' };
+  wdHolder.wire.order.workdir = '/tmp/other-workdir';
+  wdHolder.response.order!.workdir = '/tmp/other-workdir';
+  const wdRefused = await tool(wdHolder.mount.tools, 'submit').handler({ path: 'plan', value: {} }, ctx);
+  assert.equal(wdRefused.isError, true);
+  assert.match(parse(wdRefused).error, /claim input observation changed/);
+  assert.equal(wdHolder.calls.some((c) => c.verb === 'submit'), false);
+});

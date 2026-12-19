@@ -15,6 +15,10 @@ export interface WhatsNextRequest {
   workflow?: string;
   /** Server-side filter for which serve crews this caller will accept. */
   serve_crews?: string[];
+  /** Server-side filter for which run scopes this caller will accept. */
+  serve_scopes?: string[];
+  /** Server-side filter for which worker kinds this caller can currently dispatch. */
+  worker_kinds?: ('agent' | 'command')[];
   /**
    * Capability keys in this shift's effective merged rosters. Keys are raw:
    * bare names and exact compounds may be mixed; the hub applies bare-name
@@ -167,6 +171,7 @@ export interface PresenceHealth {
 export interface PresencePingRequest {
   name: string;
   serve_crews?: string[];
+  serve_scopes?: string[];
   /**
    * Capability keys in this shift's effective merged rosters. Keys are raw:
    * bare names and exact compounds may be mixed; the hub applies bare-name
@@ -844,6 +849,8 @@ export interface DesiredShift {
   name: string;
   desiredState: DesiredShiftState;
   crews: string[];
+  scopes?: string[];
+  serveScopes?: string[];
   rosterOverrides?: Record<string, RosterCandidateWire[]>;
   presetId?: string | null;
   maxConcurrentAgents?: number | null;

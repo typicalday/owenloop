@@ -13,7 +13,7 @@ import { join, resolve } from 'node:path';
 
 import { requestShift, shiftSocketPath } from './client.ts';
 import { isShiftError, type ShiftStatus } from './protocol.ts';
-import { managedShiftsRoot } from './state.ts';
+import { hostManagedShiftsRoot, managedShiftsRoot } from './state.ts';
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 2_000;
 const MIN_ID_PREFIX_HEX_CHARS = 4;
@@ -59,7 +59,7 @@ export function shellQuoteShiftArg(value: string): string {
     : `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-function candidateStateDirs(baseStateDir: string): string[] {
+function candidateStateDirs(baseStateDir: string, includeHostManaged = false): string[] {
   const dirs: string[] = [];
   const seen = new Set<string>();
   const add = (dir: string): void => {
@@ -75,32 +75,37 @@ function candidateStateDirs(baseStateDir: string): string[] {
     add(base);
   }
 
-  const shiftsRoot = managedShiftsRoot(base);
-  let entries: string[];
-  try {
-    entries = readdirSync(shiftsRoot).sort();
-  } catch {
-    return dirs;
-  }
-  for (const entry of entries) {
-    if (entry.startsWith('.')) continue;
-    const dir = join(shiftsRoot, entry);
-    const sock = shiftSocketPath(dir);
-    if (existsSync(sock) && isSocketFile(sock)) add(dir);
+  const roots = includeHostManaged
+    ? [managedShiftsRoot(base), hostManagedShiftsRoot(base)]
+    : [managedShiftsRoot(base)];
+  for (const shiftsRoot of roots) {
+    let entries: string[];
+    try {
+      entries = readdirSync(shiftsRoot).sort();
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.startsWith('.')) continue;
+      const dir = join(shiftsRoot, entry);
+      const sock = shiftSocketPath(dir);
+      if (existsSync(sock) && isSocketFile(sock)) add(dir);
+    }
   }
   return dirs;
 }
 
 /**
  * Discover every live shift daemon under `baseStateDir` (both legacy root and
- * `<baseStateDir>/s/*`). Stale or unreachable sockets are silently ignored.
+ * `<baseStateDir>/s/*`, plus `<baseStateDir>/h/*` when `includeHostManaged` is true).
+ * Stale or unreachable sockets are silently ignored.
  */
 export async function discoverActiveShifts(
   baseStateDir: string,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; includeHostManaged?: boolean } = {},
 ): Promise<DiscoveredShift[]> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
-  const dirs = candidateStateDirs(baseStateDir);
+  const dirs = candidateStateDirs(baseStateDir, options.includeHostManaged === true);
   const probed = await Promise.all(
     dirs.map(async (stateDir): Promise<DiscoveredShift | undefined> => {
       const socketPath = shiftSocketPath(stateDir);
@@ -130,6 +135,9 @@ export function formatShiftChoiceLine(shift: DiscoveredShift): string {
   const parts: string[] = [];
   if (shift.status.shift_id !== undefined) parts.push(`id: ${shift.status.shift_id}`);
   parts.push(`crews: ${formatShiftCrews(shift.status)}`);
+  if (shift.status.serve_scopes !== undefined && shift.status.serve_scopes.length > 0) {
+    parts.push(`scopes: ${shift.status.serve_scopes.join(', ')}`);
+  }
   parts.push(`running: ${shift.status.running}/${shift.status.cap}`);
   if (shift.status.origin !== undefined) parts.push(`origin: ${shift.status.origin}`);
   if (shift.status.workflow !== undefined) parts.push(`workflow: ${shift.status.workflow}`);

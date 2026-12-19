@@ -30,9 +30,13 @@ import {
   sweepShiftLogs,
 } from '../src/shift/logretention.ts';
 import { createShiftLogSink } from '../src/shift/logsink.ts';
-import { reachesSocketConsumer } from '../src/shift/runtime.ts';
+import { parseArgs, reachesSocketConsumer } from '../src/shift/runtime.ts';
 import { buildSpawnPlan, readLastLogDiagnostic } from '../src/shift/spawn.ts';
-import { parseLogsArgs, runLogs } from '../src/roles/shift.ts';
+import { parseLogsArgs, parseStartArgs, runLogs } from '../src/roles/shift.ts';
+import { createShiftDaemon } from '../src/shift/server.ts';
+import { shiftSocketPath } from '../src/shift/client.ts';
+import type { HubClient } from '../src/hub/client.ts';
+import type { ShiftLoop } from '../src/shift/loop.ts';
 import {
   MAX_RESPONSE_LINE_BYTES,
   RESPONSE_TRUNCATION_MARKER,
@@ -1168,4 +1172,187 @@ test('runLogs detects rotation by (dev, ino) even when the replacement file is l
   assert.equal(tailCode, 0);
   assert.deepEqual(tailOut, bigLines.slice(-3));
   assert.equal(tailOut.some((l) => l.includes('\uFFFD')), false);
+});
+
+test('parseLogsArgs accepts --lines as alias for --tail and parseStartArgs/parseArgs accept repeatable --scope', () => {
+  assert.deepEqual(parseLogsArgs(['--shift', 'host-a', '--lines', '25']), {
+    shift: 'host-a',
+    tail: 25,
+    follow: false,
+  });
+  assert.deepEqual(parseLogsArgs(['--lines=7']), { tail: 7, follow: false });
+  assert.match(parseLogsArgs(['--lines', '-2']).error ?? '', /--lines must be a non-negative integer/);
+
+  const startParsed = parseStartArgs(['eng', '--scope', ' repo-a ', '--scope=repo-b', '--scope', 'repo-a']);
+  assert.equal(startParsed.error, undefined);
+  assert.deepEqual(startParsed.serveScopes, ['repo-a', 'repo-b']);
+  assert.match(parseStartArgs(['eng', '--scope', '   ']).error ?? '', /missing value for --scope/);
+
+  const workParsed = parseArgs(['--serve-crews', 'eng', '--scope', ' repo-a ', '--scope=repo-b', '--scope', 'repo-a']);
+  assert.equal(workParsed.error, undefined);
+  assert.deepEqual(workParsed.serveScopes, ['repo-a', 'repo-b']);
+  assert.match(parseArgs(['--scope=   ']).error ?? '', /--scope requires a non-empty value/);
+});
+
+test('runLogs resolves --shift across base, s/*, and host-managed h/* (offline and live) and scans rotated shift.log.1..3 chronologically', async () => {
+  const baseStateDir = join(root, 'st');
+  const hostShiftDir = join(baseStateDir, 'h', 'abc123');
+  const standaloneDir = join(baseStateDir, 's', 'def456');
+  mkdirSync(hostShiftDir, { recursive: true });
+  mkdirSync(standaloneDir, { recursive: true });
+
+  const makeLine = (shift: string, shiftId: string, wf: string, run: string, ts: number): string =>
+    JSON.stringify(
+      stampShiftEvent(
+        { type: 'dispatched', workflow: wf, run, step: 's1', kind: 'agent-run', pid: 500 },
+        { name: shift, id: shiftId },
+        ts,
+      ),
+    );
+
+  // Host-managed shift rotated logs: shift.log.3 (oldest) -> .2 -> .1 -> shift.log (active, only 1 matching line).
+  writeFileSync(
+    `${shiftLogFile(hostShiftDir)}.3`,
+    `${makeLine('managed-host-shift', 'shf_host0001', 'wf_1', 'run_1', 1_000)}\n`,
+  );
+  writeFileSync(
+    `${shiftLogFile(hostShiftDir)}.2`,
+    [
+      makeLine('managed-host-shift', 'shf_host0001', 'wf_1', 'run_2', 2_000),
+      makeLine('other-shift', 'shf_other', 'wf_x', 'run_x', 2_500),
+    ].join('\n') + '\n',
+  );
+  writeFileSync(
+    `${shiftLogFile(hostShiftDir)}.1`,
+    `${makeLine('managed-host-shift', 'shf_host0001', 'wf_1', 'run_3', 3_000)}\n`,
+  );
+  writeFileSync(
+    shiftLogFile(hostShiftDir),
+    `${makeLine('managed-host-shift', 'shf_host0001', 'wf_1', 'run_4', 4_000)}\n`,
+  );
+
+  // Standalone shift logs in baseStateDir/shift.log and isolated s/<slot>/shift.log.
+  writeFileSync(
+    shiftLogFile(baseStateDir),
+    `${makeLine('standalone-base', 'shf_base0001', 'wf_b', 'run_b1', 5_000)}\n`,
+  );
+  writeFileSync(
+    shiftLogFile(standaloneDir),
+    `${makeLine('standalone-slot', 'shf_slot0001', 'wf_s', 'run_s1', 6_000)}\n`,
+  );
+
+  const env = { HOME: root, OWENLOOP_STATE_DIR: baseStateDir };
+
+  // 1. Offline host-managed shift found under <base>/h/<id6> with --lines 3 spanning shift.log.2 -> .1 -> active.
+  const hostOut: string[] = [];
+  const hostCode = await runLogs(['--shift', 'managed-host-shift', '--lines', '3'], {
+    env,
+    out: (l) => hostOut.push(l),
+    err: () => {},
+  });
+  assert.equal(hostCode, 0);
+  assert.deepEqual(
+    hostOut.map((l) => (JSON.parse(l) as { run: string }).run),
+    ['run_2', 'run_3', 'run_4'],
+  );
+
+  // 2. Requesting --lines 10 includes shift.log.3 as well in chronological order.
+  const allHostOut: string[] = [];
+  assert.equal(
+    await runLogs(['--shift', 'shf_host0001', '--lines', '10'], {
+      env,
+      out: (l) => allHostOut.push(l),
+      err: () => {},
+    }),
+    0,
+  );
+  assert.deepEqual(
+    allHostOut.map((l) => (JSON.parse(l) as { run: string }).run),
+    ['run_1', 'run_2', 'run_3', 'run_4'],
+  );
+
+  // 3. Standalone shifts in both baseStateDir and s/* resolve cleanly.
+  const baseOut: string[] = [];
+  assert.equal(
+    await runLogs(['--shift', 'standalone-base', '--lines', '5'], {
+      env,
+      out: (l) => baseOut.push(l),
+      err: () => {},
+    }),
+    0,
+  );
+  assert.deepEqual(baseOut.map((l) => (JSON.parse(l) as { run: string }).run), ['run_b1']);
+
+  const slotOut: string[] = [];
+  assert.equal(
+    await runLogs(['--shift', 'standalone-slot', '--lines', '5'], {
+      env,
+      out: (l) => slotOut.push(l),
+      err: () => {},
+    }),
+    0,
+  );
+  assert.deepEqual(slotOut.map((l) => (JSON.parse(l) as { run: string }).run), ['run_s1']);
+
+  // 4. Live host-managed shift discovered by socket under h/* (even using a 4-hex id prefix).
+  const liveBase = mkdtempSync(join(process.env['OWENLOOP_COMMAND_SANDBOX'] === '1' ? tmpdir() : '/tmp', 'ol-hl-'));
+  const liveHostDir = join(liveBase, 'h', 'beef01');
+  mkdirSync(liveHostDir, { recursive: true });
+  writeFileSync(
+    shiftLogFile(liveHostDir),
+    `${makeLine('live-host-shift', 'shf_deadbeef1234', 'wf_live', 'run_live_1', 7_000)}\n`,
+  );
+  let resolveRun!: () => void;
+  const runDone = new Promise<void>((r) => { resolveRun = r; });
+  const fakeLoop = {
+    run: async () => { await runDone; return 0; },
+    stop: () => resolveRun(),
+    iterate: async () => 0,
+    freeCapacity: () => 2,
+    getCap: () => 2,
+    agentCeiling: () => 1,
+    setCap: () => {},
+    getShift: () => ({ name: 'live-host-shift', serveCrews: ['eng'] }),
+    getServeCapabilities: () => ['build'],
+    setShift: () => ({ name: 'live-host-shift', serveCrews: ['eng'] }),
+    noteAttended: () => {},
+    getAttendedAt: () => undefined,
+    noteRunEnded: () => {},
+    noteChildExited: () => {},
+    noteWorkerFailure: () => {},
+    getCyclesCompleted: () => 1,
+    getLastPollAt: () => 1000,
+  } as unknown as ShiftLoop;
+  const fakeHub = {
+    presencePing: async () => ({ text: 'ok', ok: true, name: 'live-host-shift', lastSeen: 1 }),
+  } as unknown as HubClient;
+  let listening!: () => void;
+  const ready = new Promise<void>((r) => { listening = r; });
+  const daemon = createShiftDaemon({
+    socketPath: shiftSocketPath(liveHostDir),
+    stateDir: liveHostDir,
+    loop: fakeLoop,
+    hub: fakeHub,
+    now: () => 1000,
+    startedAt: 1000,
+    shiftId: 'shf_deadbeef1234',
+    err: () => {},
+    onListening: () => listening(),
+  });
+  const running = daemon.run();
+  try {
+    await ready;
+    const liveOut: string[] = [];
+    const liveCode = await runLogs(['--shift', 'shf_dead', '--lines', '5'], {
+      env: { HOME: root, OWENLOOP_STATE_DIR: liveBase },
+      out: (l) => liveOut.push(l),
+      err: () => {},
+    });
+    assert.equal(liveCode, 0);
+    assert.deepEqual(liveOut.map((l) => (JSON.parse(l) as { run: string }).run), ['run_live_1']);
+  } finally {
+    daemon.stop('signal');
+    await running;
+    rmSync(liveBase, { recursive: true, force: true });
+  }
 });

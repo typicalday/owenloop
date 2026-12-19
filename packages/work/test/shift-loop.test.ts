@@ -5470,3 +5470,237 @@ test('noteChildExited does NOT wake sleeping shift on crash exit, signal kill, o
   assert.equal(abortedDuringDrainCheck, false, 'clean exit while draining must not abort poll sleep');
   assert.equal(readChildRecords(stateDir).length, 0);
 });
+
+test('passes worker_kinds: [command] on inbox and targeted whats_next when only exec reserve is free, and re-sweeps once an agent exits', async () => {
+  cacheBuilderStep();
+  writeChildRecord(stateDir, {
+    workflow: 'wf0',
+    run: 'run_agent_busy',
+    pid: 424242,
+    spawnedAt: 0,
+    kind: 'agent-run',
+    step: 'builder',
+  });
+  let agentRunning = true;
+  const seenRequests: Array<{ workflow?: string; worker_kinds?: ('agent' | 'command')[] }> = [];
+  const { spawner, spawns } = fakeSpawner();
+  const hub: HubClient = {
+    async wake(cursor) {
+      return cursor === undefined
+        ? { text: 'ok', changed: true, cursor: 1 }
+        : { text: 'ok', changed: false, cursor: 1 };
+    },
+    async whatsNext(req) {
+      seenRequests.push({
+        ...(req.workflow !== undefined ? { workflow: req.workflow } : {}),
+        ...(req.worker_kinds !== undefined ? { worker_kinds: req.worker_kinds } : {}),
+      });
+      if (req.workflow === undefined) {
+        return { text: 'ok', instances: [{ workflow: 'wf1', def: 'demo', done: false, eligible: 1, blocked: 0, owedSeededInputs: [] }] };
+      }
+      // Modern Hub honors worker_kinds: ['command'] by withholding agent orders.
+      if (req.worker_kinds !== undefined && !req.worker_kinds.includes('agent')) {
+        return { text: 'ok', workflow: 'wf1', def: 'demo', orders: [] };
+      }
+      return { text: 'ok', workflow: 'wf1', def: 'demo', orders: [wo('run_agent_next', 'builder')] };
+    },
+    async getOrder() { throw new Error('unused'); },
+    async heartbeat() { throw new Error('unused'); },
+    async release() { return { text: 'ok', released: true }; },
+    async submit() { throw new Error('unused'); },
+    async reject() { throw new Error('unused'); },
+    async ask() { throw new Error('unused'); },
+    async requestApproval() { throw new Error('unused'); },
+    async answerApproval() { throw new Error('unused'); },
+    async listPendingApprovals() { throw new Error('unused'); },
+    async reportResolution() { throw new Error('unused'); },
+    async whoami() { throw new Error('unused'); },
+    async presencePing() { return { text: 'ok', ok: true, name: 'shift', lastSeen: 0 }; },
+    async putFileArtifact() { throw new Error('unused'); },
+  };
+
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    cap: 2,
+    maxConcurrentAgents: 1,
+    execReserve: 1,
+    isAlive: (pid) => pid === 424242 && agentRunning,
+  }));
+
+  // Tick 1: agentRoom=0, k=1 -> both inbox and targeted whats_next send worker_kinds: ['command'].
+  await loop.iterate();
+  assert.deepEqual(seenRequests, [
+    { worker_kinds: ['command'] },
+    { workflow: 'wf1', worker_kinds: ['command'] },
+  ]);
+  assert.equal(spawns.length, 0);
+
+  // Tick 2: unchanged cursor, agent still busy -> NO whats_next churn.
+  await loop.iterate();
+  assert.equal(seenRequests.length, 2, 'must not spin whats_next while agentRoom <= 0 and cursor unchanged');
+
+  // Tick 3: busy agent exits -> agentRoom=1 -> re-sweeps WITHOUT worker_kinds even on unchanged cursor!
+  agentRunning = false;
+  await loop.iterate();
+  assert.deepEqual(seenRequests.slice(2), [
+    {},
+    { workflow: 'wf1' },
+  ]);
+  assert.deepEqual(spawns.map((s) => s.run), ['run_agent_next']);
+});
+
+test('does not spin sweepOwed on agent-cap-full while agentRoom <= 0 (defense-in-depth for hubs ignoring worker_kinds)', async () => {
+  cacheBuilderStep();
+  let mono = 0;
+  let agentRunning = true;
+  writeChildRecord(stateDir, {
+    workflow: 'wf0',
+    run: 'run_agent_busy',
+    pid: 434343,
+    spawnedAt: 0,
+    kind: 'agent-run',
+    step: 'builder',
+  });
+  let inboxCalls = 0;
+  let targetedCalls = 0;
+  const releases: string[] = [];
+  const { spawner, spawns } = fakeSpawner();
+  const hub: HubClient = {
+    async wake(cursor) {
+      return cursor === undefined
+        ? { text: 'ok', changed: true, cursor: 1 }
+        : { text: 'ok', changed: false, cursor: 1 };
+    },
+    async whatsNext(req) {
+      if (req.workflow === undefined) {
+        inboxCalls += 1;
+        return { text: 'ok', instances: [{ workflow: 'wf1', def: 'demo', done: false, eligible: 1, blocked: 0, owedSeededInputs: [] }] };
+      }
+      targetedCalls += 1;
+      // Older hub ignores worker_kinds and returns an agent order anyway.
+      return { text: 'ok', workflow: 'wf1', def: 'demo', orders: [wo(`run_agent_${targetedCalls}`, 'builder')] };
+    },
+    async getOrder() { throw new Error('unused'); },
+    async heartbeat() { throw new Error('unused'); },
+    async release(req) {
+      if ('run' in req) releases.push(req.run);
+      return { text: 'ok', released: true };
+    },
+    async submit() { throw new Error('unused'); },
+    async reject() { throw new Error('unused'); },
+    async ask() { throw new Error('unused'); },
+    async requestApproval() { throw new Error('unused'); },
+    async answerApproval() { throw new Error('unused'); },
+    async listPendingApprovals() { throw new Error('unused'); },
+    async reportResolution() { throw new Error('unused'); },
+    async whoami() { throw new Error('unused'); },
+    async presencePing() { return { text: 'ok', ok: true, name: 'shift', lastSeen: 0 }; },
+    async putFileArtifact() { throw new Error('unused'); },
+  };
+
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    cap: 2,
+    maxConcurrentAgents: 1,
+    execReserve: 1,
+    monotonicNow: () => mono,
+    isAlive: (pid) => pid === 434343 && agentRunning,
+  }));
+
+  // t=0: claims once and releases with agent-cap-full.
+  await loop.iterate();
+  assert.equal(inboxCalls, 1);
+  assert.equal(targetedCalls, 1);
+  assert.deepEqual(releases, ['run_agent_1']);
+
+  // t=5_000 and t=10_000: unchanged cursor, agent still busy -> ZERO inbox or targeted polls!
+  mono = 5_000;
+  await loop.iterate();
+  mono = 10_000;
+  await loop.iterate();
+  assert.equal(inboxCalls, 1, 'must not spin inbox whats_next while agentRoom <= 0 before cooldown expires');
+  assert.equal(targetedCalls, 1);
+
+  // t=30_000: capacityCooldownDue fires -> probes once (re-arms 60s cooldown without spinning).
+  mono = 30_000;
+  await loop.iterate();
+  assert.equal(inboxCalls, 2);
+  assert.equal(targetedCalls, 2);
+  assert.deepEqual(releases, ['run_agent_1', 'run_agent_2']);
+
+  mono = 35_000;
+  await loop.iterate();
+  assert.equal(inboxCalls, 2, 'must stay quiet after second agent-cap-full release');
+
+  // Agent exits -> re-sweeps immediately and dispatches!
+  agentRunning = false;
+  mono = 36_000;
+  await loop.iterate();
+  assert.equal(inboxCalls, 3);
+  assert.equal(targetedCalls, 3);
+  assert.deepEqual(spawns.map((s) => s.run), ['run_agent_3']);
+});
+
+test('serveScopes threads serve_scopes into inbox whats_next, targeted whats_next, presencePing, and reconfigure', async () => {
+  cacheBuilderStep();
+  const pings: Array<{ serve_scopes?: string[] }> = [];
+  const wnCalls: Array<{ workflow?: string; serve_scopes?: string[] }> = [];
+  const { spawner } = fakeSpawner();
+  const hub: HubClient = {
+    async wake() { return { text: 'ok', changed: true, cursor: 1 }; },
+    async whatsNext(req) {
+      wnCalls.push({
+        ...(req.workflow !== undefined ? { workflow: req.workflow } : {}),
+        ...(req.serve_scopes !== undefined ? { serve_scopes: req.serve_scopes } : {}),
+      });
+      if (req.workflow === undefined) {
+        return { text: 'ok', instances: [{ workflow: 'wf1', def: 'demo', done: false, eligible: 1, blocked: 0, owedSeededInputs: [] }] };
+      }
+      return { text: 'ok', workflow: 'wf1', def: 'demo', orders: [] };
+    },
+    async getOrder() { throw new Error('unused'); },
+    async heartbeat() { throw new Error('unused'); },
+    async release() { return { text: 'ok', released: true }; },
+    async submit() { throw new Error('unused'); },
+    async reject() { throw new Error('unused'); },
+    async ask() { throw new Error('unused'); },
+    async requestApproval() { throw new Error('unused'); },
+    async answerApproval() { throw new Error('unused'); },
+    async listPendingApprovals() { throw new Error('unused'); },
+    async reportResolution() { throw new Error('unused'); },
+    async whoami() { throw new Error('unused'); },
+    async presencePing(req) {
+      pings.push({ ...(req.serve_scopes !== undefined ? { serve_scopes: req.serve_scopes } : {}) });
+      return { text: 'ok', ok: true, name: req.name, lastSeen: 0 };
+    },
+    async putFileArtifact() { throw new Error('unused'); },
+  };
+
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    serveCrews: ['eng'],
+    serveScopes: [' repo-a ', 'repo-b', 'repo-a'],
+  }));
+  assert.deepEqual(loop.getServeScopes?.(), ['repo-a', 'repo-b']);
+
+  await loop.iterate();
+  assert.deepEqual(pings, [{ serve_scopes: ['repo-a', 'repo-b'] }]);
+  assert.deepEqual(wnCalls, [
+    { serve_scopes: ['repo-a', 'repo-b'] },
+    { workflow: 'wf1', serve_scopes: ['repo-a', 'repo-b'] },
+  ]);
+
+  // Reconfigure updates scopes live and forces presence + sweep.
+  loop.reconfigure?.({ revision: 2, crews: ['eng'], scopes: ['repo-c'] });
+  assert.deepEqual(loop.getServeScopes?.(), ['repo-c']);
+  await loop.iterate();
+  assert.deepEqual(pings[1], { serve_scopes: ['repo-c'] });
+  assert.deepEqual(wnCalls.slice(2), [
+    { serve_scopes: ['repo-c'] },
+    { workflow: 'wf1', serve_scopes: ['repo-c'] },
+  ]);
+
+  // Reconfiguring scopes to [] clears serve_scopes (omitted on wire).
+  loop.reconfigure?.({ revision: 3, crews: ['eng'], scopes: [] });
+  assert.deepEqual(loop.getServeScopes?.(), []);
+  await loop.iterate();
+  assert.deepEqual(pings[2], {});
+  assert.deepEqual(wnCalls.slice(4), [{}, { workflow: 'wf1' }]);
+});

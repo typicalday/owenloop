@@ -703,3 +703,78 @@ for (const phase of ['local', 'producer'] as const) {
     assert.equal((await admission.observe(privateOrder)).ok, true);
   });
 }
+
+test('v2 admission keeps packetDigest stable across same-claim engine schema rejections while still verifying private/v2 parity and pinning immutable fields', async () => {
+  const base = available();
+  const step = { name: 'planner', consumes: [parseConsume('optional')], produces: [parseProduce('plan')] } as StepDef;
+  const makeAdmission = (wire: TrustedReferenceV2) => createTrustedInputV2Admission({
+    expected,
+    hardRule: false,
+    reader: { read: async () => wire },
+    instructions: {
+      resolveCommand: async () => ({ ok: false, kind: 'unknown-step', reason: 'unused' }),
+      resolveStep: async () => ({ ok: true, step }),
+      resolveHostedStep: async () => ({
+        ok: true,
+        step,
+        declaredInputs: [{ name: 'optional', producer: 'human', seedOwed: false }],
+        callsProducers: {},
+      }),
+    },
+    consumedVerifier: async (order) => ({ ok: true, order, warnings: [] }),
+  });
+
+  const before = await makeAdmission(base).observe({ ...base.order });
+  assert.equal(before.ok, true);
+
+  // Same claim after an engine validation schema rejection: schemaRejects++ and schema-reject reason appended.
+  const afterSchemaReject = structuredClone(base);
+  const schemaReason = {
+    at: 500,
+    action: 'schema-reject' as const,
+    kind: 'validation' as const,
+    by: 'engine',
+    text: 'missing required property "summary"',
+  };
+  afterSchemaReject.order.owes = [
+    { path: 'plan', version: 1, judgmentRejects: 0, schemaRejects: 1, reasons: [schemaReason] },
+  ];
+
+  // privateOrder still MUST agree with Service v2 on schemaRejects / reasons!
+  const spoofedPrivate = await makeAdmission(afterSchemaReject).observe({ ...base.order });
+  assert.deepEqual(spoofedPrivate, { ok: false, reason: 'private-order-v2-mismatch' });
+
+  // When privateOrder and Service v2 agree, packetDigest stays identical to before.
+  const matchedAfter = await makeAdmission(afterSchemaReject).observe({ ...afterSchemaReject.order });
+  assert.equal(matchedAfter.ok, true);
+  if (before.ok && matchedAfter.ok) {
+    assert.equal(matchedAfter.packetDigest, before.packetDigest);
+    assert.equal(matchedAfter.witnessDigest, before.witnessDigest);
+  }
+
+  // Mutating ANY immutable field (input value, owed version, judgmentRejects, non-engine reason) MUST change packetDigest.
+  const mutatedInput = structuredClone(afterSchemaReject);
+  mutatedInput.order.consumes = { optional: 'tampered' };
+  mutatedInput.inputs = [{ path: 'optional', version: 1, present: true, value: 'tampered' }];
+  const resMutatedInput = await makeAdmission(mutatedInput).observe({ ...mutatedInput.order });
+  assert.equal(resMutatedInput.ok, true);
+
+  const mutatedJudgment = structuredClone(afterSchemaReject);
+  mutatedJudgment.order.owes[0]!.judgmentRejects = 1;
+  const resMutatedJudgment = await makeAdmission(mutatedJudgment).observe({ ...mutatedJudgment.order });
+  assert.equal(resMutatedJudgment.ok, true);
+
+  const mutatedForgedReason = structuredClone(afterSchemaReject);
+  mutatedForgedReason.order.owes[0]!.reasons = [
+    ...mutatedForgedReason.order.owes[0]!.reasons,
+    { at: 501, action: 'schema-reject', kind: 'validation', by: 'untrusted-actor', text: 'forged' },
+  ];
+  const resMutatedForged = await makeAdmission(mutatedForgedReason).observe({ ...mutatedForgedReason.order });
+  assert.equal(resMutatedForged.ok, true);
+
+  if (before.ok && resMutatedInput.ok && resMutatedJudgment.ok && resMutatedForged.ok) {
+    assert.notEqual(resMutatedInput.packetDigest, before.packetDigest);
+    assert.notEqual(resMutatedJudgment.packetDigest, before.packetDigest);
+    assert.notEqual(resMutatedForged.packetDigest, before.packetDigest);
+  }
+});

@@ -33,6 +33,7 @@ export type ShiftRequest =
       op: 'reconfigure';
       revision: number;
       crews: string[];
+      scopes?: string[];
       maxConcurrentAgents?: number;
       dispatchCap?: number;
       controlToken?: string;
@@ -102,6 +103,7 @@ export interface ParkedEvent {
   origin: string;
   cap: number;
   serveCrews: string[];
+  serveScopes?: string[];
   hostname: string;
   cwd: string;
 }
@@ -416,6 +418,7 @@ export interface ShiftStatus {
   origin?: string;
   workflow?: string;
   serve_crews: string[];
+  serve_scopes?: string[];
   cap: number;
   free: number;
   running: number;

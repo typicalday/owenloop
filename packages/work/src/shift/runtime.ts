@@ -216,6 +216,8 @@ export interface ParsedArgs {
   as?: string;
   name?: string;
   serveCrews?: string[];
+  /** `--scope <scope>` — REPEATABLE. Optional run scopes this shift filters for. */
+  serveScopes?: string[];
   serveCommands?: boolean;
   cap?: number;
   workflow?: string;
@@ -275,6 +277,7 @@ export function parseArgs(args: string[]): ParsedArgs {
       case '--as':
       case '--name':
       case '--serve-crews':
+      case '--scope':
       case '--cap':
       case '--max-agents':
       case '--exec-reserve':
@@ -297,6 +300,11 @@ export function parseArgs(args: string[]): ParsedArgs {
           parsed.name = r.value;
         } else if (name === '--serve-crews') {
           parsed.serveCrews = r.value.split(',').map((s) => s.trim()).filter((s) => s !== '');
+        } else if (name === '--scope') {
+          const scope = r.value.trim();
+          if (scope === '') return { error: '--scope requires a non-empty value' };
+          const list = (parsed.serveScopes ??= []);
+          if (!list.includes(scope)) list.push(scope);
         } else if (name === '--workflow') parsed.workflow = r.value;
         else if (name === '--cache-dir') parsed.cacheDir = r.value;
         else if (name === '--state-dir') parsed.stateDir = r.value;
@@ -347,7 +355,7 @@ export function parseArgs(args: string[]): ParsedArgs {
 
 function usage(): void {
   process.stderr.write(
-    'usage: owenloop work shift [--origin <url>] [--as <account>] [--name <n>] [--serve-crews a,b] [--serve-commands] [--cap <n>]\n' +
+    'usage: owenloop work shift [--origin <url>] [--as <account>] [--name <n>] [--serve-crews a,b] [--scope <scope>]... [--serve-commands] [--cap <n>]\n' +
       '                      [--workflow <id>] [--poll-interval <ms>] [--once]\n' +
       '                      [--max-agents <n>] [--exec-reserve <n>] [--local-queue-hold <ms>] [--cache-dir <p>] [--state-dir <p>]\n' +
       '                      [--log-dir <p>] [--log-max-age <ms>] [--work-root <dir>]...\n' +
@@ -878,6 +886,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     stateDir,
     cap,
     serveCrews: parsed.serveCrews ?? [],
+    ...(parsed.serveScopes !== undefined && parsed.serveScopes.length > 0 ? { serveScopes: parsed.serveScopes } : {}),
     serveCommands: supervised.serveCommands,
     name,
     shiftOwner,
@@ -1049,6 +1058,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
         origin,
         cap,
         serveCrews: parsed.serveCrews ?? [],
+        ...(parsed.serveScopes !== undefined && parsed.serveScopes.length > 0 ? { serveScopes: parsed.serveScopes } : {}),
         hostname: hostname(),
         cwd: process.cwd(),
       }),
@@ -1127,6 +1137,17 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
                 for (const crew of req.crews) {
                   if (!sealedShiftCrews.includes(crew)) {
                     throw new Error(`crew '${crew}' is not in sealed shift crews`);
+                  }
+                }
+              }
+              const sealedShiftScopes = reloaded.policy.shiftScopes;
+              if (sealedShiftScopes !== undefined && sealedShiftScopes.length > 0) {
+                if (req.scopes === undefined || req.scopes.length === 0) {
+                  throw new Error('reconfigure cannot widen sealed shift scopes to unfiltered');
+                }
+                for (const scope of req.scopes) {
+                  if (!sealedShiftScopes.includes(scope)) {
+                    throw new Error(`scope '${scope}' is not in sealed shift scopes`);
                   }
                 }
               }

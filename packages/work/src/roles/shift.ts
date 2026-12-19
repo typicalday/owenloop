@@ -9,11 +9,13 @@
  * `next`, `end`) talk only to local Unix sockets and never contact the hub
  * directly.
  */
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from 'node:fs';
+import { relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { loadSettings } from '../settings/settings.ts';
-import { resolveStateDir } from '../shift/state.ts';
+import { hostManagedShiftsRoot, listManagedStateDirs, resolveStateDir } from '../shift/state.ts';
 import { resolveShiftLogDir, runLogFile, shiftLogFile } from '../shift/logretention.ts';
+import { DEFAULT_SHIFT_LOG_MAX_BACKUPS } from '../shift/logsink.ts';
 import {
   assertShiftDaemonPlatform,
   resolveStateDirOverride,
@@ -30,7 +32,7 @@ import {
   ShiftClientError,
   shiftSocketPath,
 } from '../shift/client.ts';
-import { discoverActiveShifts, resolveShiftTarget } from '../shift/registry.ts';
+import { discoverActiveShifts, matchShiftSelector, resolveShiftTarget } from '../shift/registry.ts';
 import { isShiftError } from '../shift/protocol.ts';
 
 interface StartArgs extends ParsedArgs {
@@ -42,7 +44,7 @@ export type ShiftClientCommand = 'list' | 'status' | 'add' | 'remove' | 'next' |
 
 function usage(): void {
   process.stderr.write(
-    'usage: owenloop shift start <crew...> [--all] [--serve-commands] [--origin <url>] [--as <account>] [--name <n>]\n' +
+    'usage: owenloop shift start <crew...> [--all] [--scope <scope>]... [--serve-commands] [--origin <url>] [--as <account>] [--name <n>]\n' +
       '                              [--cap <n>] [--max-agents <n>] [--exec-reserve <n>] [--local-queue-hold <ms>] [--poll-interval <ms>] [--once]\n' +
       '                              [--cache-dir <p>] [--state-dir <p>]\n' +
       '                              [--workflow <id>] [--log-dir <p>] [--log-max-age <ms>]\n' +
@@ -52,7 +54,7 @@ function usage(): void {
       '       owenloop shift add <crew...> [--shift <name|id>] [--state-dir <p>]\n' +
       '       owenloop shift remove <crew...> [--shift <name|id>] [--state-dir <p>]\n' +
       '       owenloop shift next [--wait <seconds>] [--workflow <id>] [--shift <name|id>] [--state-dir <p>]\n' +
-      '       owenloop shift logs [--shift <name|id>] [--run <run_id>] [--workflow <wf>] [--tail <n>] [--follow|-f] [--state-dir <p>] [--log-dir <p>]\n' +
+      '       owenloop shift logs [--shift <name|id>] [--run <run_id>] [--workflow <wf>] [--tail|--lines <n>] [--follow|-f] [--state-dir <p>] [--log-dir <p>]\n' +
       '       owenloop shift end [<name|id>] [--shift <name|id>] [--state-dir <p>]\n',
   );
 }
@@ -68,7 +70,7 @@ function intValue(raw: string, flag: string): number | string {
 function parseStartArgs(args: string[]): StartArgs {
   const parsed: StartArgs = { crews: [] };
   const valueFlags = new Set([
-    '--origin', '--as', '--name', '--cap', '--max-agents', '--exec-reserve', '--local-queue-hold', '--poll-interval',
+    '--origin', '--as', '--name', '--scope', '--cap', '--max-agents', '--exec-reserve', '--local-queue-hold', '--poll-interval',
     '--cache-dir', '--state-dir', '--log-dir', '--log-max-age', '--work-root', '--disk-floor', '--workflow',
   ]);
   for (let i = 0; i < args.length; i++) {
@@ -104,6 +106,11 @@ function parseStartArgs(args: string[]): StartArgs {
       } else if (name === '--name') {
         if (value.trim() === '') return { crews: parsed.crews, error: '--name requires a non-empty value' };
         parsed.name = value.trim();
+      } else if (name === '--scope') {
+        const scope = value.trim();
+        if (scope === '') return { crews: parsed.crews, error: '--scope requires a non-empty value' };
+        const list = (parsed.serveScopes ??= []);
+        if (!list.includes(scope)) list.push(scope);
       } else if (name === '--cache-dir') parsed.cacheDir = value;
       else if (name === '--state-dir') parsed.stateDir = value;
       else if (name === '--log-dir') parsed.logDir = value;
@@ -441,7 +448,7 @@ export interface ParsedLogsArgs {
 
 export function parseLogsArgs(args: string[]): ParsedLogsArgs {
   const parsed: ParsedLogsArgs = { tail: DEFAULT_LOGS_TAIL, follow: false };
-  const valueFlags = new Set(['--shift', '--run', '--workflow', '--tail', '--state-dir', '--log-dir']);
+  const valueFlags = new Set(['--shift', '--run', '--workflow', '--tail', '--lines', '--state-dir', '--log-dir']);
   for (let i = 0; i < args.length; i++) {
     const raw = args[i]!;
     if (raw === '-f' || raw === '--follow') {
@@ -463,8 +470,8 @@ export function parseLogsArgs(args: string[]): ParsedLogsArgs {
       else if (name === '--workflow') parsed.workflow = value.trim();
       else if (name === '--state-dir') parsed.stateDir = value;
       else if (name === '--log-dir') parsed.logDir = value;
-      else if (name === '--tail') {
-        const n = intValue(value, '--tail');
+      else if (name === '--tail' || name === '--lines') {
+        const n = intValue(value, name);
         if (typeof n !== 'number') return { ...parsed, error: n };
         parsed.tail = n;
       }
@@ -483,7 +490,11 @@ export interface ShiftLogsDeps {
   pollMs?: number;
 }
 
-function matchesShiftLogLine(line: string, parsed: ParsedLogsArgs): boolean {
+function matchesShiftLogLine(
+  line: string,
+  parsed: ParsedLogsArgs,
+  shiftAliases?: ReadonlySet<string>,
+): boolean {
   if (parsed.run !== undefined) return true;
   if (parsed.workflow === undefined && parsed.shift === undefined) return true;
   let obj: unknown;
@@ -495,12 +506,19 @@ function matchesShiftLogLine(line: string, parsed: ParsedLogsArgs): boolean {
   if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) return false;
   const record = obj as Record<string, unknown>;
   if (parsed.workflow !== undefined && record['workflow'] !== parsed.workflow) return false;
-  if (
-    parsed.shift !== undefined &&
-    record['shift'] !== parsed.shift &&
-    record['shiftId'] !== parsed.shift
-  ) {
-    return false;
+  if (parsed.shift !== undefined) {
+    const shiftVal = typeof record['shift'] === 'string' ? record['shift'] : undefined;
+    const shiftIdVal = typeof record['shiftId'] === 'string' ? record['shiftId'] : undefined;
+    if (shiftAliases !== undefined && shiftAliases.size > 0) {
+      if (
+        (shiftVal === undefined || !shiftAliases.has(shiftVal)) &&
+        (shiftIdVal === undefined || !shiftAliases.has(shiftIdVal))
+      ) {
+        return false;
+      }
+    } else if (shiftVal !== parsed.shift && shiftIdVal !== parsed.shift) {
+      return false;
+    }
   }
   return true;
 }
@@ -516,6 +534,7 @@ function readBoundedTailLines(
   fileSize: number,
   parsed: ParsedLogsArgs,
   maxScanBytes: number = INITIAL_TAIL_MAX_SCAN_BYTES,
+  shiftAliases?: ReadonlySet<string>,
 ): string[] {
   if (parsed.tail === 0 || fileSize <= 0) return [];
   const hasFilter = parsed.run === undefined && (parsed.workflow !== undefined || parsed.shift !== undefined);
@@ -553,8 +572,180 @@ function readBoundedTailLines(
   }
   const lines = combined.toString('utf8').split(/\r?\n/u);
   if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-  const matched = lines.filter((line) => line !== '' && matchesShiftLogLine(line, parsed));
+  const matched = lines.filter((line) => line !== '' && matchesShiftLogLine(line, parsed, shiftAliases));
   return matched.slice(-parsed.tail);
+}
+
+function isInsideDir(parentDir: string, candidateDir: string): boolean {
+  const rel = relative(resolve(parentDir), resolve(candidateDir));
+  return rel !== '' && !rel.startsWith('..') && !rel.startsWith('/');
+}
+
+function shiftLogOrBackupExists(dir: string): boolean {
+  const base = shiftLogFile(dir);
+  if (existsSync(base)) return true;
+  for (let i = 1; i <= DEFAULT_SHIFT_LOG_MAX_BACKUPS; i++) {
+    if (existsSync(`${base}.${i}`)) return true;
+  }
+  return false;
+}
+
+function newestShiftLogMtime(dir: string): number {
+  const base = shiftLogFile(dir);
+  const paths = [base];
+  for (let i = 1; i <= DEFAULT_SHIFT_LOG_MAX_BACKUPS; i++) {
+    paths.push(`${base}.${i}`);
+  }
+  let newest = -1;
+  for (const p of paths) {
+    try {
+      const mtime = statSync(p).mtimeMs;
+      if (mtime > newest) newest = mtime;
+    } catch {
+      // ignore missing backup
+    }
+  }
+  return newest;
+}
+
+function dirHasMatchingShiftLog(dir: string, selector: string): boolean {
+  const probeParsed: ParsedLogsArgs = { shift: selector, tail: 1, follow: false };
+  const base = shiftLogFile(dir);
+  const paths = [base];
+  for (let i = 1; i <= DEFAULT_SHIFT_LOG_MAX_BACKUPS; i++) {
+    paths.push(`${base}.${i}`);
+  }
+  for (const p of paths) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(p, 'r');
+      const st = fstatSync(fd);
+      if (readBoundedTailLines(fd, st.size, probeParsed, INITIAL_TAIL_MAX_SCAN_BYTES).length > 0) {
+        return true;
+      }
+    } catch {
+      // ignore ENOENT or unreadable file
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function readRotatedShiftBackups(
+  targetPath: string,
+  needed: number,
+  parsed: ParsedLogsArgs,
+  shiftAliases?: ReadonlySet<string>,
+): { lines: string[]; anyFound: boolean } {
+  const olderChunks: string[][] = [];
+  let collected = 0;
+  let anyFound = false;
+  for (let i = 1; i <= DEFAULT_SHIFT_LOG_MAX_BACKUPS && collected < needed; i++) {
+    const backupPath = `${targetPath}.${i}`;
+    let backupFd: number | undefined;
+    try {
+      backupFd = openSync(backupPath, 'r');
+      const st = fstatSync(backupFd);
+      anyFound = true;
+      const lines = readBoundedTailLines(
+        backupFd,
+        st.size,
+        { ...parsed, tail: needed - collected },
+        INITIAL_TAIL_MAX_SCAN_BYTES,
+        shiftAliases,
+      );
+      if (lines.length > 0) {
+        olderChunks.push(lines);
+        collected += lines.length;
+      }
+    } catch {
+      // Missing or rotated-away backup is normal.
+    } finally {
+      if (backupFd !== undefined) {
+        try {
+          closeSync(backupFd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  olderChunks.reverse();
+  return { lines: olderChunks.flat(), anyFound };
+}
+
+async function resolveShiftScopedLogDir(
+  baseStateDir: string,
+  parsed: ParsedLogsArgs,
+): Promise<{ logDir: string; shiftAliases?: Set<string> }> {
+  const hostRoot = hostManagedShiftsRoot(baseStateDir);
+  if (parsed.shift !== undefined) {
+    // 1. Live shift discovery across base, standalone (<base>/s/*), and host-managed (<base>/h/*).
+    try {
+      const active = await discoverActiveShifts(baseStateDir, { includeHostManaged: true });
+      const matches = matchShiftSelector(active, parsed.shift);
+      if (matches.length === 1) {
+        const matched = matches[0]!;
+        const shiftAliases = new Set<string>([parsed.shift, matched.status.name]);
+        if (matched.status.shift_id !== undefined) shiftAliases.add(matched.status.shift_id);
+        const hasTarget = parsed.run !== undefined
+          ? existsSync(runLogFile(matched.stateDir, parsed.run))
+          : shiftLogOrBackupExists(matched.stateDir);
+        if (hasTarget || isInsideDir(hostRoot, matched.stateDir)) {
+          return { logDir: matched.stateDir, shiftAliases };
+        }
+        return { logDir: baseStateDir, shiftAliases };
+      }
+    } catch {
+      // Fall through to filesystem directory discovery.
+    }
+
+    // 2. Offline / postmortem directory discovery across base, s/*, and h/*.
+    const candidates = listManagedStateDirs(baseStateDir);
+    if (parsed.run !== undefined) {
+      const withRunLog = candidates.filter((dir) => existsSync(runLogFile(dir, parsed.run!)));
+      const matchingShiftAndRun = withRunLog.find((dir) => dirHasMatchingShiftLog(dir, parsed.shift!));
+      if (matchingShiftAndRun !== undefined) return { logDir: matchingShiftAndRun };
+      if (withRunLog.length > 0) return { logDir: withRunLog[0]! };
+    } else {
+      let bestDir: string | undefined;
+      let bestMtime = -Infinity;
+      let bestIsSubdir = false;
+      const baseResolved = resolve(baseStateDir);
+      for (const dir of candidates) {
+        if (!dirHasMatchingShiftLog(dir, parsed.shift)) continue;
+        const mtime = newestShiftLogMtime(dir);
+        const isSubdir = resolve(dir) !== baseResolved;
+        if (
+          bestDir === undefined ||
+          mtime > bestMtime ||
+          (mtime === bestMtime && isSubdir && !bestIsSubdir)
+        ) {
+          bestDir = dir;
+          bestMtime = mtime;
+          bestIsSubdir = isSubdir;
+        }
+      }
+      if (bestDir !== undefined) return { logDir: bestDir };
+    }
+    return { logDir: baseStateDir };
+  }
+
+  if (parsed.run !== undefined && !existsSync(runLogFile(baseStateDir, parsed.run))) {
+    for (const dir of listManagedStateDirs(baseStateDir)) {
+      if (existsSync(runLogFile(dir, parsed.run))) {
+        return { logDir: dir };
+      }
+    }
+  }
+  return { logDir: baseStateDir };
 }
 
 export async function runLogs(args: string[], deps: ShiftLogsDeps = {}): Promise<number> {
@@ -582,13 +773,23 @@ export async function runLogs(args: string[], deps: ShiftLogsDeps = {}): Promise
   }
 
   let logDir: string;
+  let shiftAliases: Set<string> | undefined;
   try {
     if (parsed.logDir !== undefined) {
       logDir = resolveShiftLogDir(parsed.logDir, env, settingsLogDir, '.');
     } else {
       const stateDirOverride = resolveStateDirOverride(parsed.stateDir, env, settingsStateDir);
       const baseStateDir = resolveStateDir(env, stateDirOverride);
-      logDir = resolveShiftLogDir(undefined, env, settingsLogDir, baseStateDir);
+      const explicitEnvOrSettingsLogDir =
+        (env['OWENLOOP_SHIFT_LOG_DIR'] !== undefined && env['OWENLOOP_SHIFT_LOG_DIR'].trim() !== '') ||
+        (settingsLogDir !== undefined && settingsLogDir.trim() !== '');
+      if (explicitEnvOrSettingsLogDir) {
+        logDir = resolveShiftLogDir(undefined, env, settingsLogDir, baseStateDir);
+      } else {
+        const resolved = await resolveShiftScopedLogDir(baseStateDir, parsed);
+        logDir = resolved.logDir;
+        shiftAliases = resolved.shiftAliases;
+      }
     }
   } catch (error) {
     err(`owenloop shift logs: ${error instanceof Error ? error.message : String(error)}`);
@@ -612,10 +813,25 @@ export async function runLogs(args: string[], deps: ShiftLogsDeps = {}): Promise
     fileDev = st.dev;
     fileIno = st.ino;
     offset = st.size;
-    for (const line of readBoundedTailLines(initFd, st.size, parsed)) out(line);
+    const activeLines = readBoundedTailLines(initFd, st.size, parsed, INITIAL_TAIL_MAX_SCAN_BYTES, shiftAliases);
+    if (parsed.run === undefined && parsed.tail > 0 && activeLines.length < parsed.tail) {
+      const older = readRotatedShiftBackups(targetPath, parsed.tail - activeLines.length, parsed, shiftAliases);
+      for (const line of [...older.lines, ...activeLines].slice(-parsed.tail)) out(line);
+    } else {
+      for (const line of activeLines) out(line);
+    }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT' || !parsed.follow) {
+    if (code === 'ENOENT' && parsed.run === undefined) {
+      const older = readRotatedShiftBackups(targetPath, parsed.tail, parsed, shiftAliases);
+      if (older.anyFound) {
+        for (const line of older.lines.slice(-parsed.tail)) out(line);
+        if (!parsed.follow) return 0;
+      } else if (!parsed.follow) {
+        err(`owenloop shift logs: log file not found: ${targetPath}`);
+        return 1;
+      }
+    } else if (code !== 'ENOENT' || !parsed.follow) {
       err(
         code === 'ENOENT'
           ? `owenloop shift logs: log file not found: ${targetPath}`
@@ -648,7 +864,7 @@ export async function runLogs(args: string[], deps: ShiftLogsDeps = {}): Promise
     while (nl !== -1) {
       const line = partial.slice(0, nl).replace(/\r$/u, '');
       partial = partial.slice(nl + 1);
-      if (line !== '' && matchesShiftLogLine(line, parsed)) out(line);
+      if (line !== '' && matchesShiftLogLine(line, parsed, shiftAliases)) out(line);
       nl = partial.indexOf('\n');
     }
   };
@@ -716,7 +932,7 @@ export async function runLogs(args: string[], deps: ShiftLogsDeps = {}): Promise
       emitCompleteLines();
       if (partial !== '') {
         const tailLine = partial.replace(/\r$/u, '');
-        if (tailLine !== '' && matchesShiftLogLine(tailLine, parsed)) out(tailLine);
+        if (tailLine !== '' && matchesShiftLogLine(tailLine, parsed, shiftAliases)) out(tailLine);
         partial = '';
       }
       resolve(0);

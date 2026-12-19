@@ -52,6 +52,7 @@ export interface HostPolicySnapshotPolicy {
   readonly allowedWorkdirRoots: readonly string[];
   readonly allowedCrews?: readonly string[];
   readonly shiftCrews?: readonly string[];
+  readonly shiftScopes?: readonly string[];
   readonly maxConcurrentAgents?: number;
   readonly dispatchCap?: number;
   readonly allowedCapabilities?: readonly string[];
@@ -164,6 +165,7 @@ export function buildHostPolicySnapshot(params: {
   revision: number;
   policy: HostPolicy;
   shiftCrews?: readonly string[];
+  shiftScopes?: readonly string[];
   rosterOverrides?: Roster;
 }): ManagedShiftPolicySnapshot {
   const { shiftId, revision, policy } = params;
@@ -176,6 +178,9 @@ export function buildHostPolicySnapshot(params: {
     allowedWorkdirRoots: [...policy.allowedWorkdirRoots],
     allowedCrews: [...policy.allowedCrews],
     ...(params.shiftCrews !== undefined ? { shiftCrews: [...params.shiftCrews] } : {}),
+    ...(params.shiftScopes !== undefined && params.shiftScopes.length > 0
+      ? { shiftScopes: [...params.shiftScopes] }
+      : {}),
     ...(policy.maxConcurrentAgents !== undefined ? { maxConcurrentAgents: policy.maxConcurrentAgents } : {}),
     ...(policy.dispatchCap !== undefined ? { dispatchCap: policy.dispatchCap } : {}),
     ...(policy.allowedCapabilities !== undefined ? { allowedCapabilities: [...policy.allowedCapabilities] } : {}),
@@ -345,6 +350,13 @@ function validateSnapshotObject(parsed: unknown, path: string): ManagedShiftPoli
     throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid shiftCrews`);
   }
   if (
+    rawPolicy['shiftScopes'] !== undefined &&
+    (!Array.isArray(rawPolicy['shiftScopes']) ||
+      !rawPolicy['shiftScopes'].every((s) => typeof s === 'string' && s.trim().length > 0))
+  ) {
+    throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid shiftScopes`);
+  }
+  if (
     rawPolicy['maxConcurrentAgents'] !== undefined &&
     (typeof rawPolicy['maxConcurrentAgents'] !== 'number' ||
       !Number.isInteger(rawPolicy['maxConcurrentAgents']) ||
@@ -438,6 +450,7 @@ function validateSnapshotObject(parsed: unknown, path: string): ManagedShiftPoli
   Object.freeze(snapshot.policy.allowedWorkdirRoots);
   if (snapshot.policy.allowedCrews) Object.freeze(snapshot.policy.allowedCrews);
   if (snapshot.policy.shiftCrews) Object.freeze(snapshot.policy.shiftCrews);
+  if (snapshot.policy.shiftScopes) Object.freeze(snapshot.policy.shiftScopes);
   if (snapshot.policy.allowedCapabilities) Object.freeze(snapshot.policy.allowedCapabilities);
   if (snapshot.policy.allowedHarnesses) Object.freeze(snapshot.policy.allowedHarnesses);
   if (snapshot.policy.pinnedDigests) Object.freeze(snapshot.policy.pinnedDigests);
