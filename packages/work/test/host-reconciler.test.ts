@@ -746,3 +746,235 @@ test('host loop: stalled Hub calls time out under hubCallTimeoutMs into backoff 
   assert.ok(loop.getBackoffMs() > 0);
   assert.ok(errs.some((l) => l.includes('host getDesiredShifts timed out after 40ms')));
 });
+
+test('host loop: unrelated wake cursor bumps throttle roster sync and full reconciliation until desired shifts change or fallback elapses', async () => {
+  let mono = 10_000;
+  let wakeCursor = 1;
+  let currentRev = 1;
+  let currentShifts: unknown[] = [
+    { id: 'shift-a', name: 'A', desiredState: 'running', crews: ['alpha'], revision: 1 },
+  ];
+  let wakeCalls = 0;
+  let desiredCalls = 0;
+  let rosterSyncCalls = 0;
+  let discoverCalls = 0;
+  let reconcileCalls = 0;
+  let reportCalls = 0;
+
+  const hub: HubClient = {
+    whatsNext: async () => ({ text: 'ok', orders: [] }),
+    getOrder: async () => ({ text: 'ok', workflow: 'wf', run: 'r', order: null, lease: { claimed: false } }),
+    heartbeat: async () => ({ text: 'ok', alive: true, leaseTtlMs: 30_000 }),
+    release: async () => ({ text: 'ok', released: true }),
+    submit: async () => ({ text: 'ok', closed: true }),
+    reject: async () => ({ text: 'ok', ok: true }),
+    ask: async () => ({ text: 'ok', ok: true }),
+    requestApproval: async () => ({ text: 'ok', ok: true, status: 'denied' }),
+    answerApproval: async () => ({ text: 'ok', ok: true }),
+    listPendingApprovals: async () => ({ text: 'ok', approvals: [] }),
+    reportResolution: async () => ({ text: 'ok', workflow: 'wf', run: 'r', step: 's', recorded: true, claimed: true }),
+    whoami: async () => ({
+      text: 'ok',
+      orgId: 'o',
+      orgName: 'org',
+      actor: { id: 'a', kind: 'agent', role: 'agent', scopes: [] },
+      tokenStatus: 'active',
+      authMethod: 'token',
+    }),
+    wake: async (since) => {
+      wakeCalls += 1;
+      const changed = since === undefined || since !== wakeCursor;
+      return { text: 'ok', changed, cursor: wakeCursor };
+    },
+    presencePing: async () => ({ text: 'ok', ok: true, name: 'host', lastSeen: mono }),
+    putFileArtifact: async () => ({ text: 'ok', __file: 'f', hash: 'h', size: 1, contentType: 'text/plain' }),
+    postHostEnvelope: async () => ({ ok: true }),
+    getDesiredShifts: async () => {
+      desiredCalls += 1;
+      return { ok: true, agentId: 'agent-1', revision: currentRev, shifts: currentShifts as never };
+    },
+    reportHostState: async () => {
+      reportCalls += 1;
+      return { ok: true };
+    },
+  };
+
+  const envelope: HostEnvelope = {
+    hostname: 'test-host',
+    platform: process.platform,
+    cliVersion: '0.5.76',
+    policy: {
+      remoteControl: true,
+      allowedCrews: ['alpha'],
+      installedHarnesses: [],
+      allowCommandLane: false,
+      defPolicy: 'enforce',
+      artifactPolicy: 'enforce',
+      permissionModeCeiling: 'auto-safe',
+      allowedWorkdirRootsConfigured: true,
+      defApprovalMode: 'pinned',
+      approvedSignerKeyIds: [],
+      pinnedDefDigests: ['a'.repeat(64)],
+      allowHubAutoFetch: false,
+    },
+  };
+
+  const loop = createHostLoop({
+    hub,
+    envelope,
+    discoverObserved: async () => {
+      discoverCalls += 1;
+      return [];
+    },
+    reconcile: async () => {
+      reconcileCalls += 1;
+      return [
+        {
+          id: 'shift-a',
+          observedState: 'running',
+          appliedRevision: currentRev,
+          activeAgents: 0,
+          inFlight: 0,
+          updatedAt: new Date(mono).toISOString(),
+        },
+      ];
+    },
+    syncRosters: async () => {
+      rosterSyncCalls += 1;
+    },
+    monotonicNow: () => mono,
+    random: () => 0,
+    pollIntervalMs: 5_000,
+    fallbackSyncIntervalMs: 60_000,
+  });
+
+  // 1. Bootstrap syncs everything once.
+  await loop.iterate();
+  assert.equal(wakeCalls, 1);
+  assert.equal(desiredCalls, 1);
+  assert.equal(rosterSyncCalls, 1);
+  assert.equal(discoverCalls, 1);
+  assert.equal(reconcileCalls, 1);
+  assert.equal(reportCalls, 1);
+
+  // 2. Five consecutive workflow cursor bumps with UNCHANGED desired shifts skip roster sync,
+  //    local discovery, reconciliation, and reportHostState.
+  for (let i = 0; i < 5; i += 1) {
+    wakeCursor += 1;
+    mono += 5_000;
+    await loop.iterate();
+  }
+  assert.equal(wakeCalls, 6);
+  assert.equal(desiredCalls, 6);
+  assert.equal(rosterSyncCalls, 1, 'unrelated workflow cursor bumps must not re-sync rosters');
+  assert.equal(discoverCalls, 1, 'unrelated workflow cursor bumps must not re-run discoverObserved');
+  assert.equal(reconcileCalls, 1, 'unrelated workflow cursor bumps must not re-run reconcile');
+  assert.equal(reportCalls, 1, 'unrelated workflow cursor bumps must not re-post reportHostState');
+
+  // 3. Real dashboard stop/reconfigure command (revision bump) reacts immediately on the very next poll.
+  wakeCursor += 1;
+  currentRev = 2;
+  currentShifts = [
+    { id: 'shift-a', name: 'A', desiredState: 'stopped', crews: ['alpha'], revision: 2 },
+  ];
+  mono += 5_000;
+  await loop.iterate();
+  assert.equal(rosterSyncCalls, 2);
+  assert.equal(discoverCalls, 2);
+  assert.equal(reconcileCalls, 2);
+  assert.equal(reportCalls, 2);
+  assert.equal(loop.getStatusSnapshot().revision, 2);
+
+  // 4. After 60s fallback interval with unchanged wake & desired shifts, periodic health sync still runs.
+  mono += 60_000;
+  await loop.iterate();
+  assert.equal(rosterSyncCalls, 3);
+  assert.equal(discoverCalls, 3);
+  assert.equal(reconcileCalls, 3);
+  assert.equal(reportCalls, 3);
+});
+
+test('host loop: applies positive poll jitter and preserves 429 exponential backoff across downstream failures', async () => {
+  let mono = 10_000;
+  let desiredAttempts = 0;
+  const sleeps: number[] = [];
+
+  const hub: HubClient = {
+    whatsNext: async () => ({ text: 'ok', orders: [] }),
+    getOrder: async () => ({ text: 'ok', workflow: 'wf', run: 'r', order: null, lease: { claimed: false } }),
+    heartbeat: async () => ({ text: 'ok', alive: true, leaseTtlMs: 30_000 }),
+    release: async () => ({ text: 'ok', released: true }),
+    submit: async () => ({ text: 'ok', closed: true }),
+    reject: async () => ({ text: 'ok', ok: true }),
+    ask: async () => ({ text: 'ok', ok: true }),
+    requestApproval: async () => ({ text: 'ok', ok: true, status: 'denied' }),
+    answerApproval: async () => ({ text: 'ok', ok: true }),
+    listPendingApprovals: async () => ({ text: 'ok', approvals: [] }),
+    reportResolution: async () => ({ text: 'ok', workflow: 'wf', run: 'r', step: 's', recorded: true, claimed: true }),
+    whoami: async () => ({
+      text: 'ok',
+      orgId: 'o',
+      orgName: 'org',
+      actor: { id: 'a', kind: 'agent', role: 'agent', scopes: [] },
+      tokenStatus: 'active',
+      authMethod: 'token',
+    }),
+    wake: async () => ({ text: 'ok', changed: true, cursor: 1 }),
+    presencePing: async () => ({ text: 'ok', ok: true, name: 'host', lastSeen: mono }),
+    putFileArtifact: async () => ({ text: 'ok', __file: 'f', hash: 'h', size: 1, contentType: 'text/plain' }),
+    postHostEnvelope: async () => ({ ok: true }),
+    getDesiredShifts: async () => {
+      desiredAttempts += 1;
+      if (desiredAttempts <= 2) {
+        throw new HubError(429, 'rate limited', 'rate_limited');
+      }
+      return { ok: true, agentId: 'agent-1', revision: 1, shifts: [] };
+    },
+    reportHostState: async () => ({ ok: true }),
+  };
+
+  const envelope: HostEnvelope = {
+    hostname: 'test-host',
+    platform: process.platform,
+    cliVersion: '0.5.76',
+    policy: {
+      remoteControl: true,
+      allowedCrews: ['alpha'],
+      installedHarnesses: [],
+      allowCommandLane: false,
+      defPolicy: 'enforce',
+      artifactPolicy: 'enforce',
+      permissionModeCeiling: 'auto-safe',
+      allowedWorkdirRootsConfigured: true,
+      defApprovalMode: 'pinned',
+      approvedSignerKeyIds: [],
+      pinnedDefDigests: ['a'.repeat(64)],
+      allowHubAutoFetch: false,
+    },
+  };
+
+  const loop = createHostLoop({
+    hub,
+    envelope,
+    discoverObserved: async () => [],
+    reconcile: async () => [],
+    monotonicNow: () => mono,
+    random: () => 0.5, // deterministic half-jitter
+    pollIntervalMs: 5_000,
+    fallbackSyncIntervalMs: 60_000,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      mono += ms;
+      if (sleeps.length >= 3) loop.stop();
+    },
+  });
+
+  const code = await loop.run();
+  assert.equal(code, 0);
+  // Attempt 1 (getDesiredShifts 429, no Retry-After): base = max(2_000, 5_000*2) = 10_000 + 0.5 * 2_000 = 11_000.
+  assert.equal(sleeps[0], 11_000);
+  // Attempt 2 (wake succeeded, getDesiredShifts 429 again): streak stays 2 (NOT reset by wake!) -> 20_000 + 0.5 * 4_000 = 22_000.
+  assert.equal(sleeps[1], 22_000);
+  // Attempt 3 (clean iteration): streak resets, normal jittered poll = 5_000 + 0.5 * 1_000 = 5_500.
+  assert.equal(sleeps[2], 5_500);
+});

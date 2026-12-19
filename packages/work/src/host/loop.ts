@@ -3,14 +3,18 @@
  *
  * Startup:
  *  1. Posts the frozen host policy envelope (`POST /api/host/envelope`).
- *  2. Loops on `GET /api/wake` (outbound only): on bootstrap, wake cursor
- *     change, or 60-second fallback poll, refreshes the Hub roster cache
- *     (single writer on the machine), fetches `GET /api/host/desired_shifts`,
- *     validates & reconciles child shifts, and reports observed state via
- *     `POST /api/host/report_state`.
+ *  2. Loops on `GET /api/wake` (outbound only, with positive poll jitter): on
+ *     bootstrap, wake cursor change, or 60-second fallback poll, fetches
+ *     `GET /api/host/desired_shifts` first. Unrelated org cursor bumps (e.g.,
+ *     active workflow steps) where desired shifts are unchanged skip redundant
+ *     roster syncs, local discovery, reconciliation, and `report_state` writes
+ *     until the fallback cadence elapses; real desired-shift changes react
+ *     immediately on the next poll (~2–5s).
  *  3. HTTP 429 triggers exponential backoff honoring `Retry-After` (capped at
- *     5 minutes). Hub outages retain the last known desired state and back off
- *     without widening policy or disrupting running child shifts.
+ *     5 minutes), preserving the streak across downstream failures until an
+ *     entire iteration succeeds cleanly. Hub outages retain the last known
+ *     desired state and back off without widening policy or disrupting running
+ *     child shifts.
  *  4. `stop()` exits the loop cleanly while leaving managed child shifts
  *     running as independent daemons.
  */
@@ -29,6 +33,9 @@ import type { ObservedChildShift } from './reconciler.ts';
 
 export const DEFAULT_HOST_POLL_INTERVAL_MS = 5_000;
 export const DEFAULT_HOST_FALLBACK_SYNC_MS = 60_000;
+export const DEFAULT_HOST_ROSTER_SYNC_INTERVAL_MS = DEFAULT_HOST_FALLBACK_SYNC_MS;
+export const DEFAULT_HOST_POLL_JITTER_FRACTION = 0.2;
+export const DEFAULT_HOST_POLL_MAX_JITTER_MS = 1_000;
 export const DEFAULT_HOST_RATE_LIMIT_BASE_MS = 2_000;
 export const DEFAULT_HOST_RATE_LIMIT_MAX_MS = 5 * 60_000;
 export const DEFAULT_HOST_HUB_CALL_TIMEOUT_MS = DEFAULT_HUB_CALL_TIMEOUT_MS;
@@ -42,13 +49,15 @@ export interface HostLoopOptions {
     desired: readonly unknown[],
     observed: readonly ObservedChildShift[],
   ) => Promise<ObservedShiftReport[]>;
-  /** Single-writer Hub roster cache refresh invoked on wake cursor changes. */
+  /** Single-writer Hub roster cache refresh invoked on desired-shift changes and periodic cadence. */
   syncRosters?: (signal?: AbortSignal) => Promise<void>;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   monotonicNow?: () => number;
   random?: () => number;
   pollIntervalMs?: number;
   fallbackSyncIntervalMs?: number;
+  /** Minimum interval between periodic roster refreshes when desired shifts have not changed. Defaults to `fallbackSyncIntervalMs`. */
+  rosterSyncIntervalMs?: number;
   /** Per-call deadline for Hub HTTP verbs (Issue #300). Default 30_000ms. */
   hubCallTimeoutMs?: number;
   rateLimitBaseMs?: number;
@@ -100,13 +109,29 @@ function isRateLimitError(error: unknown): error is HubError {
   return error instanceof HubError && error.status === 429;
 }
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const entries: string[] = [];
+  for (const key of keys) {
+    const entry = obj[key];
+    if (entry === undefined) continue;
+    entries.push(`${JSON.stringify(key)}:${canonicalJson(entry)}`);
+  }
+  return `{${entries.join(',')}}`;
+}
+
 export function createHostLoop(opts: HostLoopOptions): HostLoop {
   const sleep = opts.sleep ?? defaultSleep;
   const monotonicNow = opts.monotonicNow ?? (() => performance.now());
   const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_HOST_POLL_INTERVAL_MS;
   const fallbackSyncIntervalMs = opts.fallbackSyncIntervalMs ?? DEFAULT_HOST_FALLBACK_SYNC_MS;
+  const rosterSyncIntervalMs = opts.rosterSyncIntervalMs ?? fallbackSyncIntervalMs;
   const hubCallTimeoutMs = opts.hubCallTimeoutMs ?? DEFAULT_HOST_HUB_CALL_TIMEOUT_MS;
-  const rateLimitBaseMs = opts.rateLimitBaseMs ?? DEFAULT_HOST_RATE_LIMIT_BASE_MS;
+  const rateLimitBaseMs =
+    opts.rateLimitBaseMs ?? Math.max(DEFAULT_HOST_RATE_LIMIT_BASE_MS, pollIntervalMs * 2);
   const rateLimitMaxMs = opts.rateLimitMaxMs ?? DEFAULT_HOST_RATE_LIMIT_MAX_MS;
   const err = opts.err ?? (() => {});
 
@@ -148,13 +173,28 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
   let envelopePosted = false;
   let cursor: number | undefined;
   let needsSync = true;
+  let hasSyncedDesired = false;
+  let lastDesiredSignature: string | undefined;
   let lastSyncMono = -Infinity;
+  let lastRosterSyncMono = -Infinity;
   let lastRevision = 0;
   let lastReports: ObservedShiftReport[] = [];
 
   let rateLimitStreak = 0;
   let transientErrorStreak = 0;
   let backoffUntil = 0;
+
+  function computeJitteredPollWaitMs(): number {
+    const base = Math.max(0, pollIntervalMs);
+    const jitterCap = Math.min(
+      DEFAULT_HOST_POLL_MAX_JITTER_MS,
+      Math.floor(base * DEFAULT_HOST_POLL_JITTER_FRACTION),
+    );
+    if (jitterCap <= 0) return base;
+    const raw = opts.random ? opts.random() : Math.random();
+    const unit = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0;
+    return base + Math.floor(unit * jitterCap);
+  }
 
   function applyRateLimitBackoff(error: HubError, op: string): void {
     rateLimitStreak += 1;
@@ -194,8 +234,6 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
           opts.hub.postHostEnvelope!(opts.envelope, signal),
         );
         envelopePosted = true;
-        rateLimitStreak = 0;
-        transientErrorStreak = 0;
       } catch (error) {
         if (stopped || stopAbort.signal.aborted) return;
         if (isRateLimitError(error)) {
@@ -216,8 +254,6 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
       const wakeRes = await boundedHubCall('host wake', (signal) =>
         opts.hub.wake(cursor, signal),
       );
-      rateLimitStreak = 0;
-      transientErrorStreak = 0;
       if (cursor === undefined || wakeRes.changed || wakeRes.cursor !== cursor) {
         wakeChanged = true;
       }
@@ -240,30 +276,14 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
 
     if (!shouldSync) {
       cursor = nextCursor;
+      rateLimitStreak = 0;
+      transientErrorStreak = 0;
       return;
     }
 
-    // 3. Refresh Hub roster cache (single writer) on bootstrap or wake change.
-    if (opts.syncRosters !== undefined && (wakeChanged || needsSync)) {
-      try {
-        await opts.syncRosters(stopAbort.signal);
-        rateLimitStreak = 0;
-      } catch (error) {
-        if (stopped || stopAbort.signal.aborted) return;
-        if (isRateLimitError(error)) {
-          needsSync = true;
-          applyRateLimitBackoff(error, 'syncRosters');
-          return;
-        }
-        // Non-429 roster refresh failure degrades gracefully so desired-shift
-        // reconciliation still proceeds with machine/cached layers.
-        err(`host supervisor: roster sync failed (${errMsg(error)}); continuing`);
-      }
-    }
-
-    if (stopped) return;
-
-    // 4. Fetch desired shifts, validate & reconcile, report observed state.
+    // 3. Fetch desired shifts BEFORE roster sync / local discovery / report_state
+    //    so org cursor bumps from unrelated active workflows do not trigger
+    //    redundant roster fetches, local socket probes, or state writes.
     if (opts.hub.getDesiredShifts === undefined) {
       throw new Error('hub client does not support getDesiredShifts');
     }
@@ -275,8 +295,6 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
       );
       desiredShifts = response.shifts;
       desiredRevision = response.revision;
-      rateLimitStreak = 0;
-      transientErrorStreak = 0;
     } catch (error) {
       if (stopped || stopAbort.signal.aborted) return;
       needsSync = true;
@@ -290,6 +308,51 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
 
     if (stopped) return;
 
+    const desiredSignature = canonicalJson({ revision: desiredRevision, shifts: desiredShifts });
+    const desiredChanged =
+      !hasSyncedDesired ||
+      desiredRevision !== lastRevision ||
+      desiredSignature !== lastDesiredSignature;
+    const hasErrorReport = lastReports.some((report) => report.observedState === 'error');
+    const needFullReconcile = desiredChanged || needsSync || fallbackDue || hasErrorReport;
+    const rosterSyncDue = monotonicNow() - lastRosterSyncMono >= rosterSyncIntervalMs;
+    const shouldSyncRosters =
+      opts.syncRosters !== undefined &&
+      (desiredChanged || needsSync || rosterSyncDue);
+
+    // 4. Refresh Hub roster cache (single writer) only on desired-shift changes,
+    //    pending recovery, or periodic cadence.
+    if (shouldSyncRosters) {
+      try {
+        await opts.syncRosters!(stopAbort.signal);
+        lastRosterSyncMono = monotonicNow();
+      } catch (error) {
+        if (stopped || stopAbort.signal.aborted) return;
+        if (isRateLimitError(error)) {
+          needsSync = true;
+          applyRateLimitBackoff(error, 'syncRosters');
+          return;
+        }
+        // Non-429 roster refresh failure degrades gracefully so desired-shift
+        // reconciliation still proceeds with machine/cached layers. Stamp the
+        // cadence so a broken roster endpoint does not hammer on every tick.
+        lastRosterSyncMono = monotonicNow();
+        err(`host supervisor: roster sync failed (${errMsg(error)}); continuing`);
+      }
+    }
+
+    if (stopped) return;
+
+    // Unrelated workflow cursor bump: desired shifts unchanged and fallback
+    // reconciliation not due yet — advance cursor without redundant work.
+    if (!needFullReconcile) {
+      cursor = nextCursor;
+      rateLimitStreak = 0;
+      transientErrorStreak = 0;
+      return;
+    }
+
+    // 5. Discover observed child shifts, validate & reconcile, report observed state.
     let observed: ObservedChildShift[];
     try {
       observed = await opts.discoverObserved();
@@ -303,27 +366,35 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
     if (stopped) return;
 
     const reports = await opts.reconcile(desiredShifts, observed);
+    hasSyncedDesired = true;
+    lastDesiredSignature = desiredSignature;
     lastRevision = desiredRevision;
     lastReports = reports;
     lastSyncMono = monotonicNow();
     needsSync = false;
     cursor = nextCursor;
 
+    let reportRateLimited = false;
     if (opts.hub.reportHostState !== undefined) {
       try {
         await boundedHubCall('host reportHostState', (signal) =>
           opts.hub.reportHostState!({ shifts: reports }, signal),
         );
-        rateLimitStreak = 0;
       } catch (error) {
         if (stopped || stopAbort.signal.aborted) return;
         if (isRateLimitError(error)) {
+          reportRateLimited = true;
           applyRateLimitBackoff(error, 'reportHostState');
         } else {
           err(`host supervisor: reportHostState failed (${errMsg(error)}); continuing`);
         }
       }
     }
+
+    if (!reportRateLimited) {
+      rateLimitStreak = 0;
+    }
+    transientErrorStreak = 0;
   }
 
   async function run(): Promise<number> {
@@ -331,7 +402,7 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
       if (stopped) return 0;
       await iterate();
       if (stopped) return 0;
-      const waitMs = Math.max(pollIntervalMs, backoffUntil - monotonicNow());
+      const waitMs = Math.max(computeJitteredPollWaitMs(), backoffUntil - monotonicNow());
       try {
         await sleep(waitMs, stopAbort.signal);
       } catch (error) {

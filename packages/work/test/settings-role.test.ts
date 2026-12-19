@@ -35,7 +35,7 @@ test('prints path, exists:no, and defaults when no file exists (exit 0)', async 
     assert.match(out, /settings file: .*owenloop[/\\]settings\.json/);
     assert.match(out, /exists: no/);
     // Knobs with a built-in default print it; the rest print (unset).
-    assert.match(out, /dispatchCap = 3 {2}\(default\)/);
+    assert.match(out, /dispatchCap = 5 {2}\(default\)/);
     assert.match(out, /execReserve = 1 {2}\(default\)/);
     assert.match(out, /localQueueHoldMs = 0 {2}\(default\)/);
     assert.match(out, /commandRouting = shift {2}\(default\)/);
@@ -50,7 +50,7 @@ test('prints each known knob with its value + (settings) provenance', async () =
   const home = homeWith(
     JSON.stringify({
       hubOrigin: 'https://hub.example',
-      dispatchCap: 5,
+      dispatchCap: 7,
       commandRouting: 'manual',
       defPolicy: 'enforce',
       maxConcurrentAgents: 2,
@@ -63,7 +63,7 @@ test('prints each known knob with its value + (settings) provenance', async () =
     assert.equal(code, 0);
     assert.match(out, /exists: yes/);
     assert.match(out, /hubOrigin = https:\/\/hub\.example {2}\(settings\)/);
-    assert.match(out, /dispatchCap = 5 {2}\(settings\)/);
+    assert.match(out, /dispatchCap = 7 {2}\(settings\)/);
     assert.match(out, /commandRouting = manual {2}\(settings\)/);
     assert.match(out, /defPolicy = enforce {2}\(settings\)/);
     assert.match(out, /maxConcurrentAgents = 2 {2}\(settings\)/);

@@ -28,8 +28,8 @@ import type { CandidateSelectionConfig } from '../harness/quota.ts';
  *     (see bundle/cache.ts).
  *   - `stateDir`       — shift in-flight state dir; overrides the XDG default
  *     (below `OWENLOOP_STATE_DIR`).
- *   - `dispatchCap`    — shift max in-flight exec children; below `--cap`,
- *     above the built-in default of 3. A positive integer.
+ *   - `dispatchCap`    — shift max in-flight children; below `--cap`,
+ *     above the built-in default of 5. A positive integer.
  *   - `shiftLogDir`    — where `shift.log` and `<run>.log` are written; below
  *     `--log-dir` and `OWENLOOP_SHIFT_LOG_DIR`, above the state dir.
  *   - `shiftLogMaxAgeMs` — worker-log retention in ms; below `--log-max-age`
@@ -48,7 +48,7 @@ export interface Settings {
   cacheDir?: string;
   /** Shift in-flight state dir; fallback below `--state-dir`/env. */
   stateDir?: string;
-  /** Shift dispatch cap (positive integer); fallback below `--cap`, default 3. */
+  /** Shift dispatch cap (positive integer); fallback below `--cap`, default 5. */
   dispatchCap?: number;
   /**
    * Directory holding the shift's own `shift.log` and each worker's `<run>.log`.
