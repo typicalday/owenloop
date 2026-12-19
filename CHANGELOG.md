@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.78](https://github.com/typicalday/owenloop/compare/v0.5.77...v0.5.78) (2026-12-19)
+
+
+### Features
+
+* **shift,hold,cli:** add --scope filtering, worker_kinds metering, shift logs fixes, SQLite warning filter, and hold retry fix ([#484](https://github.com/typicalday/owenloop/issues/484)) ([364a68b](https://github.com/typicalday/owenloop/commit/364a68b8032db8104ce0ca7303533f89198c19e6))
+
 ## [0.5.77](https://github.com/typicalday/owenloop/compare/v0.5.76...v0.5.77) (2026-12-19)
 
 
