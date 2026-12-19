@@ -15,6 +15,7 @@ const SHORT_SOCKET_TEST_FILES = [
   'packages/work/test/host-supervisor.test.ts',
   'packages/work/test/shift-crew-management-e2e.test.ts',
   'packages/work/test/reviewer-feedback.test.ts',
+  'packages/work/test/shift-logs.test.ts',
 ];
 
 function listTestFiles(): string[] {
@@ -114,4 +115,29 @@ test('hygiene matcher catches multiline mkdtempSync and resolve(/tmp, ...) calls
   assert.equal(matches.length, 2);
   assert.match(matches[0]!, /mkdtempSync\( '\/tmp\//);
   assert.match(matches[1]!, /mkdirSync\(resolve\('\/tmp'/);
+});
+
+test('tests that call stripAmbientOwenloopEnv capture OWENLOOP_COMMAND_SANDBOX at module top level', () => {
+  const violations: string[] = [];
+
+  for (const absPath of listTestFiles()) {
+    const relPath = relative(REPO_ROOT, absPath).replaceAll('\\', '/');
+    if (relPath === 'test/sandbox-tmp-hygiene.test.ts') continue;
+    const stripped = stripCommentsPreservingLines(readFileSync(absPath, 'utf8'));
+    if (!stripped.includes('stripAmbientOwenloopEnv(') || !stripped.includes('OWENLOOP_COMMAND_SANDBOX')) {
+      continue;
+    }
+    const firstHookOrTest = stripped.search(/^(?:beforeEach|before|test)\s*\(/mu);
+    if (firstHookOrTest === -1) continue;
+    const afterHook = stripped.slice(firstHookOrTest);
+    const lateReadOffset = afterHook.indexOf('OWENLOOP_COMMAND_SANDBOX');
+    if (lateReadOffset !== -1) {
+      const lineNo = lineNumberAt(stripped, firstHookOrTest + lateReadOffset);
+      violations.push(
+        `${relPath}:${lineNo}: reads OWENLOOP_COMMAND_SANDBOX after beforeEach/test (stripAmbientOwenloopEnv removes OWENLOOP_*); capture it at module top level instead`,
+      );
+    }
+  }
+
+  assert.deepEqual(violations, []);
 });
