@@ -8185,9 +8185,14 @@ async function dispatchCatalog(io: CliIO, args: Args): Promise<number> {
  * enforcement of record, the same stance `agent new` takes for `--crews`. The one
  * exception is `--scope`, which is checked BEFORE any I/O with the shared
  * `validateScopeValue` rules and forwarded trimmed as `scope` only when given, so
- * an unscoped body stays exactly `{capability, crew}`. When `--scope` was given, a
- * hub echo that differs from it fails closed (exit 1, empty stdout): a hub that
- * ignored the field may have written or removed the ORG-WIDE route instead.
+ * an unscoped body stays exactly `{capability, crew}` and satisfies the hub's
+ * strict field allowlist (`hasOnlyCapabilityRouteFields` in
+ * `owenloop-service@dc01bb51`, which rejects unsupported fields with HTTP 400
+ * before any write). On `bind --scope`, `binding.scope` must echo the requested
+ * scope or exit 1 with empty stdout. On `unbind --scope`, `remove_capability_route`
+ * does not echo `scope` and instead returns `remainingTier` (`'scoped' | 'org' |
+ * 'none'`); absent `remainingTier` exits 1 with empty stdout, and stdout prints
+ * the requested `scope` alongside `remainingTier`.
  *
  * Exit codes: 0 ok; 1 runtime/hub error (an unknown crew name — `capability bind`
  * ONLY, since `capability unbind` answers a tolerant `removed: false` instead of a
@@ -8357,12 +8362,13 @@ async function dispatchCapability(io: CliIO, args: Args): Promise<number> {
     } catch (e) {
       throw new CliError((e as Error).message);
     }
-    // `crewId` (not a crew name): `remove_capability_route` returns no `crewName`, so
-    // printing one would be an invention. It is `null` on the tolerant path where
-    // the argument matched no live crew name and no row of this capability's own.
-    if (scope !== undefined && removedWire.scope !== scope) {
+    // `crewId` (not a crew name): `remove_capability_route` returns no `crewName`
+    // and no `scope` echo (`owenloop-service@dc01bb51`). It confirms scope-awareness
+    // via `remainingTier` (`'scoped' | 'org' | 'none'`); when `--scope` was given
+    // and `remainingTier` is absent, fail closed with empty stdout.
+    if (scope !== undefined && removedWire.remainingTier === null) {
       throw new CliError(
-        `remove_capability_route: hub did not confirm scope '${scope}' (echoed ${JSON.stringify(removedWire.scope)}) — it may not support scoped routes and may have removed the org-wide route; inspect with: owenloop capability list --hub ${origin}`,
+        `remove_capability_route: hub did not confirm remainingTier for scope '${scope}' — it may not support scoped routes and may have acted on the org-wide route; inspect with: owenloop capability list --hub ${origin}`,
       );
     }
     print(io, {
@@ -8370,8 +8376,9 @@ async function dispatchCapability(io: CliIO, args: Args): Promise<number> {
       hub: origin,
       capability: removedWire.capability,
       crewId: removedWire.crewId,
-      scope: removedWire.scope,
+      scope: scope ?? null,
       removed: removedWire.removed,
+      remainingTier: removedWire.remainingTier,
       remainingCrewIds: removedWire.remainingCrewIds,
     });
     // stderr only, so `| jq` on stdout is unaffected — mirroring `crew rm` /

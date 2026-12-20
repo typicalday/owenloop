@@ -1556,8 +1556,23 @@ export function asCapabilityRouteAdded(body: unknown): CapabilityRouteAddedWire 
 }
 
 /**
+ * Which routing tier still has live routes for this capability after a
+ * `POST /api/remove_capability_route` call (`owenloop-service@dc01bb51`):
+ *   - `'scoped'` — at least one live route remains in the requested scope;
+ *   - `'org'`    — org-tier routes remain (including fallback after removing the last scoped route);
+ *   - `'none'`   — no live routes remain in any tier (the capability is parked).
+ */
+export type CapabilityRouteRemainingTier = 'scoped' | 'org' | 'none';
+
+/**
  * Narrow `POST /api/remove_capability_route`'s 200 body
- * (`{ text, capability, crewId, removed, remainingCrewIds }`).
+ * (`{ text, capability, crewId, removed, remainingTier, remainingCrewIds }`).
+ *
+ * `remove_capability_route` (`owenloop-service@dc01bb51`) does NOT echo a `scope`
+ * field — instead it returns `remainingTier` (`'scoped' | 'org' | 'none'`).
+ * When `remainingTier` is absent (`undefined`), it reads leniently as `null` for
+ * unscoped calls against pre-scope hubs; when present (including explicit `null`,
+ * `''`, numbers, or unknown strings) it must be one of the three valid tier names.
  *
  * `removed` must be a BOOLEAN — this guard is how the CLI proves the 2xx really
  * was the remove verb's answer. BOTH boolean values are valid, deliberate hub
@@ -1588,7 +1603,13 @@ export function asCapabilityRouteAdded(body: unknown): CapabilityRouteAddedWire 
  */
 export function asCapabilityRouteRemoved(
   body: unknown,
-): { capability: string; crewId: string | null; removed: boolean; remainingCrewIds: string[]; scope: string | null } {
+): {
+  capability: string;
+  crewId: string | null;
+  removed: boolean;
+  remainingTier: CapabilityRouteRemainingTier | null;
+  remainingCrewIds: string[];
+} {
   const prefix = 'remove_capability_route: malformed success response';
   if (typeof body !== 'object' || body === null) {
     throw new Error(`${prefix} — not an object`);
@@ -1607,6 +1628,13 @@ export function asCapabilityRouteRemoved(
     }
     crewId = b.crewId;
   }
+  let remainingTier: CapabilityRouteRemainingTier | null = null;
+  if (b.remainingTier !== undefined) {
+    if (b.remainingTier !== 'scoped' && b.remainingTier !== 'org' && b.remainingTier !== 'none') {
+      throw new Error(`${prefix} — remainingTier must be one of 'scoped', 'org', or 'none'`);
+    }
+    remainingTier = b.remainingTier;
+  }
   if (!Array.isArray(b.remainingCrewIds)) {
     throw new Error(`${prefix} — missing array remainingCrewIds`);
   }
@@ -1616,8 +1644,7 @@ export function asCapabilityRouteRemoved(
     }
     return entry;
   });
-  const scope = asCapabilityRouteScope(b.scope, `${prefix} — scope must be a non-empty string or null`);
-  return { capability: b.capability, crewId, removed: b.removed, remainingCrewIds, scope };
+  return { capability: b.capability, crewId, removed: b.removed, remainingTier, remainingCrewIds };
 }
 
 /**
