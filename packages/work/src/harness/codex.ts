@@ -67,7 +67,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   HarnessStreamDisconnectedError,
   HarnessTurnError,
@@ -777,14 +777,18 @@ function scanAmbientMcpServerNames(source: string): string[] {
 
 /**
  * Discover ambient user-level MCP server names from `$CODEX_HOME/config.toml`
- * (or `~/.codex/config.toml`). Fail-soft and strictly read-only.
+ * (or `~/.codex/config.toml`), resolving a relative `CODEX_HOME` against the
+ * thread working directory (`args.cwd`) to match `codex app-server`. Fail-soft
+ * and strictly read-only.
  */
-function discoverAmbientMcpServerNames(): string[] {
-  const codexHome = process.env['CODEX_HOME'];
-  const configRoot =
-    typeof codexHome === 'string' && codexHome.length > 0 ? codexHome : join(homedir(), '.codex');
+function discoverAmbientMcpServerNames(cwd: string): string[] {
   let raw: string;
   try {
+    const codexHome = process.env['CODEX_HOME'];
+    const configRoot =
+      typeof codexHome === 'string' && codexHome.length > 0
+        ? resolve(cwd, codexHome)
+        : join(homedir(), '.codex');
     raw = readFileSync(join(configRoot, 'config.toml'), 'utf8');
   } catch {
     return [];
@@ -1001,7 +1005,7 @@ export function buildThreadStartParams(
   // Merge precedence: ambient disabled overlays < codexConfig.mcp_servers <
   // mcpServers < worker-owned owenloop mount.
   const mcpServers: Record<string, unknown> = {};
-  for (const ambientName of discoverAmbientMcpServerNames()) {
+  for (const ambientName of discoverAmbientMcpServerNames(args.cwd)) {
     if (!authorizedServers.has(ambientName)) {
       setOwnProperty(mcpServers, ambientName, { enabled: false });
     }

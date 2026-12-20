@@ -118,21 +118,31 @@ environment, sandbox, and thread approval policy are preserved.
 
 Because Codex merges per-thread `config.mcp_servers` with the operator's user
 configuration rather than replacing it, the adapter reads only the resolved
-`$CODEX_HOME/config.toml` (defaulting to `~/.codex/config.toml` when
+`$CODEX_HOME/config.toml` (resolving a relative `CODEX_HOME` against the thread
+`cwd` to match `codex app-server`, and defaulting to `~/.codex/config.toml` when
 `CODEX_HOME` is unset or empty) and emits `{ enabled: false }` per thread for
-every discovered user-level MCP server name not authorized by the current step.
-Precedence is `ambient disabled overlays < codexConfig.mcp_servers < mcpServers
-< worker-owned owenloop mount`, so step-authorized servers remain enabled when
-permitted by the active permission ceiling and the worker-owned `owenloop` mount
-always wins. Authentication (`auth.json` / OS keyring), `CODEX_HOME`, and all
-operator files remain untouched. Discovery is strictly read-only and fail-soft:
-a missing, empty, unreadable, or malformed `config.toml` adds no worker-start
-crash and discovers no ambient names — which means fail-soft fallback is not
-proof that unknown servers in an unreadable or malformed file were disabled.
-This boundary suppresses only discoverable user-level `config.toml` MCP entries
-and does not edit operator settings, select a different binary, or claim
-complete isolation of project, managed, provider, hook, or other configuration
-layers described above.
+every discovered `[mcp_servers.<name>]` table name not authorized by the current
+step. Precedence is `ambient disabled overlays < codexConfig.mcp_servers <
+mcpServers < worker-owned owenloop mount`, so step-authorized servers remain
+enabled when permitted by the active permission ceiling and the worker-owned
+`owenloop` mount always wins. Authentication (`auth.json` / OS keyring),
+`CODEX_HOME`, and all operator files remain untouched. Discovery is strictly
+read-only and fail-soft: a missing, empty, unreadable, or malformed
+`config.toml` (or an unresolvable home directory) adds no worker-start crash and
+discovers no ambient names — which means fail-soft fallback is not proof that
+unknown servers in an unreadable or malformed file were disabled.
+
+This boundary suppresses only discoverable `[mcp_servers.<name>]` entries in the
+resolved user `config.toml`. It does **not** isolate plugin-contributed MCP
+servers loaded from enabled `[plugins."<id>"]` tables in the same user
+`config.toml` via plugin `.mcp.json` files: that surface is an explicit
+out-of-scope, fail-open gap because per-name `{ enabled: false }` overlays only
+work when Codex already has a transport definition in the `mcp_servers` layer
+and otherwise fail bootstrap with `invalid transport`. The worker-owned reserved
+`owenloop` mount still overrides any plugin-provided `owenloop` entry because it
+supplies a complete transport spec. Likewise, this does not edit operator
+settings, select a different binary, or claim complete isolation of project,
+managed, provider, hook, or other configuration layers described above.
 
 `harness-codex.test.ts` checks exact default/subset policies and builder purity;
 `harness-contract-fixtures.test.ts` drives the real adapter through the separately

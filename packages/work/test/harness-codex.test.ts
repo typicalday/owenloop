@@ -1478,6 +1478,42 @@ test('C22 CODEX_HOME resolution and invalid config inputs fail soft without muta
   assert.deepEqual(fromOverrideServers['from_codex_home'], { enabled: false });
   assert.equal(Object.hasOwn(fromOverrideServers, 'from_default_home'), false);
 
+  // Relative CODEX_HOME resolves against args.cwd (codex app-server's cwd),
+  // never against the orchestrator's process.cwd().
+  const orchestratorCwd = join(root, 'orchestrator-cwd');
+  const workerCwd = join(root, 'worker-cwd');
+  mkdirSync(join(orchestratorCwd, 'rel-codex'), { recursive: true });
+  mkdirSync(join(workerCwd, 'rel-codex'), { recursive: true });
+  writeFileSync(
+    join(orchestratorCwd, 'rel-codex', 'config.toml'),
+    '[mcp_servers.from_process_cwd]\ncommand = "/bin/false"\n',
+  );
+  writeFileSync(
+    join(workerCwd, 'rel-codex', 'config.toml'),
+    '[mcp_servers.from_worker_cwd]\ncommand = "/bin/false"\n',
+  );
+  const savedCwd = process.cwd();
+  try {
+    process.chdir(orchestratorCwd);
+    process.env['CODEX_HOME'] = 'rel-codex';
+    for (const params of [
+      buildThreadStartParams(startArgs(undefined, { cwd: workerCwd })),
+      buildThreadResumeParams('cold-c22-rel', deliverArgs(undefined, { cwd: workerCwd })),
+    ]) {
+      const relServers = (params['config'] as { mcp_servers: Record<string, unknown> }).mcp_servers;
+      assert.deepEqual(relServers['from_worker_cwd'], { enabled: false });
+      assert.equal(
+        Object.hasOwn(relServers, 'from_process_cwd'),
+        false,
+        'relative CODEX_HOME must not read from process.cwd()',
+      );
+      assertMount(relServers['owenloop']);
+    }
+  } finally {
+    process.chdir(savedCwd);
+    process.env['CODEX_HOME'] = overrideCodexDir;
+  }
+
   const assertFailSoft = (expectedFiles: string[], expectedBody?: string): void => {
     const envBefore = { ...process.env };
     for (const params of [
