@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.79](https://github.com/typicalday/owenloop/compare/v0.5.78...v0.5.79) (2026-12-20)
+
+
+### Bug Fixes
+
+* **shift,cli:** retry transient ECONNRESET in startup-lock probe; add capability bind/unbind --scope ([#488](https://github.com/typicalday/owenloop/issues/488)) ([f6c59bc](https://github.com/typicalday/owenloop/commit/f6c59bcef8e71673b102df8c3aa60c08375f3ce8))
+* **test:** capture OWENLOOP_COMMAND_SANDBOX before beforeEach strips env in shift-logs.test.ts ([2185e6a](https://github.com/typicalday/owenloop/commit/2185e6a46551b39458885aa7773b95d3b8e3162f))
+* **test:** capture OWENLOOP_COMMAND_SANDBOX before env strip in shift-logs.test.ts ([#486](https://github.com/typicalday/owenloop/issues/486)) ([2185e6a](https://github.com/typicalday/owenloop/commit/2185e6a46551b39458885aa7773b95d3b8e3162f))
+
 ## [0.5.78](https://github.com/typicalday/owenloop/compare/v0.5.77...v0.5.78) (2026-12-19)
 
 
