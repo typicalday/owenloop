@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.80](https://github.com/typicalday/owenloop/compare/v0.5.79...v0.5.80) (2026-12-20)
+
+
+### Bug Fixes
+
+* **work:** suppress ambient [mcp_servers] user-config entries on Codex worker threads ([#489](https://github.com/typicalday/owenloop/issues/489)) ([74b3020](https://github.com/typicalday/owenloop/commit/74b3020ef4b49a0161a5ffd8c611f060ba8865c1))
+
 ## [0.5.79](https://github.com/typicalday/owenloop/compare/v0.5.78...v0.5.79) (2026-12-20)
 
 
