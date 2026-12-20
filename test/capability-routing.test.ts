@@ -29,7 +29,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mainAsync } from '../src/cli.ts';
+import { mainAsync, USAGE } from '../src/cli.ts';
 import { credentialFilePath, writeCredentialFile } from '../src/hub.ts';
 import type { Credential } from '../src/hub.ts';
 import { kcHuman, makeIo, OAUTH_METADATA, routedFetch, stallingFetch } from './hubkit.ts';
@@ -80,8 +80,9 @@ function addOk(over: Record<string, unknown> = {}, top: Record<string, unknown> 
 }
 
 /**
- * A realistic 200 `remove_capability_route` body — `{ text, capability, crewId, removed,
- * remainingCrewIds }`. Defaults to a removal that LEAVES another live crew.
+ * A realistic 200 `remove_capability_route` body (`owenloop-service@dc01bb51`) —
+ * `{ text, capability, crewId, removed, remainingTier, remainingCrewIds }` (no `scope` echo).
+ * Defaults to an org-tier removal that LEAVES another live crew.
  */
 function removeOk(over: Record<string, unknown> = {}): RouteHandler {
   return () => ({
@@ -91,6 +92,7 @@ function removeOk(over: Record<string, unknown> = {}): RouteHandler {
       capability: 'gpu',
       crewId: 'crw_1',
       removed: true,
+      remainingTier: 'org',
       remainingCrewIds: ['crw_2'],
       ...over,
     },
@@ -143,6 +145,7 @@ test('capability bind: a fresh add POSTs add_capability_route and prints already
     hub: ORIGIN,
     capability: 'gpu',
     crew: 'ml-crew',
+    scope: null,
     alreadyBound: false,
     boundCrewCount: 1,
   });
@@ -176,6 +179,7 @@ test('capability bind: a REPEAT add is a normal success — alreadyBound: true, 
     hub: ORIGIN,
     capability: 'gpu',
     crew: 'ml-crew',
+    scope: null,
     alreadyBound: true,
     boundCrewCount: 2,
   });
@@ -217,7 +221,9 @@ test('capability unbind: POSTs remove_capability_route with {capability, crew} a
     hub: ORIGIN,
     capability: 'gpu',
     crewId: 'crw_1',
+    scope: null,
     removed: true,
+    remainingTier: 'org',
     remainingCrewIds: ['crw_2'],
   });
   // Another LIVE crew still serves the capability, so nothing is parked.
@@ -226,7 +232,7 @@ test('capability unbind: POSTs remove_capability_route with {capability, crew} a
 
 test('capability unbind: removing the LAST live capability PARKS the capability — remainingCrewIds: [] plus a stderr warning', async () => {
   const { fetch } = routedFetch({
-    'POST /api/remove_capability_route': removeOk({ remainingCrewIds: [] }),
+    'POST /api/remove_capability_route': removeOk({ remainingTier: 'none', remainingCrewIds: [] }),
   });
   const t = makeIo({ fetch });
   seedHumanOauth(t);
@@ -239,7 +245,9 @@ test('capability unbind: removing the LAST live capability PARKS the capability 
     hub: ORIGIN,
     capability: 'gpu',
     crewId: 'crw_1',
+    scope: null,
     removed: true,
+    remainingTier: 'none',
     remainingCrewIds: [],
   });
   // stderr only, so `| jq` on stdout is unaffected. The operator has to learn
@@ -271,7 +279,9 @@ test('capability unbind: a pair that was never bound is exit 0 with removed: fal
     hub: ORIGIN,
     capability: 'gpu',
     crewId: null,
+    scope: null,
     removed: false,
+    remainingTier: 'org',
     remainingCrewIds: ['crw_1'],
   });
   assert.match(t.err.join('\n'), /gpu was not bound to 'no-such-crew' — nothing was removed/);
@@ -282,7 +292,7 @@ test('capability unbind: a tolerant removal that ALSO leaves zero live routes wa
   // `removed: false` wins the stderr line: nothing changed, so nothing was parked
   // BY THIS CALL even though the capability happens to have no live routes.
   const { fetch } = routedFetch({
-    'POST /api/remove_capability_route': removeOk({ crewId: null, removed: false, remainingCrewIds: [] }),
+    'POST /api/remove_capability_route': removeOk({ crewId: null, removed: false, remainingTier: 'none', remainingCrewIds: [] }),
   });
   const t = makeIo({ fetch });
   seedHumanOauth(t);
@@ -347,6 +357,7 @@ test('the two capability payloads are read under the HUB\'s own field names, byt
     hub: ORIGIN,
     capability: 'wise',
     crew: 'wise',
+    scope: null,
     alreadyBound: false,
     boundCrewCount: 1,
   });
@@ -365,7 +376,7 @@ test('capability list: GETs capability_routes and prints the guard-narrowed rows
   assert.equal(req.body, undefined, 'a GET carries no request body');
   assert.equal(req.authorization, 'Bearer mcpat_x');
 
-  assert.deepEqual(stdoutJson(t), { ok: true, hub: ORIGIN, routes: [ROW_A, ROW_B] });
+  assert.deepEqual(stdoutJson(t), { ok: true, hub: ORIGIN, routes: [{ ...ROW_A, scope: null }, { ...ROW_B, scope: null }] });
 });
 
 test('capability list: MANY rows for ONE capability all survive to stdout, in wire order', async () => {
@@ -379,7 +390,11 @@ test('capability list: MANY rows for ONE capability all survive to stdout, in wi
   assert.equal(code, 0, t.err.join('\n'));
 
   const routes = stdoutJson(t).routes as Record<string, unknown>[];
-  assert.deepEqual(routes, [ROW_A, ROW_A2, ROW_B, ROW_DANGLING], 'every row survives, in the order the hub sent them');
+  assert.deepEqual(
+    routes,
+    [ROW_A, ROW_A2, ROW_B, ROW_DANGLING].map((row) => ({ ...row, scope: null })),
+    'every row survives, in the order the hub sent them',
+  );
   assert.equal(routes.filter((b) => b.capability === 'gpu').length, 3, 'all three gpu rows are present');
 });
 
@@ -392,7 +407,7 @@ test('capability list: a DANGLING row (crewName: null) is PRINTED, not dropped a
 
   const code = await mainAsync(['capability', 'list', '--hub', HUB], t.io);
   assert.equal(code, 0, t.err.join('\n'));
-  assert.deepEqual(stdoutJson(t), { ok: true, hub: ORIGIN, routes: [ROW_DANGLING] });
+  assert.deepEqual(stdoutJson(t), { ok: true, hub: ORIGIN, routes: [{ ...ROW_DANGLING, scope: null }] });
   assert.equal((stdoutJson(t).routes as Record<string, unknown>[])[0]!.crewName, null);
 });
 
@@ -815,4 +830,246 @@ test('capability: every request sets redirect: error — proof it went through h
     const req = calls.find((c) => c.pathname === pathname)!;
     assert.equal(req.redirect, 'error', `${pathname} must be fetched with redirect: 'error'`);
   }
+});
+
+// ---- --scope: scoped vs org-wide routes -------------------------------------
+
+test('capability bind --scope forwards the validated, trimmed scope and prints the hub-echoed scope', async () => {
+  const { fetch, calls } = routedFetch({
+    'POST /api/add_capability_route': addOk({ description: 'GPU pool', scope: 'team-a' }),
+  });
+  const t = makeIo({ fetch });
+  seedHumanOauth(t);
+
+  const code = await mainAsync(['capability', 'bind', 'gpu', 'ml-crew', '--scope', '  team-a  ', '--hub', HUB], t.io);
+  assert.equal(code, 0, t.err.join('\n'));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0]!.body!), { capability: 'gpu', crew: 'ml-crew', scope: 'team-a' });
+  assert.deepEqual(stdoutJson(t), {
+    ok: true,
+    hub: ORIGIN,
+    capability: 'gpu',
+    crew: 'ml-crew',
+    scope: 'team-a',
+    alreadyBound: false,
+    boundCrewCount: 1,
+  });
+});
+
+test('capability unbind --scope forwards scope, validates remainingTier without expecting a scope echo, and prints requested scope and remainingTier', async () => {
+  // Live owenloop-service@dc01bb51 remove_capability_route responses carry remainingTier and NO scope field.
+  {
+    const { fetch, calls } = routedFetch({
+      'POST /api/remove_capability_route': removeOk({ remainingTier: 'scoped', remainingCrewIds: ['crw_2'] }),
+    });
+    const t = makeIo({ fetch });
+    seedHumanOauth(t);
+
+    const code = await mainAsync(['capability', 'unbind', 'gpu', 'ml-crew', '--scope=team-a', '--hub', HUB], t.io);
+    assert.equal(code, 0, t.err.join('\n'));
+    assert.equal(calls.length, 1);
+    assert.deepEqual(JSON.parse(calls[0]!.body!), { capability: 'gpu', crew: 'ml-crew', scope: 'team-a' });
+    assert.deepEqual(stdoutJson(t), {
+      ok: true,
+      hub: ORIGIN,
+      capability: 'gpu',
+      crewId: 'crw_1',
+      scope: 'team-a',
+      removed: true,
+      remainingTier: 'scoped',
+      remainingCrewIds: ['crw_2'],
+    });
+    assert.deepEqual(t.err, []);
+  }
+
+  {
+    // Removing the last scoped route while org-tier routes still exist falls back to org tier (not parked).
+    const { fetch, calls } = routedFetch({
+      'POST /api/remove_capability_route': removeOk({ remainingTier: 'org', remainingCrewIds: ['crw_org'] }),
+    });
+    const t = makeIo({ fetch });
+    seedHumanOauth(t);
+
+    const code = await mainAsync(['capability', 'unbind', 'gpu', 'ml-crew', '--scope', '  team-a  ', '--hub', HUB], t.io);
+    assert.equal(code, 0, t.err.join('\n'));
+    assert.equal(calls.length, 1);
+    assert.deepEqual(JSON.parse(calls[0]!.body!), { capability: 'gpu', crew: 'ml-crew', scope: 'team-a' });
+    assert.deepEqual(stdoutJson(t), {
+      ok: true,
+      hub: ORIGIN,
+      capability: 'gpu',
+      crewId: 'crw_1',
+      scope: 'team-a',
+      removed: true,
+      remainingTier: 'org',
+      remainingCrewIds: ['crw_org'],
+    });
+    assert.ok(!t.err.join('\n').includes('parked'), 'org-tier fallback must not emit a parked warning');
+  }
+
+  {
+    // Removing the last route across all tiers returns remainingTier: 'none' and emits the parked warning.
+    const { fetch, calls } = routedFetch({
+      'POST /api/remove_capability_route': removeOk({ remainingTier: 'none', remainingCrewIds: [] }),
+    });
+    const t = makeIo({ fetch });
+    seedHumanOauth(t);
+
+    const code = await mainAsync(['capability', 'unbind', 'gpu', 'ml-crew', '--scope', 'team-a', '--hub', HUB], t.io);
+    assert.equal(code, 0, t.err.join('\n'));
+    assert.equal(calls.length, 1);
+    assert.deepEqual(JSON.parse(calls[0]!.body!), { capability: 'gpu', crew: 'ml-crew', scope: 'team-a' });
+    assert.deepEqual(stdoutJson(t), {
+      ok: true,
+      hub: ORIGIN,
+      capability: 'gpu',
+      crewId: 'crw_1',
+      scope: 'team-a',
+      removed: true,
+      remainingTier: 'none',
+      remainingCrewIds: [],
+    });
+    assert.match(t.err.join('\n'), /gpu: no live routes remain — runs waiting on this capability are parked/);
+  }
+});
+
+test('capability bind and unbind without --scope send exactly {capability, crew} and print scope: null', async () => {
+  for (const [label, sub, route, handler, expectedRemainingTier] of [
+    ['bind', 'bind', 'POST /api/add_capability_route', addOk(), undefined],
+    ['unbind (scope-aware hub)', 'unbind', 'POST /api/remove_capability_route', removeOk({ remainingTier: 'org' }), 'org'],
+    ['unbind (legacy hub omitting remainingTier)', 'unbind', 'POST /api/remove_capability_route', removeOk({ remainingTier: undefined }), null],
+  ] as [string, string, string, RouteHandler, string | null | undefined][]) {
+    const { fetch, calls } = routedFetch({ [route]: handler });
+    const t = makeIo({ fetch });
+    seedHumanOauth(t);
+
+    const code = await mainAsync(['capability', sub, 'gpu', 'ml-crew', '--hub', HUB], t.io);
+    assert.equal(code, 0, `${label}: ${t.err.join('\n')}`);
+    assert.equal(calls.length, 1);
+    const body = JSON.parse(calls[0]!.body!) as Record<string, unknown>;
+    assert.deepEqual(body, { capability: 'gpu', crew: 'ml-crew' }, `${label}: the unscoped body is unchanged`);
+    assert.equal('scope' in body, false, `${label}: no scope key when --scope is absent`);
+    const out = stdoutJson(t);
+    assert.equal(out.scope, null, `${label}: an org-wide route prints scope: null`);
+    if (sub === 'unbind') {
+      assert.equal(out.remainingTier, expectedRemainingTier, `${label}: remainingTier matches wire`);
+    }
+  }
+});
+
+test('capability bind --scope fails closed on mismatched scope echo, and unbind --scope fails closed when remainingTier is absent or invalid', async () => {
+  for (const handler of [addOk(), addOk({ scope: 'team-b' })]) {
+    const { fetch, calls } = routedFetch({ 'POST /api/add_capability_route': handler });
+    const t = makeIo({ fetch });
+    seedHumanOauth(t);
+
+    const code = await mainAsync(['capability', 'bind', 'gpu', 'ml-crew', '--scope', 'team-a', '--hub', HUB], t.io);
+    assert.equal(code, 1, 'bind: a mismatched scope echo is exit 1');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(t.out, [], 'bind: nothing on stdout');
+    assert.match(t.err.join('\n'), /did not confirm scope 'team-a'/);
+    assert.match(t.err.join('\n'), /owenloop capability list --hub/);
+  }
+
+  {
+    const { fetch, calls } = routedFetch({
+      'POST /api/remove_capability_route': removeOk({ remainingTier: undefined }),
+    });
+    const t = makeIo({ fetch });
+    seedHumanOauth(t);
+
+    const code = await mainAsync(['capability', 'unbind', 'gpu', 'ml-crew', '--scope', 'team-a', '--hub', HUB], t.io);
+    assert.equal(code, 1, 'unbind --scope: absent remainingTier is exit 1');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(t.out, [], 'unbind --scope: nothing on stdout');
+    assert.match(t.err.join('\n'), /did not confirm remainingTier for scope 'team-a'/);
+    assert.match(t.err.join('\n'), /owenloop capability list --hub/);
+  }
+
+  for (const argv of [
+    ['capability', 'unbind', 'gpu', 'ml-crew', '--scope', 'team-a', '--hub', HUB],
+    ['capability', 'unbind', 'gpu', 'ml-crew', '--hub', HUB],
+  ]) {
+    for (const badTier of [null, '', 'global', 42]) {
+      const { fetch, calls } = routedFetch({
+        'POST /api/remove_capability_route': removeOk({ remainingTier: badTier }),
+      });
+      const t = makeIo({ fetch });
+      seedHumanOauth(t);
+
+      const code = await mainAsync(argv, t.io);
+      assert.equal(code, 1, `unbind invalid remainingTier ${JSON.stringify(badTier)} (${argv.join(' ')})`);
+      assert.equal(calls.length, 1);
+      assert.deepEqual(t.out, [], 'nothing on stdout');
+      assert.match(
+        t.err.join('\n'),
+        /remove_capability_route: malformed success response — remainingTier must be one of 'scoped', 'org', or 'none'/,
+      );
+    }
+  }
+});
+
+test('capability --scope usage errors are exit 1 with ZERO network calls', async () => {
+  for (const argv of [
+    ['capability', 'bind', 'gpu', 'ml-crew', '--scope'],
+    ['capability', 'bind', 'gpu', 'ml-crew', '--scope='],
+    ['capability', 'bind', 'gpu', 'ml-crew', '--scope', '   '],
+    ['capability', 'bind', 'gpu', 'ml-crew', '--scope', '-x'],
+    ['capability', 'unbind', 'gpu', 'ml-crew', '--scope', 'a\nb'],
+    ['capability', 'bind', 'gpu', 'ml-crew', '--scope', 'x'.repeat(201)],
+    ['capability', 'unbind', 'gpu', 'ml-crew', '--scope', 'a', '--scope', 'b'],
+    ['capability', 'list', '--scope', 'a'],
+  ]) {
+    const { fetch, calls } = routedFetch({
+      'POST /api/add_capability_route': addOk(),
+      'POST /api/remove_capability_route': removeOk(),
+      'GET /api/capability_routes': listOk(),
+    });
+    const t = makeIo({ fetch });
+    seedHumanOauth(t);
+
+    const code = await mainAsync([...argv, '--hub', HUB], t.io);
+    assert.equal(code, 1, `argv ${JSON.stringify(argv)}`);
+    assert.equal(calls.length, 0, `no network on a --scope usage error: ${JSON.stringify(argv)}`);
+    assert.match(t.err.join('\n'), /--scope/, `the error names --scope: ${JSON.stringify(argv)}`);
+  }
+});
+
+test('capability list preserves scope per row: scoped rows print the string, org-wide and scope-less rows print null', async () => {
+  const scopedWire = { ...ROW_A, description: 'Prod qual GPU', scope: 'delivery-prod-qualification-20261205' };
+  const orgWideWire = { ...ROW_A2, description: 'Org fallback GPU', scope: null };
+  const { fetch } = routedFetch({ 'GET /api/capability_routes': listOk([scopedWire, orgWideWire, ROW_B]) });
+  const t = makeIo({ fetch });
+  seedHumanOauth(t);
+
+  const code = await mainAsync(['capability', 'list', '--hub', HUB], t.io);
+  assert.equal(code, 0, t.err.join('\n'));
+  assert.deepEqual(stdoutJson(t), {
+    ok: true,
+    hub: ORIGIN,
+    routes: [
+      { ...ROW_A, scope: 'delivery-prod-qualification-20261205' },
+      { ...ROW_A2, scope: null },
+      { ...ROW_B, scope: null },
+    ],
+  });
+});
+
+test('capability list: a row whose scope is a non-string or empty string is exit 1 naming that field', async () => {
+  for (const bad of [42, '', ['team-a'], { name: 'team-a' }]) {
+    const { fetch } = routedFetch({ 'GET /api/capability_routes': listOk([ROW_A, { ...ROW_B, scope: bad }]) });
+    const t = makeIo({ fetch });
+    seedHumanOauth(t);
+
+    const code = await mainAsync(['capability', 'list', '--hub', HUB], t.io);
+    assert.equal(code, 1, `scope ${JSON.stringify(bad)}`);
+    assert.deepEqual(t.out, []);
+    assert.match(t.err.join('\n'), /capability_routes: malformed response — bindings\[1\] scope must be a non-empty string or null/);
+  }
+});
+
+test('capability usage advertises --scope on bind and unbind', () => {
+  assert.match(USAGE, /capability bind <capability> <crew> \[--scope <scope>\]/);
+  assert.match(USAGE, /capability unbind <capability> <crew> \[--scope <scope>\]/);
+  assert.doesNotMatch(USAGE, /capability list \[--scope/);
 });

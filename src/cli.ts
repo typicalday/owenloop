@@ -255,6 +255,7 @@ import type { CapabilityMappingTransport } from './capability-mapping-client.ts'
 import { isValidCapabilityPattern, MODIFIER_SEPARATOR, parseCapabilityPattern } from './capabilities.ts';
 import { loadSettings, settingsPath as executionSettingsPath } from '../packages/work/src/settings/settings.ts';
 import { resolveCapabilityCandidates, type Roster } from '../packages/work/src/agent/capability-model.ts';
+import { validateScopeValue } from '../packages/work/src/shift/scopes.ts';
 import { discoverCrewRosterFiles, crewRosterPath, effectiveRosterLayers, explainRosterShadows, mergeRosterLayers } from '../packages/work/src/settings/roster.ts';
 import { readHubRosterCache, syncHubRosterCache } from '../packages/work/src/settings/hub-roster-cache.ts';
 import type { HubClient } from '../packages/work/src/hub/client.ts';
@@ -2450,8 +2451,8 @@ ${' '.repeat(41)}owes, which steps are eligible or blocked, which runs are in fl
 ${' '.repeat(41)}the loaded def has drifted from the version the instance is pinned to, and whether
 ${' '.repeat(41)}the instance has reached a terminal status.
   agent new <name> [--crews <a,b>] [--scopes <a,b>] [--shift] [--hub <url>]   mint a new Scoped Identity on the hub and store its token in slot agent:<name> (the token is never printed; --shift = --scopes work,run)
-  capability bind <capability> <crew> [--hub <url>]   add a crew to a workflow capability on the hub org — a capability may bind many crews (admin; human credential)
-  capability unbind <capability> <crew> [--hub <url>]  remove one (capability, crew) route
+  capability bind <capability> <crew> [--scope <scope>] [--hub <url>]   add a crew to a workflow capability on the hub org — a capability may bind many crews (admin; human credential)
+  capability unbind <capability> <crew> [--scope <scope>] [--hub <url>]  remove one (capability, crew) route
   capability list [--hub <url>]               list the hub org's capability routes
   catalog visibility <name> visible|hidden [--hub <url>]
   interface register <name> <version> --signature <file> [--hub <url>]
@@ -2589,7 +2590,7 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['cancel', cmdOpts('hub', 'reason')],
   ['instance', cmdOpts('hub')],
   ['agent', cmdOpts('crews', 'hub', 'scopes', 'shift')],
-  ['capability', cmdOpts('hub')],
+  ['capability', cmdOpts('hub', 'scope')],
   ['catalog', cmdOpts('hub')],
   ['interface', cmdOpts('hub', 'signature')],
   // Per-TOP-LEVEL-command allowlist, not per-subcommand: `--position` on
@@ -8148,8 +8149,8 @@ async function dispatchCatalog(io: CliIO, args: Args): Promise<number> {
  *
  * | subcommand | endpoint | auth principal |
  * |---|---|---|
- * | `capability bind <capability> <crew>` | `POST /api/add_capability_route` | human (admin role on the hub) |
- * | `capability unbind <capability> <crew>` | `POST /api/remove_capability_route` | human (admin role on the hub) |
+ * | `capability bind <capability> <crew> [--scope <scope>]` | `POST /api/add_capability_route` | human (admin role on the hub) |
+ * | `capability unbind <capability> <crew> [--scope <scope>]` | `POST /api/remove_capability_route` | human (admin role on the hub) |
  * | `capability list` | `GET /api/capability_routes` | human |
  *
  * **route is ADDITIVE, and idempotent per `(capability, crew)` PAIR.** A capability may
@@ -8181,7 +8182,17 @@ async function dispatchCatalog(io: CliIO, args: Args): Promise<number> {
  * inherited unchanged, and correct.)
  *
  * No client-side charset validation of `capability` or `crew`: the hub is the
- * enforcement of record, the same stance `agent new` takes for `--crews`.
+ * enforcement of record, the same stance `agent new` takes for `--crews`. The one
+ * exception is `--scope`, which is checked BEFORE any I/O with the shared
+ * `validateScopeValue` rules and forwarded trimmed as `scope` only when given, so
+ * an unscoped body stays exactly `{capability, crew}` and satisfies the hub's
+ * strict field allowlist (`hasOnlyCapabilityRouteFields` in
+ * `owenloop-service@dc01bb51`, which rejects unsupported fields with HTTP 400
+ * before any write). On `bind --scope`, `binding.scope` must echo the requested
+ * scope or exit 1 with empty stdout. On `unbind --scope`, `remove_capability_route`
+ * does not echo `scope` and instead returns `remainingTier` (`'scoped' | 'org' |
+ * 'none'`); absent `remainingTier` exits 1 with empty stdout, and stdout prints
+ * the requested `scope` alongside `remainingTier`.
  *
  * Exit codes: 0 ok; 1 runtime/hub error (an unknown crew name — `capability bind`
  * ONLY, since `capability unbind` answers a tolerant `removed: false` instead of a
@@ -8192,7 +8203,7 @@ async function dispatchCatalog(io: CliIO, args: Args): Promise<number> {
  */
 async function dispatchCapability(io: CliIO, args: Args): Promise<number> {
   const USAGE_FORMS =
-    'usage: owenloop capability bind <capability> <crew> [--hub <url>] | owenloop capability unbind <capability> <crew> [--hub <url>] | owenloop capability list [--hub <url>]';
+    'usage: owenloop capability bind <capability> <crew> [--scope <scope>] [--hub <url>] | owenloop capability unbind <capability> <crew> [--scope <scope>] [--hub <url>] | owenloop capability list [--hub <url>]';
 
   // --- validation: everything below runs BEFORE any I/O, so a usage error on a
   //     multi-hub machine reports the usage problem (exit 1), not exit 2.
@@ -8216,6 +8227,22 @@ async function dispatchCapability(io: CliIO, args: Args): Promise<number> {
       throw new CliError(`missing required argument: <crew> (${USAGE_FORMS})`);
     }
     crew = rawCrew;
+  }
+  let scope: string | undefined;
+  const rawScopes = all(args, 'scope');
+  if (rawScopes.length > 0) {
+    if (args.missingOptionValues.has('scope')) {
+      throw new CliError(`missing value for --scope: expected --scope <scope> (${USAGE_FORMS})`);
+    }
+    if (rawScopes.length > 1) {
+      throw new CliError(`--scope may be given at most once (${USAGE_FORMS})`);
+    }
+    if (sub === 'list') {
+      throw new CliError(`--scope applies only to capability bind and capability unbind (${USAGE_FORMS})`);
+    }
+    const checked = validateScopeValue(rawScopes[0]);
+    if (!checked.ok) throw new CliError(`invalid --scope: ${checked.error}`);
+    scope = checked.value;
   }
 
   const origin = resolveAgentHub(io, args, 'manage capability routes on');
@@ -8253,10 +8280,11 @@ async function dispatchCapability(io: CliIO, args: Args): Promise<number> {
     }
 
     // `bind` and `unbind` share one POST ladder AND one request body — `{capability, crew}`,
-    // because each call adds or removes exactly one `(capability, crew)` pair. Only the
-    // path, the guard, and the printed shape differ.
+    // plus `scope` only when `--scope` was given — because each call adds or removes exactly
+    // one `(capability, crew)` pair. Only the path, the guard, and the printed shape differ.
     const endpoint = sub === 'bind' ? 'add_capability_route' : 'remove_capability_route';
-    const { res } = await authedPost(io, origin, slot, cred, `/api/${endpoint}`, { capability, crew });
+    const requestBody = { capability, crew, ...(scope !== undefined ? { scope } : {}) };
+    const { res } = await authedPost(io, origin, slot, cred, `/api/${endpoint}`, requestBody);
 
     if (res.status === 401) {
       // A 401 that survived `authedPost`'s one refresh-and-retry. The human slot
@@ -8306,11 +8334,17 @@ async function dispatchCapability(io: CliIO, args: Args): Promise<number> {
       // sends — the claim in this comment was the intent, not the behavior.)
       // `createdBy`/`createdAt` are validated but not printed — `capability list` is
       // where a row's provenance belongs.
+      if (scope !== undefined && added.binding.scope !== scope) {
+        throw new CliError(
+          `add_capability_route: hub did not confirm scope '${scope}' (echoed ${JSON.stringify(added.binding.scope)}) — it may not support scoped routes and may have stored an org-wide route; inspect with: owenloop capability list --hub ${origin}`,
+        );
+      }
       print(io, {
         ok: true,
         hub: origin,
         capability: added.binding.capability,
         crew: added.binding.crewName,
+        scope: added.binding.scope,
         alreadyBound: added.alreadyBound,
         boundCrewCount: added.boundCrewCount,
       });
@@ -8328,15 +8362,23 @@ async function dispatchCapability(io: CliIO, args: Args): Promise<number> {
     } catch (e) {
       throw new CliError((e as Error).message);
     }
-    // `crewId` (not a crew name): `remove_capability_route` returns no `crewName`, so
-    // printing one would be an invention. It is `null` on the tolerant path where
-    // the argument matched no live crew name and no row of this capability's own.
+    // `crewId` (not a crew name): `remove_capability_route` returns no `crewName`
+    // and no `scope` echo (`owenloop-service@dc01bb51`). It confirms scope-awareness
+    // via `remainingTier` (`'scoped' | 'org' | 'none'`); when `--scope` was given
+    // and `remainingTier` is absent, fail closed with empty stdout.
+    if (scope !== undefined && removedWire.remainingTier === null) {
+      throw new CliError(
+        `remove_capability_route: hub did not confirm remainingTier for scope '${scope}' — it may not support scoped routes and may have acted on the org-wide route; inspect with: owenloop capability list --hub ${origin}`,
+      );
+    }
     print(io, {
       ok: true,
       hub: origin,
       capability: removedWire.capability,
       crewId: removedWire.crewId,
+      scope: scope ?? null,
       removed: removedWire.removed,
+      remainingTier: removedWire.remainingTier,
       remainingCrewIds: removedWire.remainingCrewIds,
     });
     // stderr only, so `| jq` on stdout is unaffected — mirroring `crew rm` /

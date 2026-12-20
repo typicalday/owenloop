@@ -102,7 +102,8 @@ interface FileIdentity {
   ctimeMs: number;
 }
 
-interface StartupLock {
+/** Exported for tests. */
+export interface StartupLock {
   path: string;
   server: Server;
   identity: FileIdentity;
@@ -151,27 +152,47 @@ function isStaleSocketError(error: unknown): boolean {
   return code === 'ECONNREFUSED' || code === 'ENOENT' || code === 'ENOTCONN' || code === 'EPIPE' || code === 'ETIMEDOUT';
 }
 
-async function probeSocket(path: string): Promise<'active' | 'stale'> {
-  return new Promise<'active' | 'stale'>((resolve, reject) => {
-    const socket = createConnection(shiftSocketAddress(path));
+const PROBE_RESET_ATTEMPTS = 3;
+const PROBE_RESET_RETRY_MS = 10;
+
+function probeOnce(path: string, connect: (path: string) => Socket): Promise<'active' | 'stale' | 'reset'> {
+  return new Promise<'active' | 'stale' | 'reset'>((resolve, reject) => {
+    const socket = connect(path);
     let settled = false;
-    const finish = (result: 'active' | 'stale'): void => {
-      if (settled) return;
+    const settle = (): boolean => {
+      if (settled) return false;
       settled = true;
       socket.destroy();
-      resolve(result);
+      return true;
     };
-    socket.once('connect', () => finish('active'));
-    socket.once('error', (error: unknown) => {
-      if (isStaleSocketError(error)) finish('stale');
-      else {
-        settled = true;
-        socket.destroy();
-        reject(error);
-      }
+    socket.once('connect', () => { if (settle()) resolve('active'); });
+    socket.on('error', (error: unknown) => {
+      if (!settle()) return;
+      if ((error as NodeJS.ErrnoException | undefined)?.code === 'ECONNRESET') resolve('reset');
+      else if (isStaleSocketError(error)) resolve('stale');
+      else reject(error);
     });
-    socket.setTimeout(250, () => finish('stale'));
+    socket.setTimeout(250, () => { if (settle()) resolve('stale'); });
   });
+}
+
+/**
+ * A reset means a peer closed or bound the socket mid-probe: it is retried, and a persistent reset is reported active, never stale.
+ * Exported for tests.
+ */
+export async function probeSocket(
+  path: string,
+  options: { connect?: (path: string) => Socket; attempts?: number; retryDelayMs?: number } = {},
+): Promise<'active' | 'stale'> {
+  const connect = options.connect ?? ((p: string) => createConnection(shiftSocketAddress(p)));
+  const attempts = options.attempts ?? PROBE_RESET_ATTEMPTS;
+  const retryDelayMs = options.retryDelayMs ?? PROBE_RESET_RETRY_MS;
+  for (let attempt = 1; ; attempt++) {
+    const outcome = await probeOnce(path, connect);
+    if (outcome !== 'reset') return outcome;
+    if (attempt >= attempts) return 'active';
+    await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
+  }
 }
 
 async function bindStartupLock(path: string): Promise<Server> {
@@ -209,8 +230,14 @@ function shellQuoteArg(value: string): string {
  * The lock is itself a Unix listener. `listen()` is the atomic acquisition
  * point, and a crashed owner leaves a socket path that a successor can probe;
  * ownership therefore does not depend on a PID that the OS could later reuse.
+ * Exported for tests.
  */
-async function acquireLockSocket(lockPath: string, targetPath: string, waitMs = 2_000): Promise<StartupLock> {
+export async function acquireLockSocket(
+  lockPath: string,
+  targetPath: string,
+  waitMs = 2_000,
+  probe: (path: string) => Promise<'active' | 'stale'> = (p) => probeSocket(p),
+): Promise<StartupLock> {
   mkdirSync(dirname(lockPath), { recursive: true });
   const waitUntil = Date.now() + waitMs;
   for (;;) {
@@ -241,8 +268,7 @@ async function acquireLockSocket(lockPath: string, targetPath: string, waitMs = 
     }
 
     const observedIdentity = fileIdentity(current);
-    const probe = await probeSocket(lockPath);
-    if (probe === 'active') {
+    if (await probe(lockPath) === 'active') {
       if (Date.now() >= waitUntil) {
         throw new Error(`cannot start shift daemon: another daemon is starting at ${targetPath}`);
       }

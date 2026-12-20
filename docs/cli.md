@@ -86,8 +86,8 @@ require stronger evidence under their own explicit policies.
 | `verify-pr-approval <approval.dsse\|-> (--allowed-signers <file> \| --allowed-key <pubkey-path\|line>)… [--repo <owner/repo>] [--pr <n>] [--base <sha>] [--head <sha>] [--tree <sha>] [--workflow <wf>] [--protected-path <path>…]` | verify a signed PR approval against explicit allowed signer keys and optional PR expectations (never reads ambient `~/.owenloop/allowed_signers`) — see [`approve-pr` and `verify-pr-approval`](#approve-pr-and-verify-pr-approval--human-signed-pr-approvals) |
 | `logout [--hub <url>] [--as <slot>]` | delete the stored credential for a hub |
 | `agent new <name> [--crews <a,b>] [--scopes <a,b>] [--shift] [--hub <url>]` | mint a new Scoped Identity on the hub and store its token in slot `agent:<name>` — the token is never printed; `--shift` = `--scopes work,run` — see [Hub](#hub-login--connect--push--logout) |
-| `capability bind <capability> <crew> [--hub <url>]` | add a crew to a workflow capability on the hub org — a capability may route to many crews (admin; human credential) — see [Capability routes](#capability-routes) |
-| `capability unbind <capability> <crew> [--hub <url>]` | remove one `(capability, crew)` route — see [Capability routes](#capability-routes) |
+| `capability bind <capability> <crew> [--scope <scope>] [--hub <url>]` | add a crew to a workflow capability on the hub org — a capability may route to many crews; `--scope` makes the route scoped instead of org-wide (admin; human credential) — see [Capability routes](#capability-routes) |
+| `capability unbind <capability> <crew> [--scope <scope>] [--hub <url>]` | remove one `(capability, crew)` route (the scoped one with `--scope`) — see [Capability routes](#capability-routes) |
 | `capability list [--hub <url>]` | list the hub org's capability routes — see [Capability routes](#capability-routes) |
 | `catalog visibility <name> visible\|hidden [--hub <url>]` | set whether one published workflow definition appears in catalog discovery (admin; human credential) — see [Workflow catalog visibility](#workflow-catalog-visibility) |
 | `interface register <name> <version> --signature <file> [--hub <url>]` | register one immutable hub interface signature (admin; human credential) — see [Interface catalog](#interface-catalog) |
@@ -2712,6 +2712,9 @@ already bound is a normal success — the hub answers `200` with `alreadyBound:
 true` and changes nothing (the original row keeps its creator and timestamp).
 `boundCrewCount` reports how many **live** crews the capability binds after the write.
 
+**`--scope <scope>`** binds a **scoped** route instead of an org-wide one. See
+[Scoped routes (`--scope`)](#scoped-routes---scope) below.
+
 ### `capability unbind <capability> <crew>`
 
 `POST /api/remove_capability_route`, authenticated as your **human** credential;
@@ -2734,6 +2737,48 @@ matched neither a live crew name nor one of the capability's own rows.
 **Removing the last live route parks the capability**, and stderr says so. See
 "These edits take effect on work already in flight" above.
 
+**`--scope <scope>`** removes the **scoped** route instead of the org-wide one. See
+[Scoped routes (`--scope`)](#scoped-routes---scope) below.
+
+### Scoped routes (`--scope`)
+
+`capability bind` and `capability unbind` accept an optional `--scope <scope>`.
+Without it, the command acts on the **org-wide** route, and the request body is
+exactly `{ "capability": …, "crew": … }`, as before.
+
+With `--scope`, the CLI checks the value **before any network call** using the
+same rules as shift scopes. A value that breaks a rule exits `1` and nothing is
+sent:
+
+- surrounding whitespace is trimmed, and the trimmed value must not be empty;
+- at most 200 characters;
+- must not start with `-`;
+- no control characters or newlines.
+
+The trimmed value is sent as `scope` in the same request body:
+`{ "capability": …, "crew": …, "scope": "team-a" }`.
+
+Other `--scope` usage errors also exit `1` with nothing sent: `--scope` with no
+value, `--scope` given more than once, or `--scope` on `capability list`. The
+list always returns every route, with each row's `scope`.
+
+**The hub confirms scope support.** Live hubs (`owenloop-service@dc01bb51`)
+enforce a strict request-field allowlist (`hasOnlyCapabilityRouteFields`) before
+any write, rejecting unknown fields with HTTP `400`, and confirm scoped writes
+differently per endpoint:
+
+- **`capability bind --scope`**: compares the requested scope against
+  `binding.scope` echoed by the hub. If they differ (including an absent echo,
+  which reads as `null`), the command exits `1` and prints nothing on stdout,
+  naming `owenloop capability list --hub <origin>` so you can inspect org-wide
+  state.
+- **`capability unbind --scope`**: `POST /api/remove_capability_route` does
+  **not** echo a `scope` field; instead it returns `remainingTier` (`"scoped"`,
+  `"org"`, or `"none"`). When `--scope` is passed, `remainingTier` must be
+  present and valid — an absent or invalid `remainingTier` exits `1` with
+  nothing on stdout. On success, stdout prints the requested `scope` alongside
+  `remainingTier`.
+
 ### `capability list`
 
 `GET /api/capability_routes`, authenticated as your **human** credential. Lists the
@@ -2746,7 +2791,8 @@ deleted. Such a row routes nothing and never widens access, and it is shown
 rather than hidden precisely so you can clean it up — remove it with `capability unbind
 <capability> <crewId>`.
 
-**Flags.** `--hub <url>` only (plus the global `--db`/`--defs`).
+**Flags.** `--hub <url>` on every subcommand, and `--scope <scope>` on `capability
+bind` and `capability unbind` only (plus the global `--db`/`--defs`).
 
 **Which hub gets acted on (`--hub`).** Resolution is deliberately narrow — the
 same stance `agent new` takes, because a route written against the wrong org
@@ -2771,9 +2817,9 @@ works. Human progress lines (the two `capability unbind` warnings) go to stderr 
 
 | subcommand | stdout |
 |---|---|
-| `capability bind` | `{ "ok": true, "hub": "<origin>", "capability": "gpu", "crew": "ml-crew", "alreadyBound": false, "boundCrewCount": 2 }` |
-| `capability unbind` | `{ "ok": true, "hub": "<origin>", "capability": "gpu", "crewId": "crw_1", "removed": true, "remainingCrewIds": ["crw_2"] }` |
-| `capability list` | `{ "ok": true, "hub": "<origin>", "routes": [ { "capability": "gpu", "crewId": "crw_1", "crewName": "ml-crew", "createdBy": "u_1", "createdAt": 1738000000000 } ] }` |
+| `capability bind` | `{ "ok": true, "hub": "<origin>", "capability": "gpu", "crew": "ml-crew", "scope": null, "alreadyBound": false, "boundCrewCount": 2 }` |
+| `capability unbind` | `{ "ok": true, "hub": "<origin>", "capability": "gpu", "crewId": "crw_1", "scope": null, "removed": true, "remainingTier": "org", "remainingCrewIds": ["crw_2"] }` |
+| `capability list` | `{ "ok": true, "hub": "<origin>", "routes": [ { "capability": "gpu", "crewId": "crw_1", "crewName": "ml-crew", "createdBy": "u_1", "createdAt": 1738000000000, "scope": "team-a" } ] }` |
 
 Every added field carries the **hub's own name**, verbatim — the same words its
 audit log and the web console use — so correlating stdout against them never
@@ -2785,6 +2831,14 @@ needs a translation step.
   after the write. A dangling route routes nothing and is not counted.
 - `removed` (`capability unbind`) — did this call actually remove a pair? `false` is the
   tolerant "it was never bound" case, not an error.
+- `remainingTier` (`capability unbind`) — which routing tier still holds live
+  routes for this capability after the removal: `"scoped"` (live routes remain
+  in the requested scope), `"org"` (org-tier routes remain, including fallback
+  after removing the last scoped route), or `"none"` (no live routes remain in
+  any tier — the capability is parked). `null` appears only on an unscoped call
+  against a legacy hub that omits `remainingTier`; on a `--scope` call, an
+  absent `remainingTier` fails closed with exit `1`, and any invalid non-omitted
+  value fails closed on every `unbind`.
 - `remainingCrewIds` (`capability unbind`) — the **live** crews the capability still binds.
   `[]` means the capability is now **parked**: `jq '.remainingCrewIds | length == 0'`.
   It can be `[]` while a dangling row survives, because such a row routes nothing.
@@ -2796,13 +2850,21 @@ needs a translation step.
 - `capability` and `crew` (`capability bind`) are the values the **hub** echoed back, not
   your argv: if the hub normalized either, stdout tells the truth about what was
   stored.
+- `scope` (all three subcommands; on every `routes` row for `capability list`) —
+  a non-empty string for a scoped route or `null` for an org-wide route. On
+  `capability bind` and `capability list`, this is the value the **hub** echoed
+  back (an absent field reads as `null`, and any non-string or empty string is a
+  malformed response, exit `1`; on `bind --scope`, a mismatched echo exits `1`).
+  On `capability unbind`, `remove_capability_route` does not echo `scope`, so
+  stdout prints the requested `--scope` value (or `null` when unscoped) after
+  confirming `remainingTier`.
 
 **Exit codes.**
 
 | code | meaning |
 |---|---|
 | `0` | the crew was added to the capability (or was already bound), the route was removed (or was already absent), or the routes were listed |
-| `1` | runtime or hub error — an unknown crew name (`capability bind` only; `capability unbind` answers a tolerant `removed: false` instead), a capability that fails the hub's name rules, a `403` for a non-admin, a malformed response, or a network timeout |
+| `1` | runtime or hub error — an unknown crew name (`capability bind` only; `capability unbind` answers a tolerant `removed: false` instead), a capability that fails the hub's name rules, a `403` for a non-admin, a malformed response (including an invalid `remainingTier`), a network timeout, an invalid or misplaced `--scope` (nothing sent), a `bind --scope` whose hub echo differed, or an `unbind --scope` whose hub omitted `remainingTier` |
 | `2` | the hub couldn't be resolved (no `--hub` and not exactly one stored hub) |
 | `3` | the human credential is missing or irrecoverable — the error names the remedy `owenloop login --hub <origin>` |
 

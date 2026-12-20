@@ -1,5 +1,6 @@
 import { createServer, createConnection, type Server, type Socket } from 'node:net';
 import { execFileSync, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,7 +10,7 @@ import { afterEach, beforeEach, test } from 'node:test';
 
 import type { HubClient } from '../src/hub/client.ts';
 import type { ShiftLoop } from '../src/shift/loop.ts';
-import { createShiftDaemon, type ShiftDaemon } from '../src/shift/server.ts';
+import { acquireLockSocket, createShiftDaemon, probeSocket, type ShiftDaemon } from '../src/shift/server.ts';
 import {
   MAX_EVENT_QUEUE,
   MAX_RESPONSE_LINE_BYTES,
@@ -854,4 +855,112 @@ test('status, reconfigure, and final presence clear carry serve_scopes when conf
   assert.deepEqual(ended, { ok: true, ended: true });
   await runPromise;
   assert.deepEqual(finalPings, [{ serve_scopes: ['repo-c', 'repo-z'] }]);
+});
+
+/** One scripted probe outcome: `connect`, or one or more `error` codes emitted in the same tick. */
+type ProbeStep = 'connect' | string | string[];
+
+class FakeProbeSocket extends EventEmitter {
+  destroyed = false;
+  destroy(): this {
+    this.destroyed = true;
+    return this;
+  }
+  setTimeout(): this {
+    return this;
+  }
+}
+
+function probeError(code: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(`connect ${code} fake.lock`), { code });
+}
+
+function scriptedConnect(script: ProbeStep[] | ((call: number) => ProbeStep)): {
+  connect: (path: string) => Socket;
+  calls: string[];
+} {
+  const calls: string[] = [];
+  const connect = (path: string): Socket => {
+    const step = typeof script === 'function' ? script(calls.length) : script[calls.length];
+    calls.push(path);
+    if (step === undefined) throw new Error(`unscripted probe connect #${calls.length}`);
+    const socket = new FakeProbeSocket();
+    setImmediate(() => {
+      if (step === 'connect') socket.emit('connect');
+      else for (const code of Array.isArray(step) ? step : [step]) socket.emit('error', probeError(code));
+    });
+    return socket as unknown as Socket;
+  };
+  return { connect, calls };
+}
+
+function staleLockSocket(prefix: string): string {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  roots.push(root);
+  mkdirSync(join(root, 's'));
+  const lockPath = join(root, 's', '.name.lock');
+  execFileSync('python3', ['-c', [
+    'import socket, sys',
+    'sock = socket.socket(socket.AF_UNIX)',
+    'sock.bind(sys.argv[1])',
+    'sock.close()',
+  ].join('; '), lockPath]);
+  assert.equal(lstatSync(lockPath).isSocket(), true);
+  return lockPath;
+}
+
+test('probeSocket retries a transient ECONNRESET and reports a listener that then accepts as active', async () => {
+  const { connect, calls } = scriptedConnect(['ECONNRESET', 'connect']);
+  assert.equal(await probeSocket('/fake/.name.lock', { connect }), 'active');
+  assert.equal(calls.length, 2);
+});
+
+test('probeSocket retries ECONNRESET and reports a lock whose owner then vanished (ECONNREFUSED) as stale', async () => {
+  const { connect, calls } = scriptedConnect(['ECONNRESET', 'ECONNREFUSED']);
+  assert.equal(await probeSocket('/fake/.name.lock', { connect }), 'stale');
+  assert.equal(calls.length, 2);
+});
+
+test('probeSocket treats a persistent ECONNRESET as active after exactly three attempts and never rejects', async () => {
+  const { connect, calls } = scriptedConnect(() => 'ECONNRESET');
+  assert.equal(await probeSocket('/fake/.name.lock', { connect }), 'active');
+  assert.equal(calls.length, 3);
+});
+
+test('probeSocket keeps EPIPE stale, survives a second error event, and still rejects unexpected errors', async () => {
+  const epipe = scriptedConnect(['EPIPE']);
+  assert.equal(await probeSocket('/fake/.name.lock', { connect: epipe.connect }), 'stale');
+  assert.equal(epipe.calls.length, 1);
+
+  const twice = scriptedConnect([['EPIPE', 'ECONNRESET']]);
+  assert.equal(await probeSocket('/fake/.name.lock', { connect: twice.connect }), 'stale');
+  assert.equal(twice.calls.length, 1);
+
+  const denied = scriptedConnect(['EACCES']);
+  await assert.rejects(probeSocket('/fake/.name.lock', { connect: denied.connect }), { code: 'EACCES' });
+  assert.equal(denied.calls.length, 1);
+});
+
+test('acquireLockSocket reclaims a stale .name.lock socket when the first probe sees ECONNRESET', async () => {
+  const lockPath = staleLockSocket('owenloop-shift-reset-lock-');
+  const { connect, calls } = scriptedConnect(['ECONNRESET', 'ECONNREFUSED']);
+  const lock = await acquireLockSocket(lockPath, lockPath, 2_000, (p) => probeSocket(p, { connect }));
+  try {
+    assert.equal(lock.path, lockPath);
+    assert.equal(lstatSync(lockPath).isSocket(), true);
+    assert.equal(calls.length, 2);
+  } finally {
+    await new Promise<void>((resolve) => lock.server.close(() => resolve()));
+  }
+});
+
+test('acquireLockSocket keeps waiting while ECONNRESET persists and refuses with another daemon is starting at its deadline', async () => {
+  const lockPath = staleLockSocket('owenloop-shift-reset-wait-');
+  const { connect, calls } = scriptedConnect(() => 'ECONNRESET');
+  await assert.rejects(
+    acquireLockSocket(lockPath, lockPath, 50, (p) => probeSocket(p, { connect })),
+    /another daemon is starting/,
+  );
+  assert.equal(existsSync(lockPath), true);
+  assert.ok(calls.length >= 3);
 });
