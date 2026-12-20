@@ -6,7 +6,7 @@
         "mcp"
       ],
       "env": {
-        "OWENLOOP_PLUGIN_VERSION": "0.5.79"
+        "OWENLOOP_PLUGIN_VERSION": "0.5.80"
       },
       "env_vars": [
         "HOME",
