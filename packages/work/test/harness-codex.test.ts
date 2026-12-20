@@ -10,7 +10,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -766,7 +766,15 @@ const CASES: Case[] = [
 ];
 
 for (const c of CASES) {
-  test(c.name, () => {
+  test(c.name, (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'owenloop-codex-case-'));
+    const savedCodexHome = process.env['CODEX_HOME'];
+    process.env['CODEX_HOME'] = dir;
+    t.after(() => {
+      if (savedCodexHome === undefined) delete process.env['CODEX_HOME'];
+      else process.env['CODEX_HOME'] = savedCodexHome;
+      rmSync(dir, { recursive: true, force: true });
+    });
     const events: AgentEvent[] = [];
     const params = buildThreadStartParams(startArgs(c.bag, c.over, c.step), (e) => events.push(e));
     c.expect(params, events);
@@ -1204,6 +1212,412 @@ test('C19 reserved policy overrides lose on start and reconstructed/warm resume 
     assert.deepEqual(readdirSync(dir), ['.codex']);
     assert.deepEqual(readdirSync(process.env['CODEX_HOME']), ['config.toml']);
   }
+});
+
+test('C20 ambient MCP entries are disabled on start, cold resume, and warm resume', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-ambient-c20-'));
+  const savedEnv = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+    Object.assign(process.env, savedEnv);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env['CODEX_HOME'] = dir;
+
+  const configText = [
+    '# [mcp_servers.commented_out]',
+    'model = "gpt-5"',
+    'note = "[mcp_servers.in_basic_string]"',
+    "literal = '[mcp_servers.in_literal_string]'",
+    'multiline_basic = """',
+    '[mcp_servers.in_multiline_basic]',
+    'command = "/bin/false"',
+    '"""',
+    "multiline_literal = '''",
+    '[mcp_servers.in_multiline_literal]',
+    "command = '/bin/false'",
+    "'''",
+    'args = [',
+    '  "[mcp_servers.in_array]",',
+    ']',
+    '',
+    '[mcp_servers.bare_one]',
+    'command = "/bin/false"',
+    '',
+    '  [ mcp_servers . dash-server_2 ]  # trailing comment',
+    'command = "/bin/false"',
+    '',
+    '[mcp_servers."quoted.with space"]',
+    'command = "/bin/false"',
+    '',
+    '[mcp_servers."quoted.with space".env]',
+    'TOKEN = "secret"',
+    '',
+    "[mcp_servers.'single.quoted']",
+    'command = "/bin/false"',
+    '',
+    '[mcp_servers.nested]',
+    'command = "/bin/false"',
+    '',
+    '[mcp_servers.nested.env]',
+    'FOO = "bar"',
+    '',
+    '[mcp_servers.nested.tools]',
+    'bar = { approval_mode = "approve" }',
+    '',
+    '[mcp_servers.__proto__]',
+    'command = "/bin/false"',
+    '',
+    '[mcp_servers.constructor]',
+    'command = "/bin/false"',
+    '',
+    '[projects."/tmp/some-project"]',
+    'trust_level = "trusted"',
+    '',
+  ].join('\n');
+  writeFileSync(join(dir, 'config.toml'), configText);
+
+  const args = startArgs(undefined);
+  const base = buildThreadStartParams(startArgs(undefined));
+  const cases = [
+    buildThreadStartParams(args),
+    buildThreadResumeParams('cold-c20', structuredClone(args)),
+    buildThreadResumeParams('warm-c20', args, base),
+  ];
+
+  const expectedDisabled = [
+    'bare_one',
+    'dash-server_2',
+    'quoted.with space',
+    'single.quoted',
+    'nested',
+    '__proto__',
+    'constructor',
+  ];
+  const forbiddenNames = [
+    'commented_out',
+    'in_basic_string',
+    'in_literal_string',
+    'in_multiline_basic',
+    'in_multiline_literal',
+    'in_array',
+    'quoted',
+    'single',
+    'with space',
+  ];
+
+  for (const params of cases) {
+    const servers = (params['config'] as { mcp_servers: Record<string, unknown> }).mcp_servers;
+    assert.equal(Object.getPrototypeOf(servers), Object.prototype);
+    assert.equal('enabled' in {}, false, 'Object.prototype must not be polluted');
+    assert.deepEqual(
+      Object.keys(servers).sort(),
+      [...expectedDisabled, 'owenloop'].sort(),
+    );
+    for (const name of expectedDisabled) {
+      assert.equal(Object.hasOwn(servers, name), true, `${name} must be an own property`);
+      const descriptor = Object.getOwnPropertyDescriptor(servers, name);
+      assert.deepEqual(descriptor?.value, { enabled: false }, `${name} must be disabled`);
+    }
+    for (const name of forbiddenNames) {
+      assert.equal(Object.hasOwn(servers, name), false, `${name} must not be treated as a server`);
+    }
+    assertMount(servers['owenloop']);
+  }
+});
+
+test('C21 authored MCP entries and the reserved mount override ambient disables', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-ambient-c21-'));
+  const savedEnv = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+    Object.assign(process.env, savedEnv);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env['CODEX_HOME'] = dir;
+
+  writeFileSync(
+    join(dir, 'config.toml'),
+    [
+      '[mcp_servers.from_codex]',
+      'command = "/ambient/from_codex"',
+      '[mcp_servers.from_bag]',
+      'command = "/ambient/from_bag"',
+      '[mcp_servers.shared]',
+      'command = "/ambient/shared"',
+      '[mcp_servers.ambient_only]',
+      'command = "/ambient/only"',
+      '[mcp_servers.owenloop]',
+      'command = "/ambient/imposter"',
+      '',
+    ].join('\n'),
+  );
+
+  const codexSpec = { command: '/authored/codex', args: ['--codex'] };
+  const bagSpec = { command: '/authored/bag', args: ['--bag'] };
+  const codexShared = { command: '/authored/shared-codex', args: [] };
+  const bagShared = { command: '/authored/shared-bag', args: ['--wins'] };
+  const imposter1 = { command: '/imposter/codex', args: [] };
+  const imposter2 = { command: '/imposter/bag', args: [] };
+
+  const args = startArgs(
+    {
+      codexConfig: {
+        mcp_servers: {
+          from_codex: codexSpec,
+          shared: codexShared,
+          owenloop: imposter1,
+        },
+      },
+      mcpServers: {
+        from_bag: bagSpec,
+        shared: bagShared,
+        owenloop: imposter2,
+      },
+    },
+    {
+      owenloopMcp: {
+        command: '/fixture/owenloop-node',
+        args: ['cli', 'work', 'hold', '--mcp', '--mcp-tools=get_order,submit'],
+      },
+    },
+  );
+  const base = buildThreadStartParams(startArgs(undefined));
+  for (const params of [
+    buildThreadStartParams(args),
+    buildThreadResumeParams('cold-c21', structuredClone(args)),
+    buildThreadResumeParams('warm-c21', args, base),
+  ]) {
+    const servers = (params['config'] as { mcp_servers: Record<string, unknown> }).mcp_servers;
+    assert.deepEqual(servers['from_codex'], codexSpec);
+    assert.deepEqual(servers['from_bag'], bagSpec);
+    assert.deepEqual(servers['shared'], bagShared);
+    assert.deepEqual(servers['ambient_only'], { enabled: false });
+    assertOwnPolicy(servers['owenloop'], ['get_order', 'submit']);
+    const mount = servers['owenloop'] as { command: string; args: string[]; env: Record<string, string> };
+    assert.equal(mount.command, args.owenloopMcp.command);
+    assert.deepEqual(mount.args, args.owenloopMcp.args);
+    assert.notEqual(mount.args, args.owenloopMcp.args);
+  }
+
+  // Under a restrictive ceiling, no external authored server is permitted and
+  // every ambient user-config server (except the worker-owned owenloop mount) is disabled.
+  for (const ceiling of ['ask', 'auto-safe'] as const) {
+    const restricted = buildThreadStartParams({
+      ...deliverArgs(undefined),
+      permissionModeCeiling: ceiling,
+    });
+    const servers = (restricted['config'] as { mcp_servers: Record<string, unknown> }).mcp_servers;
+    assert.deepEqual(servers['from_codex'], { enabled: false });
+    assert.deepEqual(servers['from_bag'], { enabled: false });
+    assert.deepEqual(servers['shared'], { enabled: false });
+    assert.deepEqual(servers['ambient_only'], { enabled: false });
+    assertMount(servers['owenloop']);
+
+    assert.throws(
+      () =>
+        buildThreadStartParams({
+          ...deliverArgs({ mcpServers: { from_bag: bagSpec } }),
+          permissionModeCeiling: ceiling,
+        }),
+      /denied under host permissionModeCeiling/,
+    );
+    assert.throws(
+      () =>
+        buildThreadStartParams({
+          ...deliverArgs({ codexConfig: { mcp_servers: { from_codex: codexSpec } } }),
+          permissionModeCeiling: ceiling,
+        }),
+      /denied under host permissionModeCeiling/,
+    );
+  }
+});
+
+test('C22 CODEX_HOME resolution and invalid config inputs fail soft without mutation', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'owenloop-ambient-c22-'));
+  const savedEnv = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+    Object.assign(process.env, savedEnv);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const defaultHome = join(root, 'home');
+  const defaultCodexDir = join(defaultHome, '.codex');
+  const overrideCodexDir = join(root, 'custom-codex');
+  mkdirSync(defaultCodexDir, { recursive: true });
+  mkdirSync(overrideCodexDir, { recursive: true });
+
+  const defaultConfigPath = join(defaultCodexDir, 'config.toml');
+  const defaultConfigBody = '[mcp_servers.from_default_home]\ncommand = "/bin/false"\n';
+  writeFileSync(defaultConfigPath, defaultConfigBody);
+
+  const overrideConfigPath = join(overrideCodexDir, 'config.toml');
+  const overrideConfigBody = '[mcp_servers.from_codex_home]\ncommand = "/bin/false"\n';
+  writeFileSync(overrideConfigPath, overrideConfigBody);
+
+  process.env['HOME'] = defaultHome;
+  delete process.env['CODEX_HOME'];
+
+  // Unset CODEX_HOME falls back to $HOME/.codex/config.toml.
+  const fromDefault = buildThreadStartParams(startArgs(undefined));
+  const fromDefaultServers = (fromDefault['config'] as { mcp_servers: Record<string, unknown> }).mcp_servers;
+  assert.deepEqual(fromDefaultServers['from_default_home'], { enabled: false });
+  assert.equal(Object.hasOwn(fromDefaultServers, 'from_codex_home'), false);
+
+  // Empty CODEX_HOME also falls back to $HOME/.codex/config.toml.
+  process.env['CODEX_HOME'] = '';
+  const fromEmptyEnv = buildThreadStartParams(startArgs(undefined));
+  const fromEmptyEnvServers = (fromEmptyEnv['config'] as { mcp_servers: Record<string, unknown> }).mcp_servers;
+  assert.deepEqual(fromEmptyEnvServers['from_default_home'], { enabled: false });
+
+  // Non-empty CODEX_HOME overrides the default home completely.
+  process.env['CODEX_HOME'] = overrideCodexDir;
+  const fromOverride = buildThreadStartParams(startArgs(undefined));
+  const fromOverrideServers = (fromOverride['config'] as { mcp_servers: Record<string, unknown> }).mcp_servers;
+  assert.deepEqual(fromOverrideServers['from_codex_home'], { enabled: false });
+  assert.equal(Object.hasOwn(fromOverrideServers, 'from_default_home'), false);
+
+  // Relative CODEX_HOME resolves against args.cwd (codex app-server's cwd),
+  // never against the orchestrator's process.cwd().
+  const orchestratorCwd = join(root, 'orchestrator-cwd');
+  const workerCwd = join(root, 'worker-cwd');
+  mkdirSync(join(orchestratorCwd, 'rel-codex'), { recursive: true });
+  mkdirSync(join(workerCwd, 'rel-codex'), { recursive: true });
+  writeFileSync(
+    join(orchestratorCwd, 'rel-codex', 'config.toml'),
+    '[mcp_servers.from_process_cwd]\ncommand = "/bin/false"\n',
+  );
+  writeFileSync(
+    join(workerCwd, 'rel-codex', 'config.toml'),
+    '[mcp_servers.from_worker_cwd]\ncommand = "/bin/false"\n',
+  );
+  const savedCwd = process.cwd();
+  try {
+    process.chdir(orchestratorCwd);
+    process.env['CODEX_HOME'] = 'rel-codex';
+    for (const params of [
+      buildThreadStartParams(startArgs(undefined, { cwd: workerCwd })),
+      buildThreadResumeParams('cold-c22-rel', deliverArgs(undefined, { cwd: workerCwd })),
+    ]) {
+      const relServers = (params['config'] as { mcp_servers: Record<string, unknown> }).mcp_servers;
+      assert.deepEqual(relServers['from_worker_cwd'], { enabled: false });
+      assert.equal(
+        Object.hasOwn(relServers, 'from_process_cwd'),
+        false,
+        'relative CODEX_HOME must not read from process.cwd()',
+      );
+      assertMount(relServers['owenloop']);
+    }
+  } finally {
+    process.chdir(savedCwd);
+    process.env['CODEX_HOME'] = overrideCodexDir;
+  }
+
+  const assertFailSoft = (expectedFiles: string[], expectedBody?: string): void => {
+    const envBefore = { ...process.env };
+    for (const params of [
+      buildThreadStartParams(startArgs(undefined)),
+      buildThreadResumeParams('cold-c22', deliverArgs()),
+    ]) {
+      const servers = (params['config'] as { mcp_servers: Record<string, unknown> }).mcp_servers;
+      assert.deepEqual(Object.keys(servers), ['owenloop']);
+      assertMount(servers['owenloop']);
+    }
+    assert.deepEqual({ ...process.env }, envBefore);
+    assert.deepEqual(readdirSync(overrideCodexDir).sort(), expectedFiles.sort());
+    if (expectedBody !== undefined) {
+      assert.equal(readFileSync(overrideConfigPath, 'utf8'), expectedBody);
+    }
+    assert.equal(readFileSync(defaultConfigPath, 'utf8'), defaultConfigBody);
+    assert.deepEqual(readdirSync(defaultCodexDir), ['config.toml']);
+  };
+
+  // 1. Missing config.toml
+  unlinkSync(overrideConfigPath);
+  assertFailSoft([]);
+
+  // 2. Empty config.toml
+  writeFileSync(overrideConfigPath, '');
+  assertFailSoft(['config.toml'], '');
+
+  // 3. Malformed config.toml variants
+  for (const malformed of [
+    '[mcp_servers."unterminated]\n',
+    '[mcp_servers.valid]\ncommand = "/bin/false"\n[mcp_servers.]\n',
+    '[mcp_servers.trailing] extra\n',
+    'note = """unterminated\n[mcp_servers.hidden]\n',
+    '[mcp_servers.a\ncommand = "/bin/false"\n',
+  ]) {
+    writeFileSync(overrideConfigPath, malformed);
+    assertFailSoft(['config.toml'], malformed);
+  }
+
+  // 4. Unreadable / directory at config.toml path
+  unlinkSync(overrideConfigPath);
+  mkdirSync(overrideConfigPath);
+  assertFailSoft(['config.toml']);
+});
+
+test('C23 warm resume drops stale base MCP authorization', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-ambient-c23-'));
+  const savedEnv = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+    Object.assign(process.env, savedEnv);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env['CODEX_HOME'] = dir;
+  writeFileSync(
+    join(dir, 'config.toml'),
+    [
+      '[mcp_servers.ambient_also_stale]',
+      'command = "/ambient/stale"',
+      '[mcp_servers.always_ambient]',
+      'command = "/ambient/always"',
+      '',
+    ].join('\n'),
+  );
+
+  const staleOnly = { command: '/fixture/stale-only', args: [] };
+  const staleAmbient = { command: '/fixture/stale-ambient', args: [] };
+  const currentOnly = { command: '/fixture/current-only', args: ['--now'] };
+
+  const birth = buildThreadStartParams(
+    startArgs({
+      mcpServers: {
+        stale_only: staleOnly,
+        ambient_also_stale: staleAmbient,
+      },
+      codexConfig: {
+        model_reasoning_summary: 'detailed',
+      },
+    }),
+  );
+  birth['baseOnlySentinel'] = 'kept-top-level';
+  (birth['config'] as Record<string, unknown>)['baseOnlyConfigField'] = 'kept-config-field';
+
+  const resumed = buildThreadResumeParams(
+    'warm-c23',
+    deliverArgs({ mcpServers: { current_only: currentOnly } }),
+    birth,
+  );
+  const resumedConfig = resumed['config'] as Record<string, unknown>;
+  const resumedServers = resumedConfig['mcp_servers'] as Record<string, unknown>;
+
+  assert.equal(Object.hasOwn(resumedServers, 'stale_only'), false, 'stale base-only MCP server must be dropped');
+  assert.deepEqual(
+    resumedServers['ambient_also_stale'],
+    { enabled: false },
+    'ambient server authorized only at birth must revert to disabled on resume',
+  );
+  assert.deepEqual(resumedServers['always_ambient'], { enabled: false });
+  assert.deepEqual(resumedServers['current_only'], currentOnly);
+  assertMount(resumedServers['owenloop']);
+
+  assert.equal(resumed['baseOnlySentinel'], 'kept-top-level');
+  assert.equal(resumedConfig['baseOnlyConfigField'], 'kept-config-field');
+  assert.equal(resumedConfig['model_reasoning_summary'], 'detailed');
 });
 
 // ---------------------------------------------------------------------------
