@@ -109,12 +109,30 @@ remain refused, and ordinary command/file approvals still use their existing
 bridge.
 
 Start and resume, including reconstruction without local session state, install
-this policy on the worker-created reserved mount. Authored `mcpServers.owenloop`
-and `codexConfig.mcp_servers.owenloop` entries cannot replace or widen it.
-Command, copied argv, admitted environment, sandbox, thread approval policy,
-and unrelated configured servers are preserved. This does not edit operator
-settings or global configuration, select a different binary, or isolate all
-provider configuration layers described above.
+this policy on the worker-created reserved mount and recompute the full per-thread
+`config.mcp_servers` map from the current step permissions (warm resume does not
+retain birth-time MCP servers that the current step no longer authorizes).
+Authored `mcpServers.owenloop` and `codexConfig.mcp_servers.owenloop` entries
+cannot replace or widen the reserved mount, and command, copied argv, admitted
+environment, sandbox, and thread approval policy are preserved.
+
+Because Codex merges per-thread `config.mcp_servers` with the operator's user
+configuration rather than replacing it, the adapter reads only the resolved
+`$CODEX_HOME/config.toml` (defaulting to `~/.codex/config.toml` when
+`CODEX_HOME` is unset or empty) and emits `{ enabled: false }` per thread for
+every discovered user-level MCP server name not authorized by the current step.
+Precedence is `ambient disabled overlays < codexConfig.mcp_servers < mcpServers
+< worker-owned owenloop mount`, so step-authorized servers remain enabled when
+permitted by the active permission ceiling and the worker-owned `owenloop` mount
+always wins. Authentication (`auth.json` / OS keyring), `CODEX_HOME`, and all
+operator files remain untouched. Discovery is strictly read-only and fail-soft:
+a missing, empty, unreadable, or malformed `config.toml` adds no worker-start
+crash and discovers no ambient names — which means fail-soft fallback is not
+proof that unknown servers in an unreadable or malformed file were disabled.
+This boundary suppresses only discoverable user-level `config.toml` MCP entries
+and does not edit operator settings, select a different binary, or claim
+complete isolation of project, managed, provider, hook, or other configuration
+layers described above.
 
 `harness-codex.test.ts` checks exact default/subset policies and builder purity;
 `harness-contract-fixtures.test.ts` drives the real adapter through the separately
