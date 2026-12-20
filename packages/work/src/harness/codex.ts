@@ -42,7 +42,10 @@
  *    response would report a finished turn that had barely begun. Both recorded
  *    timings are visible in `test/fixtures/codex-app-server-session.jsonl`.
  *  - The owenloop MCP mount is `config.mcp_servers.<name>`, a PER-THREAD option
- *    that MERGES with `~/.codex/config.toml` rather than replacing it.
+ *    that MERGES with `~/.codex/config.toml` rather than replacing it. Because
+ *    Codex merges rather than replaces, `buildThreadStartParams` reads ambient
+ *    user-config server names and prepends `{ enabled: false }` overlays for
+ *    every server not authorized by the current step.
  *  - An MCP server child does NOT inherit this process's environment. codex hands
  *    it only `HOME, LOGNAME, PATH, SHELL, TMPDIR, USER, __CF_USER_TEXT_ENCODING`
  *    plus `mcp_servers.<name>.env`. See `mountEnv` — without it the owenloop
@@ -62,7 +65,9 @@
  * has forgotten rejects with `ResumeUnavailableError`; every other failure emits
  * `{kind:'exited'}` and rejects with the underlying error.
  */
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import {
   HarnessStreamDisconnectedError,
   HarnessTurnError,
@@ -406,6 +411,387 @@ function isPlainMap(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function setOwnProperty<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function isTomlHorizontalWs(code: number): boolean {
+  return code === 0x20 || code === 0x09;
+}
+
+function isTomlBareKeyChar(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x5f ||
+    code === 0x2d
+  );
+}
+
+function isTomlForbiddenControl(code: number): boolean {
+  return (code < 0x20 && code !== 0x09) || code === 0x7f;
+}
+
+function parseHexCodePoint(src: string, start: number, digits: number): string | undefined {
+  if (start + digits > src.length) return undefined;
+  let value = 0;
+  for (let idx = start; idx < start + digits; idx++) {
+    const c = src.charCodeAt(idx);
+    let digit: number;
+    if (c >= 0x30 && c <= 0x39) digit = c - 0x30;
+    else if (c >= 0x41 && c <= 0x46) digit = c - 0x41 + 10;
+    else if (c >= 0x61 && c <= 0x66) digit = c - 0x61 + 10;
+    else return undefined;
+    value = value * 16 + digit;
+  }
+  if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) return undefined;
+  return String.fromCodePoint(value);
+}
+
+function parseTomlBasicString(
+  src: string,
+  start: number,
+): { value: string; next: number } | undefined {
+  let i = start + 1;
+  let out = '';
+  while (i < src.length) {
+    const ch = src[i]!;
+    const code = src.charCodeAt(i);
+    if (ch === '"') return { value: out, next: i + 1 };
+    if (ch === '\n' || ch === '\r' || isTomlForbiddenControl(code)) return undefined;
+    if (ch === '\\') {
+      i++;
+      if (i >= src.length) return undefined;
+      const esc = src[i]!;
+      switch (esc) {
+        case 'b':
+          out += '\b';
+          i++;
+          break;
+        case 't':
+          out += '\t';
+          i++;
+          break;
+        case 'n':
+          out += '\n';
+          i++;
+          break;
+        case 'f':
+          out += '\f';
+          i++;
+          break;
+        case 'r':
+          out += '\r';
+          i++;
+          break;
+        case '"':
+          out += '"';
+          i++;
+          break;
+        case '\\':
+          out += '\\';
+          i++;
+          break;
+        case 'u': {
+          const decoded = parseHexCodePoint(src, i + 1, 4);
+          if (decoded === undefined) return undefined;
+          out += decoded;
+          i += 5;
+          break;
+        }
+        case 'U': {
+          const decoded = parseHexCodePoint(src, i + 1, 8);
+          if (decoded === undefined) return undefined;
+          out += decoded;
+          i += 9;
+          break;
+        }
+        default:
+          return undefined;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return undefined;
+}
+
+function parseTomlLiteralString(
+  src: string,
+  start: number,
+): { value: string; next: number } | undefined {
+  let i = start + 1;
+  while (i < src.length) {
+    const ch = src[i]!;
+    const code = src.charCodeAt(i);
+    if (ch === "'") return { value: src.slice(start + 1, i), next: i + 1 };
+    if (ch === '\n' || ch === '\r' || isTomlForbiddenControl(code)) return undefined;
+    i++;
+  }
+  return undefined;
+}
+
+function skipTomlMultilineBasicString(src: string, start: number): number | undefined {
+  let i = start + 3;
+  while (i < src.length) {
+    if (src[i] === '\\') {
+      i += 2;
+      if (i > src.length) return undefined;
+      continue;
+    }
+    if (src.startsWith('"""', i)) {
+      i += 3;
+      let extraQuotes = 0;
+      while (i < src.length && src[i] === '"' && extraQuotes < 2) {
+        i++;
+        extraQuotes++;
+      }
+      if (src[i] === '"') return undefined;
+      return i;
+    }
+    i++;
+  }
+  return undefined;
+}
+
+function skipTomlMultilineLiteralString(src: string, start: number): number | undefined {
+  let i = start + 3;
+  while (i < src.length) {
+    if (src.startsWith("'''", i)) {
+      i += 3;
+      let extraQuotes = 0;
+      while (i < src.length && src[i] === "'" && extraQuotes < 2) {
+        i++;
+        extraQuotes++;
+      }
+      if (src[i] === "'") return undefined;
+      return i;
+    }
+    i++;
+  }
+  return undefined;
+}
+
+function skipHorizontalWs(src: string, start: number): number {
+  let i = start;
+  while (i < src.length && isTomlHorizontalWs(src.charCodeAt(i))) i++;
+  return i;
+}
+
+function skipToLineEnd(src: string, start: number): number {
+  let i = start;
+  while (i < src.length && src[i] !== '\n') i++;
+  return i;
+}
+
+function parseTomlKeySegment(
+  src: string,
+  start: number,
+): { value: string; next: number } | undefined {
+  if (start >= src.length) return undefined;
+  const ch = src[start]!;
+  if (ch === '"') {
+    if (src.startsWith('"""', start)) return undefined;
+    return parseTomlBasicString(src, start);
+  }
+  if (ch === "'") {
+    if (src.startsWith("'''", start)) return undefined;
+    return parseTomlLiteralString(src, start);
+  }
+  let i = start;
+  while (i < src.length && isTomlBareKeyChar(src.charCodeAt(i))) i++;
+  if (i === start) return undefined;
+  return { value: src.slice(start, i), next: i };
+}
+
+function parseTomlDottedKey(
+  src: string,
+  start: number,
+): { segments: string[]; next: number } | undefined {
+  const segments: string[] = [];
+  let i = skipHorizontalWs(src, start);
+  for (;;) {
+    const seg = parseTomlKeySegment(src, i);
+    if (seg === undefined) return undefined;
+    segments.push(seg.value);
+    i = skipHorizontalWs(src, seg.next);
+    if (src[i] === '.') {
+      i = skipHorizontalWs(src, i + 1);
+      continue;
+    }
+    return { segments, next: i };
+  }
+}
+
+/**
+ * Extract deduplicated server names from `[mcp_servers.<name>]` table paths
+ * (and equivalent dotted/sub-table forms) without evaluating values or throwing.
+ * Malformed table/key syntax fails soft and returns an empty list.
+ */
+function scanAmbientMcpServerNames(source: string): string[] {
+  const src = source.startsWith('\uFEFF') ? source.slice(1) : source;
+  const discovered = new Set<string>();
+  let currentTable: string[] = [];
+  let i = 0;
+
+  while (i < src.length) {
+    i = skipHorizontalWs(src, i);
+    if (i >= src.length) break;
+
+    const ch = src[i]!;
+    if (ch === '\n') {
+      i++;
+      continue;
+    }
+    if (ch === '\r') {
+      if (src[i + 1] === '\n') i += 2;
+      else i++;
+      continue;
+    }
+    if (ch === '#') {
+      i = skipToLineEnd(src, i + 1);
+      continue;
+    }
+
+    if (ch === '[') {
+      const isArrayTable = src[i + 1] === '[';
+      const parsed = parseTomlDottedKey(src, i + (isArrayTable ? 2 : 1));
+      if (parsed === undefined || parsed.segments.length === 0) return [];
+      i = parsed.next;
+      if (isArrayTable) {
+        if (src[i] !== ']' || src[i + 1] !== ']') return [];
+        i += 2;
+      } else {
+        if (src[i] !== ']') return [];
+        i += 1;
+      }
+      i = skipHorizontalWs(src, i);
+      if (i < src.length && src[i] !== '\n' && src[i] !== '\r' && src[i] !== '#') {
+        return [];
+      }
+      if (src[i] === '#') i = skipToLineEnd(src, i + 1);
+      currentTable = parsed.segments;
+      if (
+        currentTable[0] === 'mcp_servers' &&
+        currentTable.length >= 2 &&
+        currentTable[1]!.length > 0
+      ) {
+        discovered.add(currentTable[1]!);
+      }
+      continue;
+    }
+
+    // Non-table statement: `<dotted-key> = <value>`.
+    const keyParsed = parseTomlDottedKey(src, i);
+    if (keyParsed === undefined) return [];
+    i = keyParsed.next;
+    if (src[i] !== '=') return [];
+    i++;
+
+    const fullPath = [...currentTable, ...keyParsed.segments];
+    if (fullPath[0] === 'mcp_servers' && fullPath.length >= 2 && fullPath[1]!.length > 0) {
+      discovered.add(fullPath[1]!);
+    }
+
+    // Skip value tokens (handling multiline strings, arrays, inline tables, and comments)
+    // until a top-level newline or EOF.
+    let arrayDepth = 0;
+    let braceDepth = 0;
+    while (i < src.length) {
+      const vch = src[i]!;
+      if (vch === '\n') {
+        i++;
+        if (arrayDepth === 0 && braceDepth === 0) break;
+        continue;
+      }
+      if (vch === '\r') {
+        if (src[i + 1] === '\n') i += 2;
+        else i++;
+        if (arrayDepth === 0 && braceDepth === 0) break;
+        continue;
+      }
+      if (vch === '#') {
+        i = skipToLineEnd(src, i + 1);
+        continue;
+      }
+      if (vch === '"') {
+        if (src.startsWith('"""', i)) {
+          const next = skipTomlMultilineBasicString(src, i);
+          if (next === undefined) return [];
+          i = next;
+        } else {
+          const parsedStr = parseTomlBasicString(src, i);
+          if (parsedStr === undefined) return [];
+          i = parsedStr.next;
+        }
+        continue;
+      }
+      if (vch === "'") {
+        if (src.startsWith("'''", i)) {
+          const next = skipTomlMultilineLiteralString(src, i);
+          if (next === undefined) return [];
+          i = next;
+        } else {
+          const parsedStr = parseTomlLiteralString(src, i);
+          if (parsedStr === undefined) return [];
+          i = parsedStr.next;
+        }
+        continue;
+      }
+      if (vch === '[') {
+        arrayDepth++;
+        i++;
+        continue;
+      }
+      if (vch === ']') {
+        if (arrayDepth === 0) return [];
+        arrayDepth--;
+        i++;
+        continue;
+      }
+      if (vch === '{') {
+        braceDepth++;
+        i++;
+        continue;
+      }
+      if (vch === '}') {
+        if (braceDepth === 0) return [];
+        braceDepth--;
+        i++;
+        continue;
+      }
+      i++;
+    }
+    if (arrayDepth !== 0 || braceDepth !== 0) return [];
+  }
+
+  return [...discovered];
+}
+
+/**
+ * Discover ambient user-level MCP server names from `$CODEX_HOME/config.toml`
+ * (or `~/.codex/config.toml`). Fail-soft and strictly read-only.
+ */
+function discoverAmbientMcpServerNames(): string[] {
+  const codexHome = process.env['CODEX_HOME'];
+  const configRoot =
+    typeof codexHome === 'string' && codexHome.length > 0 ? codexHome : join(homedir(), '.codex');
+  let raw: string;
+  try {
+    raw = readFileSync(join(configRoot, 'config.toml'), 'utf8');
+  } catch {
+    return [];
+  }
+  return scanAmbientMcpServerNames(raw);
+}
+
 /** One entry in `config.mcp_servers`. */
 export interface McpServerSpec {
   command: string;
@@ -604,17 +990,34 @@ export function buildThreadStartParams(
       `external mcpServers are denied under host permissionModeCeiling '${activeCeiling}'`,
     );
   }
-  const configuredServers = isPlainMap(extraConfig['mcp_servers']) ? extraConfig['mcp_servers'] : {};
-  const mcpServers: Record<string, unknown> = ceilingRestrictive
-    ? { [OWENLOOP_MCP_NAME]: owenloopMount(args.owenloopMcp) }
-    : {
-        ...configuredServers,
-        ...bagServers,
-        // The owenloop mount wins on a key clash, mirroring how the legacy
-        // frontmatter builder overwrites an author's own `owenloop` entry. Without
-        // it the agent has no `submit` tool and the order can never complete.
-        [OWENLOOP_MCP_NAME]: owenloopMount(args.owenloopMcp),
-      };
+  const configuredServers =
+    !ceilingRestrictive && isPlainMap(extraConfig['mcp_servers']) ? extraConfig['mcp_servers'] : {};
+  const authorizedServers = new Set<string>([OWENLOOP_MCP_NAME]);
+  if (!ceilingRestrictive) {
+    for (const name of Object.keys(configuredServers)) authorizedServers.add(name);
+    for (const name of Object.keys(bagServers)) authorizedServers.add(name);
+  }
+
+  // Merge precedence: ambient disabled overlays < codexConfig.mcp_servers <
+  // mcpServers < worker-owned owenloop mount.
+  const mcpServers: Record<string, unknown> = {};
+  for (const ambientName of discoverAmbientMcpServerNames()) {
+    if (!authorizedServers.has(ambientName)) {
+      setOwnProperty(mcpServers, ambientName, { enabled: false });
+    }
+  }
+  if (!ceilingRestrictive) {
+    for (const [name, spec] of Object.entries(configuredServers)) {
+      setOwnProperty(mcpServers, name, spec);
+    }
+    for (const [name, spec] of Object.entries(bagServers)) {
+      setOwnProperty(mcpServers, name, spec);
+    }
+  }
+  // The owenloop mount wins on a key clash, mirroring how the legacy
+  // frontmatter builder overwrites an author's own `owenloop` entry. Without
+  // it the agent has no `submit` tool and the order can never complete.
+  setOwnProperty(mcpServers, OWENLOOP_MCP_NAME, owenloopMount(args.owenloopMcp));
 
   const config: Record<string, unknown> = { ...extraConfig, mcp_servers: mcpServers };
   if (args.permissions.network === 'unrestricted' && sandbox === 'workspace-write') {
@@ -714,7 +1117,6 @@ export function buildThreadResumeParams(
 
   const baseConfig = base !== undefined && isPlainMap(base['config']) ? base['config'] : {};
   const argsConfig = isPlainMap(fromArgs['config']) ? fromArgs['config'] : {};
-  const baseServers = isPlainMap(baseConfig['mcp_servers']) ? baseConfig['mcp_servers'] : {};
   const argsServers = isPlainMap(argsConfig['mcp_servers']) ? argsConfig['mcp_servers'] : {};
 
   const params: Record<string, unknown> = {
@@ -724,9 +1126,10 @@ export function buildThreadResumeParams(
     config: {
       ...baseConfig,
       ...argsConfig,
-      // `argsServers` already carries the owenloop mount and is spread last, so
-      // the mount still wins over anything `base` held under the same name.
-      mcp_servers: { ...baseServers, ...argsServers },
+      // Current DeliverArgs is authoritative for the entire MCP map: never union
+      // birth-time `baseConfig.mcp_servers`, so a server authorized at thread
+      // start cannot survive once the current step removes that authorization.
+      mcp_servers: argsServers,
     },
   };
   return params;
