@@ -2762,13 +2762,22 @@ Other `--scope` usage errors also exit `1` with nothing sent: `--scope` with no
 value, `--scope` given more than once, or `--scope` on `capability list`. The
 list always returns every route, with each row's `scope`.
 
-**The hub must confirm the scope.** When you pass `--scope`, the CLI compares it
-with the `scope` the hub echoes back. If they differ, the command exits `1` and
-prints nothing on stdout. An absent echo counts as different, because it reads
-as `null`. This catches a hub that does not support scoped routes. Such a hub may
-have ignored the field and acted on the **org-wide** route instead: `bind` may
-have stored it, and `unbind` may have removed it. The error says which, and you
-can check the result with `owenloop capability list --hub <origin>`.
+**The hub confirms scope support.** Live hubs (`owenloop-service@dc01bb51`)
+enforce a strict request-field allowlist (`hasOnlyCapabilityRouteFields`) before
+any write, rejecting unknown fields with HTTP `400`, and confirm scoped writes
+differently per endpoint:
+
+- **`capability bind --scope`**: compares the requested scope against
+  `binding.scope` echoed by the hub. If they differ (including an absent echo,
+  which reads as `null`), the command exits `1` and prints nothing on stdout,
+  naming `owenloop capability list --hub <origin>` so you can inspect org-wide
+  state.
+- **`capability unbind --scope`**: `POST /api/remove_capability_route` does
+  **not** echo a `scope` field; instead it returns `remainingTier` (`"scoped"`,
+  `"org"`, or `"none"`). When `--scope` is passed, `remainingTier` must be
+  present and valid — an absent or invalid `remainingTier` exits `1` with
+  nothing on stdout. On success, stdout prints the requested `scope` alongside
+  `remainingTier`.
 
 ### `capability list`
 
@@ -2809,7 +2818,7 @@ works. Human progress lines (the two `capability unbind` warnings) go to stderr 
 | subcommand | stdout |
 |---|---|
 | `capability bind` | `{ "ok": true, "hub": "<origin>", "capability": "gpu", "crew": "ml-crew", "scope": null, "alreadyBound": false, "boundCrewCount": 2 }` |
-| `capability unbind` | `{ "ok": true, "hub": "<origin>", "capability": "gpu", "crewId": "crw_1", "scope": null, "removed": true, "remainingCrewIds": ["crw_2"] }` |
+| `capability unbind` | `{ "ok": true, "hub": "<origin>", "capability": "gpu", "crewId": "crw_1", "scope": null, "removed": true, "remainingTier": "org", "remainingCrewIds": ["crw_2"] }` |
 | `capability list` | `{ "ok": true, "hub": "<origin>", "routes": [ { "capability": "gpu", "crewId": "crw_1", "crewName": "ml-crew", "createdBy": "u_1", "createdAt": 1738000000000, "scope": "team-a" } ] }` |
 
 Every added field carries the **hub's own name**, verbatim — the same words its
@@ -2822,6 +2831,14 @@ needs a translation step.
   after the write. A dangling route routes nothing and is not counted.
 - `removed` (`capability unbind`) — did this call actually remove a pair? `false` is the
   tolerant "it was never bound" case, not an error.
+- `remainingTier` (`capability unbind`) — which routing tier still holds live
+  routes for this capability after the removal: `"scoped"` (live routes remain
+  in the requested scope), `"org"` (org-tier routes remain, including fallback
+  after removing the last scoped route), or `"none"` (no live routes remain in
+  any tier — the capability is parked). `null` appears only on an unscoped call
+  against a legacy hub that omits `remainingTier`; on a `--scope` call, an
+  absent `remainingTier` fails closed with exit `1`, and any invalid non-omitted
+  value fails closed on every `unbind`.
 - `remainingCrewIds` (`capability unbind`) — the **live** crews the capability still binds.
   `[]` means the capability is now **parked**: `jq '.remainingCrewIds | length == 0'`.
   It can be `[]` while a dangling row survives, because such a row routes nothing.
@@ -2834,19 +2851,20 @@ needs a translation step.
   your argv: if the hub normalized either, stdout tells the truth about what was
   stored.
 - `scope` (all three subcommands; on every `routes` row for `capability list`) —
-  the route's scope as the **hub** reports it. A string is a scoped route. `null`
-  is an org-wide route, and a hub that sends no `scope` field reads as `null`.
-  `bind` and `unbind` print the scope the hub echoed. With `--scope`, that is
-  always the value you passed, because a different echo exits `1` instead.
-  Any `scope` that is not a non-empty string or `null` is a malformed response
-  (exit `1`).
+  a non-empty string for a scoped route or `null` for an org-wide route. On
+  `capability bind` and `capability list`, this is the value the **hub** echoed
+  back (an absent field reads as `null`, and any non-string or empty string is a
+  malformed response, exit `1`; on `bind --scope`, a mismatched echo exits `1`).
+  On `capability unbind`, `remove_capability_route` does not echo `scope`, so
+  stdout prints the requested `--scope` value (or `null` when unscoped) after
+  confirming `remainingTier`.
 
 **Exit codes.**
 
 | code | meaning |
 |---|---|
 | `0` | the crew was added to the capability (or was already bound), the route was removed (or was already absent), or the routes were listed |
-| `1` | runtime or hub error — an unknown crew name (`capability bind` only; `capability unbind` answers a tolerant `removed: false` instead), a capability that fails the hub's name rules, a `403` for a non-admin, a malformed response, a network timeout, an invalid or misplaced `--scope` (nothing sent), or a hub that did not confirm the requested `--scope` |
+| `1` | runtime or hub error — an unknown crew name (`capability bind` only; `capability unbind` answers a tolerant `removed: false` instead), a capability that fails the hub's name rules, a `403` for a non-admin, a malformed response (including an invalid `remainingTier`), a network timeout, an invalid or misplaced `--scope` (nothing sent), a `bind --scope` whose hub echo differed, or an `unbind --scope` whose hub omitted `remainingTier` |
 | `2` | the hub couldn't be resolved (no `--hub` and not exactly one stored hub) |
 | `3` | the human credential is missing or irrecoverable — the error names the remedy `owenloop login --hub <origin>` |
 
