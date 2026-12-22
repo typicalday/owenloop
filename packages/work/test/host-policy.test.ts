@@ -276,7 +276,11 @@ test('host-policy: loader fails closed on every startup violation and applies st
       () => loadHostPolicy(multiBadPath, env),
       (err: unknown) => {
         assert.ok(err instanceof HostPolicyError);
-        assert.ok(err.violations.length >= 6, `expected >= 6 violations, got ${err.violations.length}`);
+        assert.ok(err.violations.length >= 7, `expected >= 7 violations, got ${err.violations.length}`);
+        assert.ok(
+          err.violations.some((v) => /allowCommandLane must be a boolean/.test(v)),
+          `expected allowCommandLane boolean violation in ${JSON.stringify(err.violations)}`,
+        );
         return true;
       },
     );
