@@ -114,7 +114,8 @@ test('host shift controls: reconfigure and drain ops, h/* discovery, execReserve
     assert.ok(discovered.includes(shiftStateDir));
     assert.equal(discovered.some((p) => p.includes('h-policy')), false);
 
-    // 2. runtime supervised invariants: parent baseStateDir, execReserve=0, serveCommands=false, skipOrgTrustSync, disableRosterCacheWrites
+    // 2. runtime supervised invariants: parent baseStateDir, execReserve=0, serveCommands=false,
+    //    projectRoot under allowedWorkdirRoots[0]/workflows, skipOrgTrustSync, disableRosterCacheWrites
     const inv = resolveHostSupervisedInvariants({
       snapshot,
       stateDir: shiftStateDir,
@@ -122,16 +123,66 @@ test('host shift controls: reconfigure and drain ops, h/* discovery, execReserve
       requestedExecReserve: 2,
       requestedAllowedWorkdirRoots: ['/some/other/root'],
       requestedServeCommands: true,
+      cwd: shiftStateDir,
     });
     assert.equal(inv.hostManaged, true);
     assert.equal(inv.siblingBaseStateDir, baseStateDir);
     assert.equal(inv.execReserve, 0);
     assert.equal(inv.serveCommands, false);
     assert.deepEqual(inv.allowedWorkdirRoots, [join(dir, 'work')]);
+    assert.equal(inv.projectRoot, join(dir, 'work', 'workflows'));
     assert.equal(inv.skipOrgTrustSync, true);
     assert.equal(inv.disableRosterCacheWrites, true);
 
-    // 3. spawn.ts propagates OWENLOOP_HOST_POLICY_SNAPSHOT to child workers
+    // 2b. When allowCommandLane === true, supervised invariants preserve requestedExecReserve,
+    //     requestedServeCommands, and projectRoot under allowedWorkdirRoots[0]/workflows
+    const invCmdEnabled = resolveHostSupervisedInvariants({
+      snapshot: {
+        ...snapshot,
+        policy: { ...snapshot.policy, allowCommandLane: true },
+      },
+      stateDir: shiftStateDir,
+      baseStateDir: shiftStateDir,
+      requestedExecReserve: 2,
+      requestedAllowedWorkdirRoots: ['/some/other/root'],
+      requestedServeCommands: true,
+      cwd: shiftStateDir,
+    });
+    assert.equal(invCmdEnabled.hostManaged, true);
+    assert.equal(invCmdEnabled.execReserve, 2);
+    assert.equal(invCmdEnabled.serveCommands, true);
+    assert.deepEqual(invCmdEnabled.allowedWorkdirRoots, [join(dir, 'work')]);
+    assert.equal(invCmdEnabled.projectRoot, join(dir, 'work', 'workflows'));
+
+    // 2c. Unmanaged shifts (and managed snapshots with empty roots) resolve projectRoot from cwd
+    const invUnmanaged = resolveHostSupervisedInvariants({
+      snapshot: undefined,
+      stateDir: userShiftDir,
+      baseStateDir,
+      requestedExecReserve: 1,
+      requestedAllowedWorkdirRoots: [join(dir, 'work')],
+      requestedServeCommands: true,
+      cwd: shiftStateDir,
+    });
+    assert.equal(invUnmanaged.hostManaged, false);
+    assert.equal(invUnmanaged.projectRoot, join(shiftStateDir, 'workflows'));
+
+    const invEmptyRoots = resolveHostSupervisedInvariants({
+      snapshot: {
+        ...snapshot,
+        policy: { ...snapshot.policy, allowedWorkdirRoots: [] },
+      },
+      stateDir: shiftStateDir,
+      baseStateDir: shiftStateDir,
+      requestedExecReserve: 1,
+      requestedAllowedWorkdirRoots: [],
+      requestedServeCommands: true,
+      cwd: shiftStateDir,
+    });
+    assert.equal(invEmptyRoots.hostManaged, true);
+    assert.equal(invEmptyRoots.projectRoot, join(shiftStateDir, 'workflows'));
+
+    // 3. spawn.ts propagates OWENLOOP_HOST_POLICY_SNAPSHOT and cwd = allowedWorkdirRoots[0] to child workers
     const plan = buildSpawnPlan(
       { workflow: 'wf', run: 'r1', kind: 'agent-run' },
       'http://127.0.0.1:1',
@@ -144,6 +195,7 @@ test('host shift controls: reconfigure and drain ops, h/* discovery, execReserve
       snapshotPath,
     );
     assert.equal(plan.options.env[HOST_POLICY_SNAPSHOT_ENV], snapshotPath);
+    assert.equal(plan.options.cwd, inv.allowedWorkdirRoots[0]);
 
     // 4. Live shift daemon over Unix socket: status omits `draining` when false,
     //    `reconfigure` atomically updates crews/caps/revision, `drain` sets `draining: true`
@@ -218,13 +270,16 @@ test('host shift controls: reconfigure and drain ops, h/* discovery, execReserve
     try {
       await listening;
 
-      // Initial status omits `draining` when false and carries initial applied_revision
+      // Initial status omits `draining` when false and carries initial applied_revision,
+      // max_concurrent_agents, and exec_reserve from createShiftLoop.
       const st0 = (await requestShift(socketPath, { op: 'status' }, { timeoutMs: 2_000 })) as ShiftStatus;
       assert.equal(Object.prototype.hasOwnProperty.call(st0, 'draining'), false);
       assert.equal(st0.applied_revision, 1);
       assert.deepEqual(st0.serve_crews, ['crew-a']);
       assert.equal(st0.cap, 4);
       assert.equal(st0.agent_ceiling, 2);
+      assert.equal(st0.max_concurrent_agents, 2);
+      assert.equal(st0.exec_reserve, 0);
 
       // Direct crew mutation ops are rejected on host-managed shifts; crew scope is controlled via reconfigure.
       for (const req of [
@@ -256,6 +311,8 @@ test('host shift controls: reconfigure and drain ops, h/* discovery, execReserve
       assert.deepEqual(st1.serve_crews, ['crew-a', 'crew-b']);
       assert.equal(st1.cap, 6);
       assert.equal(st1.agent_ceiling, 3);
+      assert.equal(st1.max_concurrent_agents, 3);
+      assert.equal(st1.exec_reserve, 0);
       assert.equal(Object.prototype.hasOwnProperty.call(st1, 'draining'), false);
 
       // Drain flips draining: true, updates applied_revision when provided, and suppresses new claims
@@ -393,6 +450,96 @@ test('host-managed shift scope ceilings fail closed at startup and reject live w
         { timeoutMs: 2_000 },
       )) as ShiftStatus;
       assert.deepEqual(narrowed.serve_scopes, ['repo-a']);
+    } finally {
+      daemon.stop('end');
+      await daemonPromise;
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('host shift controls: live ShiftDaemon status reports max_concurrent_agents and exec_reserve under non-zero execReserve', async () => {
+  const dir = shortTempDir('ol-hsc-r-');
+  try {
+    const stateDir = join(dir, 'h', 'cc22dd');
+    mkdirSync(stateDir, { recursive: true });
+    const socketPath = join(stateDir, 'shift.sock');
+    const fakeHub = makeFakeHub();
+    const loop = createShiftLoop({
+      hub: fakeHub.hub,
+      spawner: () => ({ pid: 99999 }),
+      sleep: (ms, signal) =>
+        new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, ms);
+          signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            },
+            { once: true },
+          );
+        }),
+      now: () => 1_000,
+      out: () => {},
+      err: () => {},
+      cacheDir: join(dir, 'cache'),
+      stateDir,
+      cap: 4,
+      maxConcurrentAgents: 4,
+      execReserve: 1,
+      serveCrews: ['crew-a'],
+      name: 'cmd-enabled-shift',
+      pollIntervalMs: 60_000,
+      presenceIntervalMs: 60_000,
+      initialRevision: 1,
+    });
+    let listening!: () => void;
+    const ready = new Promise<void>((r) => { listening = r; });
+    const daemon = createShiftDaemon({
+      socketPath,
+      stateDir,
+      loop,
+      hub: fakeHub.hub,
+      now: () => 1_000,
+      startedAt: 1_000,
+      hostManaged: true,
+      err: () => {},
+      onListening: () => listening(),
+    });
+    const daemonPromise = daemon.run();
+    try {
+      await ready;
+
+      const st0 = (await requestShift(socketPath, { op: 'status' }, { timeoutMs: 2_000 })) as ShiftStatus;
+      assert.equal(st0.cap, 4);
+      assert.equal(st0.agent_ceiling, 3);
+      assert.equal(st0.max_concurrent_agents, 4);
+      assert.equal(st0.exec_reserve, 1);
+
+      const st1 = (await requestShift(
+        socketPath,
+        { op: 'reconfigure', revision: 2, crews: ['crew-a'], dispatchCap: 4, maxConcurrentAgents: 2 },
+        { timeoutMs: 2_000 },
+      )) as ShiftStatus;
+      assert.equal(st1.cap, 4);
+      assert.equal(st1.agent_ceiling, 2);
+      assert.equal(st1.max_concurrent_agents, 2);
+      assert.equal(st1.exec_reserve, 1);
+
+      // Clamping: when dispatchCap drops to 1, effective exec_reserve becomes 0 and agent_ceiling becomes 1.
+      const st2 = (await requestShift(
+        socketPath,
+        { op: 'reconfigure', revision: 3, crews: ['crew-a'], dispatchCap: 1, maxConcurrentAgents: 2 },
+        { timeoutMs: 2_000 },
+      )) as ShiftStatus;
+      assert.equal(st2.cap, 1);
+      assert.equal(st2.agent_ceiling, 1);
+      assert.equal(st2.max_concurrent_agents, 2);
+      assert.equal(st2.exec_reserve, 0);
     } finally {
       daemon.stop('end');
       await daemonPromise;

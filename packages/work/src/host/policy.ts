@@ -99,7 +99,7 @@ export interface HostPolicy {
   readonly remoteControl: true;
   readonly defPolicy: 'enforce';
   readonly artifactPolicy: 'enforce';
-  readonly allowCommandLane: false;
+  readonly allowCommandLane: boolean;
   readonly permissionModeCeiling: NeutralPermissionMode;
   readonly allowedWorkdirRoots: readonly string[];
   readonly allowedCrews: readonly string[];
@@ -121,7 +121,7 @@ export interface HostPolicyTemplate {
   remoteControl: boolean;
   defPolicy: 'enforce';
   artifactPolicy: 'enforce';
-  allowCommandLane: false;
+  allowCommandLane: boolean;
   permissionModeCeiling: NeutralPermissionMode;
   allowedWorkdirRoots: string[];
   allowedCrews: string[];
@@ -523,10 +523,15 @@ export function loadHostPolicy(
     violations.push(`artifactPolicy must be 'enforce' (got ${JSON.stringify(rawArtifactPolicy)})`);
   }
 
-  // allowCommandLane: default false, any other value fails
+  // allowCommandLane: default false; opt-in local-only boolean (never remotely toggleable)
   const rawAllowCommandLane = parsed['allowCommandLane'];
-  if (rawAllowCommandLane !== undefined && rawAllowCommandLane !== false) {
-    violations.push('allowCommandLane must be false (command lane cannot be enabled on a managed host)');
+  let allowCommandLane = false;
+  if (rawAllowCommandLane !== undefined) {
+    if (typeof rawAllowCommandLane !== 'boolean') {
+      violations.push('allowCommandLane must be a boolean');
+    } else {
+      allowCommandLane = rawAllowCommandLane;
+    }
   }
 
   // permissionModeCeiling: default 'auto-safe'
@@ -875,7 +880,7 @@ export function loadHostPolicy(
     remoteControl: true,
     defPolicy: 'enforce',
     artifactPolicy: 'enforce',
-    allowCommandLane: false,
+    allowCommandLane,
     permissionModeCeiling,
     allowedWorkdirRoots,
     allowedCrews,

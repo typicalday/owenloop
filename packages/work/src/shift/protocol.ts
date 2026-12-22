@@ -423,6 +423,10 @@ export interface ShiftStatus {
   free: number;
   running: number;
   agent_ceiling: number;
+  /** Configured max concurrent agent cap before execReserve adjustment, when supplied by the runtime. */
+  max_concurrent_agents?: number;
+  /** Effective command-lane slot reserve deducted from cap when computing agent_ceiling. */
+  exec_reserve?: number;
   attended_at: number | null;
   started_at: number;
   /**

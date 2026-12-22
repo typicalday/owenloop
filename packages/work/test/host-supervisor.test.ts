@@ -760,7 +760,7 @@ test('host-e2e: supervisor restart applies revoked digest and tightened policy a
     chmodSync(policyPath, 0o600);
 
     const sup3 = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
-    await waitFor(
+    const stAfterRootsRespawn = await waitFor(
       async () => {
         try {
           const st = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 1_000 })) as ShiftStatus;
@@ -773,12 +773,73 @@ test('host-e2e: supervisor restart applies revoked digest and tightened policy a
       'child shift respawned after allowedWorkdirRoots boot-invariant drift',
     );
     const snapAfterRespawn = JSON.parse(readFileSync(snapPath, 'utf8')) as {
-      policy: { allowedWorkdirRoots: string[] };
+      policy: { allowedWorkdirRoots: string[]; allowCommandLane: boolean };
     };
     assert.deepEqual(snapAfterRespawn.policy.allowedWorkdirRoots, [subWorkRoot]);
+    assert.equal(snapAfterRespawn.policy.allowCommandLane, false);
 
     sup3.child.kill('SIGTERM');
     assert.equal((await sup3.done).code, 0, sup3.stderr());
+
+    // 6. Toggle allowCommandLane: true locally with equal 4/4 caps (default execReserve=1 -> agent_ceiling=3)
+    //    and restart supervisor at SAME revision 1 -> publishes allowCommandLane: true in Hub envelope,
+    //    updates sealed snapshot, respawns child shift reporting max_concurrent_agents=4 & exec_reserve=1,
+    //    and converges idempotently across multiple fallback reconcile ticks without reconfigure churn.
+    const envelopesBeforeCmdToggle = hub.envelopes.length;
+    rawPolicy['allowCommandLane'] = true;
+    rawPolicy['maxConcurrentAgents'] = 4;
+    rawPolicy['dispatchCap'] = 4;
+    writeFileSync(policyPath, `${JSON.stringify(rawPolicy, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(policyPath, 0o600);
+
+    const sup4 = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin], {
+      OWENLOOP_HOST_FALLBACK_MS: '120',
+    });
+    const stAfterCmdToggle = await waitFor(
+      async () => {
+        try {
+          const st = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 1_000 })) as ShiftStatus;
+          return st.shift_id !== stAfterRootsRespawn.shift_id && st.cycles_completed >= 1 ? st : undefined;
+        } catch {
+          return undefined;
+        }
+      },
+      15_000,
+      'child shift respawned after allowCommandLane boot-invariant toggle',
+    );
+    assert.ok(hub.envelopes.length > envelopesBeforeCmdToggle, 'expected Hub envelope repost after restart');
+    assert.equal(hub.envelopes.at(-1)?.policy.allowCommandLane, true);
+    const snapAfterCmdToggle = JSON.parse(readFileSync(snapPath, 'utf8')) as {
+      policy: { allowCommandLane: boolean };
+    };
+    assert.equal(snapAfterCmdToggle.policy.allowCommandLane, true);
+    assert.equal(stAfterCmdToggle.cap, 4);
+    assert.equal(stAfterCmdToggle.agent_ceiling, 3);
+    assert.equal(stAfterCmdToggle.max_concurrent_agents, 4);
+    assert.equal(stAfterCmdToggle.exec_reserve, 1);
+
+    // Wait for >= 3 fallback reconcile cycles after convergence and verify the snapshot file
+    // is never rewritten (same inode) and child shift presence_ping does not churn from spurious reconfigure.
+    const snapInoBefore = lstatSync(snapPath).ino;
+    const reportsBefore = hub.reports.length;
+    const presenceBefore = hub.requests.filter((r) => r.url === '/api/presence_ping').length;
+    await waitFor(
+      () => (hub.reports.length >= reportsBefore + 3 ? hub.reports.length : undefined),
+      5_000,
+      'three fallback reconcile cycles after allowCommandLane convergence',
+    );
+    assert.equal(lstatSync(snapPath).ino, snapInoBefore, 'converged shift must not rewrite snapshot on fallback ticks');
+    const presenceAfter = hub.requests.filter((r) => r.url === '/api/presence_ping').length;
+    assert.equal(
+      presenceAfter,
+      presenceBefore,
+      'converged shift must not receive spurious reconfigure wakeups resetting presence_ping',
+    );
+    const stAfterConvergence = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 1_000 })) as ShiftStatus;
+    assert.equal(stAfterConvergence.shift_id, stAfterCmdToggle.shift_id);
+
+    sup4.child.kill('SIGTERM');
+    assert.equal((await sup4.done).code, 0, sup4.stderr());
 
     // Stop the surviving managed child shift explicitly and confirm its socket closes.
     await stopAllManagedChildShifts(stateBase);

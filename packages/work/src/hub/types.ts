@@ -817,7 +817,7 @@ export interface HostEnvelopePolicy {
   installedHarnesses: string[];
   maxConcurrentAgents?: number;
   dispatchCap?: number;
-  allowCommandLane: false;
+  allowCommandLane: boolean;
   defPolicy: 'enforce';
   artifactPolicy: 'enforce';
   permissionModeCeiling: HostPermissionModeCeiling;

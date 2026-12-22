@@ -23,6 +23,7 @@ import {
   clearHostPolicySnapshotCache,
   hostPolicySnapshotPath,
   readHostPolicySnapshot,
+  shiftBootInvariantsChanged,
   writeHostPolicySnapshot,
 } from '../src/host/snapshot.ts';
 import {
@@ -103,11 +104,23 @@ test('host-policy: loader fails closed on every startup violation and applies st
 
     // Envelope never leaks workdir root paths or raw signer key material
     const envelope = hostEnvelopePolicy(minimal, ['harness-a']);
+    assert.equal(envelope.allowCommandLane, false);
     assert.equal(envelope.allowedWorkdirRootsConfigured, true);
     assert.equal('allowedWorkdirRoots' in (envelope as unknown as Record<string, unknown>), false);
     assert.equal('allowedSignersText' in (envelope as unknown as Record<string, unknown>), false);
     assert.deepEqual(envelope.installedHarnesses, ['harness-a']);
     assert.deepEqual(envelope.pinnedDefDigests, [DIGEST_A]);
+
+    // Explicit allowCommandLane: false and opt-in local allowCommandLane: true
+    const cmdFalsePath = writePolicy('cmd-false.json', { ...validBase(), allowCommandLane: false });
+    const cmdFalse = loadHostPolicy(cmdFalsePath, env);
+    assert.equal(cmdFalse.allowCommandLane, false);
+    assert.equal(hostEnvelopePolicy(cmdFalse, ['harness-a']).allowCommandLane, false);
+
+    const cmdTruePath = writePolicy('cmd-true.json', { ...validBase(), allowCommandLane: true });
+    const cmdTrue = loadHostPolicy(cmdTruePath, env);
+    assert.equal(cmdTrue.allowCommandLane, true);
+    assert.equal(hostEnvelopePolicy(cmdTrue, ['harness-a']).allowCommandLane, true);
 
     // Signers resolution with keyIds filter
     const filteredPolicyPath = writePolicy('filtered.json', {
@@ -154,9 +167,19 @@ test('host-policy: loader fails closed on every startup violation and applies st
         expectMatch: /artifactPolicy must be 'enforce'/,
       },
       {
-        name: 'allowCommandLane true',
-        path: writePolicy('cmd-true.json', { ...validBase(), allowCommandLane: true }),
-        expectMatch: /allowCommandLane must be false/,
+        name: 'allowCommandLane string',
+        path: writePolicy('cmd-string.json', { ...validBase(), allowCommandLane: 'true' }),
+        expectMatch: /allowCommandLane must be a boolean/,
+      },
+      {
+        name: 'allowCommandLane number',
+        path: writePolicy('cmd-num.json', { ...validBase(), allowCommandLane: 1 }),
+        expectMatch: /allowCommandLane must be a boolean/,
+      },
+      {
+        name: 'allowCommandLane null',
+        path: writePolicy('cmd-null.json', { ...validBase(), allowCommandLane: null }),
+        expectMatch: /allowCommandLane must be a boolean/,
       },
       {
         name: 'empty allowedWorkdirRoots',
@@ -245,7 +268,7 @@ test('host-policy: loader fails closed on every startup violation and applies st
       remoteControl: false,
       defPolicy: 'warn',
       artifactPolicy: 'warn',
-      allowCommandLane: true,
+      allowCommandLane: 'yes',
       allowedWorkdirRoots: [],
       allowedCrews: [],
     });
@@ -253,7 +276,11 @@ test('host-policy: loader fails closed on every startup violation and applies st
       () => loadHostPolicy(multiBadPath, env),
       (err: unknown) => {
         assert.ok(err instanceof HostPolicyError);
-        assert.ok(err.violations.length >= 6, `expected >= 6 violations, got ${err.violations.length}`);
+        assert.ok(err.violations.length >= 7, `expected >= 7 violations, got ${err.violations.length}`);
+        assert.ok(
+          err.violations.some((v) => /allowCommandLane must be a boolean/.test(v)),
+          `expected allowCommandLane boolean violation in ${JSON.stringify(err.violations)}`,
+        );
         return true;
       },
     );
@@ -450,8 +477,61 @@ test('host-snapshot: round-trip, 0600 permissions, disjoint h-policy dir, and fa
     assert.ok(loaded);
     assert.equal(loaded.shiftId, 'shift-prod-1');
     assert.equal(loaded.revision, 3);
+    assert.equal(loaded.policy.allowCommandLane, false);
     assert.deepEqual(loaded.approvedSignerKeyIds, [signer.keyId]);
     assert.equal(Object.isFrozen(loaded), true);
+
+    // Snapshot round-trip with allowCommandLane: true and shiftBootInvariantsChanged
+    const cmdPolicyPath = join(dir, 'host-policy-cmd.json');
+    writeFileSync(
+      cmdPolicyPath,
+      JSON.stringify({
+        remoteControl: true,
+        defPolicy: 'enforce',
+        allowCommandLane: true,
+        allowedWorkdirRoots: [join(dir, 'work')],
+        allowedCrews: ['crew-alpha'],
+        allowedHarnesses: { 'harness-one': { models: '*', maxEffort: 'high' } },
+        approvedSigners: { allowedSignersPath: signersPath },
+        pinnedDigests: { [DIGEST_A]: { steps: ['builder'] } },
+      }),
+      { mode: 0o600 },
+    );
+    const cmdPolicy = loadHostPolicy(cmdPolicyPath, { OWENLOOP_CONFIG_DIR: dir });
+    const cmdSnapshot = buildHostPolicySnapshot({
+      shiftId: 'shift-prod-1',
+      revision: 3,
+      policy: cmdPolicy,
+      rosterOverrides: { build: [{ harness: 'harness-one', model: 'm1', effort: 'medium' }] },
+    });
+    assert.equal(shiftBootInvariantsChanged(snapshot, snapshot), false);
+    assert.equal(shiftBootInvariantsChanged(cmdSnapshot, cmdSnapshot), false);
+    assert.equal(shiftBootInvariantsChanged(snapshot, cmdSnapshot), true);
+    assert.equal(shiftBootInvariantsChanged(cmdSnapshot, snapshot), true);
+
+    const cmdWrittenPath = writeHostPolicySnapshot(baseStateDir, cmdSnapshot);
+    const loadedCmd = readHostPolicySnapshot({ [HOST_POLICY_SNAPSHOT_ENV]: cmdWrittenPath });
+    assert.ok(loadedCmd);
+    assert.equal(loadedCmd.policy.allowCommandLane, true);
+
+    // Missing or non-boolean allowCommandLane in snapshot fails closed
+    for (const badAllow of [undefined, 'true', 1]) {
+      const badPolicy: Record<string, unknown> = { ...snapshot.policy };
+      if (badAllow === undefined) {
+        delete badPolicy['allowCommandLane'];
+      } else {
+        badPolicy['allowCommandLane'] = badAllow;
+      }
+      writeFileSync(writtenPath, JSON.stringify({ ...snapshot, policy: badPolicy }), { mode: 0o600 });
+      clearHostPolicySnapshotCache();
+      assert.throws(
+        () => readHostPolicySnapshot({ [HOST_POLICY_SNAPSHOT_ENV]: writtenPath }),
+        HostPolicySnapshotError,
+      );
+    }
+
+    // Restore valid snapshot before subsequent mode/corrupt/delete checks
+    writeHostPolicySnapshot(baseStateDir, snapshot);
 
     // Wrong file mode fails closed
     chmodSync(writtenPath, 0o644);

@@ -52,7 +52,7 @@ export const HOST_POLICY_SNAPSHOT_VERSION = 1;
 export interface HostPolicySnapshotPolicy {
   readonly defPolicy: 'enforce';
   readonly artifactPolicy: 'enforce';
-  readonly allowCommandLane: false;
+  readonly allowCommandLane: boolean;
   readonly permissionModeCeiling: NeutralPermissionMode;
   readonly allowedWorkdirRoots: readonly string[];
   readonly allowedCrews?: readonly string[];
@@ -123,6 +123,7 @@ export function shiftBootInvariantsChanged(
   prev: ManagedShiftPolicySnapshot,
   next: ManagedShiftPolicySnapshot,
 ): boolean {
+  if (prev.policy.allowCommandLane !== next.policy.allowCommandLane) return true;
   if (prev.policy.allowHubAutoFetch !== next.policy.allowHubAutoFetch) return true;
   if ((prev.allowedSignersText ?? '') !== (next.allowedSignersText ?? '')) return true;
   if (canonicalSerialize(prev.approvedSignerKeyIds) !== canonicalSerialize(next.approvedSignerKeyIds)) {
@@ -358,7 +359,7 @@ function validateSnapshotObject(parsed: unknown, path: string): ManagedShiftPoli
   if (rawPolicy['artifactPolicy'] !== 'enforce') {
     throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid artifactPolicy`);
   }
-  if (rawPolicy['allowCommandLane'] !== false) {
+  if (typeof rawPolicy['allowCommandLane'] !== 'boolean') {
     throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid allowCommandLane`);
   }
   const ceiling = rawPolicy['permissionModeCeiling'];

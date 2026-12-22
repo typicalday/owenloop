@@ -566,6 +566,20 @@ test('hub client: api/host envelope desired_shifts and report_state wire shapes'
     },
   });
 
+  // POST /api/host/envelope with allowCommandLane: true
+  const cmdTrueCaptured: Captured[] = [];
+  const cmdTrueEnv = {
+    ...envelopeReq,
+    policy: {
+      ...envelopeReq.policy,
+      allowCommandLane: true,
+    },
+  };
+  const cEnvCmdTrue = client(fakeFetch(cmdTrueCaptured, { body: { ok: true, hostId: 'host_1' } }));
+  const cmdTrueRes = await cEnvCmdTrue.postHostEnvelope!(cmdTrueEnv);
+  assert.equal(cmdTrueRes.ok, true);
+  assert.equal((cmdTrueCaptured[0]!.body as { policy: { allowCommandLane: boolean } }).policy.allowCommandLane, true);
+
   // GET /api/host/desired_shifts
   const desiredPayload = {
     ok: true,

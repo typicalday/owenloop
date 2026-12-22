@@ -865,6 +865,32 @@ test('buildSpawnPlan carries the operator work roots in the child spawn ENV', ()
   assert.deepEqual(buildSpawnPlan(spec, ...base, []), without);
 });
 
+test('buildSpawnPlan sets options.cwd to allowedWorkdirRoots[0] strictly for managed shifts', () => {
+  const specExec = { workflow: 'wf1', run: 'run_1', step: 's', kind: 'exec' as const };
+  const specAgent = { workflow: 'wf1', run: 'run_2', step: 's', kind: 'agent-run' as const };
+  const base = ['https://hub', 'acct', '/bin/owenloop', '/usr/bin/node', 'shf_1', undefined] as const;
+  const roots = ['/Users/me/code', '/srv/work'];
+  const snapshotPath = '/var/state/h-policy/abcdef.json';
+
+  // Managed shift with non-empty snapshot path and roots sets options.cwd = roots[0]
+  const managedExec = buildSpawnPlan(specExec, ...base, roots, snapshotPath);
+  assert.equal(managedExec.options.cwd, '/Users/me/code');
+  const managedAgent = buildSpawnPlan(specAgent, ...base, roots, snapshotPath);
+  assert.equal(managedAgent.options.cwd, '/Users/me/code');
+
+  // Unmanaged shift (omitted, empty, or whitespace-only snapshot path) omits options.cwd even when roots are provided
+  for (const unmanagedSnap of [undefined, '', '   ']) {
+    const unmanaged = buildSpawnPlan(specExec, ...base, roots, unmanagedSnap);
+    assert.equal('cwd' in unmanaged.options, false);
+  }
+
+  // Managed snapshot with omitted or empty roots also omits options.cwd
+  const managedNoRoots = buildSpawnPlan(specExec, ...base, undefined, snapshotPath);
+  assert.equal('cwd' in managedNoRoots.options, false);
+  const managedEmptyRoots = buildSpawnPlan(specExec, ...base, [], snapshotPath);
+  assert.equal('cwd' in managedEmptyRoots.options, false);
+});
+
 // ── the JSON Lines sink ────────────────────────────────────────────────────
 
 test('the sink writes one parseable JSON Lines record per event, in order', () => {

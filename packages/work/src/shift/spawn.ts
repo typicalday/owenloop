@@ -233,7 +233,7 @@ export type WorkerStdio = ['ignore', 'ignore', 'ignore'] | ['ignore', number, nu
 export interface SpawnPlan {
   command: string;
   args: string[];
-  options: { detached: true; stdio: WorkerStdio; env: NodeJS.ProcessEnv };
+  options: { detached: true; stdio: WorkerStdio; env: NodeJS.ProcessEnv; cwd?: string };
   /**
    * Absolute path this worker's stdout and stderr should be appended to, when a
    * log directory is configured. A PATH, never a descriptor: `buildSpawnPlan`
@@ -308,9 +308,14 @@ export function buildSpawnPlan(
   if (allowedWorkdirRoots !== undefined && allowedWorkdirRoots.length > 0) {
     env['OWENLOOP_ALLOWED_WORKDIR_ROOTS'] = allowedWorkdirRoots.join(':');
   }
-  if (hostPolicySnapshotPath !== undefined && hostPolicySnapshotPath.trim() !== '') {
+  const hasManagedSnapshot = hostPolicySnapshotPath !== undefined && hostPolicySnapshotPath.trim() !== '';
+  if (hasManagedSnapshot) {
     env[HOST_POLICY_SNAPSHOT_ENV] = hostPolicySnapshotPath;
   }
+  const managedCwd =
+    hasManagedSnapshot && allowedWorkdirRoots !== undefined && allowedWorkdirRoots.length > 0
+      ? allowedWorkdirRoots[0]
+      : undefined;
   return {
     command: execPath,
     args: [
@@ -326,6 +331,7 @@ export function buildSpawnPlan(
       detached: true,
       stdio: ['ignore', 'ignore', 'ignore'],
       env,
+      ...(managedCwd !== undefined ? { cwd: managedCwd } : {}),
     },
     ...(logDir !== undefined && logDir !== '' ? { logFile: runLogFile(logDir, spec.run) } : {}),
   };
