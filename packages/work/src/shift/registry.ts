@@ -22,6 +22,7 @@ export interface DiscoveredShift {
   stateDir: string;
   socketPath: string;
   status: ShiftStatus;
+  hostManaged?: boolean;
 }
 
 export type ResolvedShiftTarget =
@@ -59,26 +60,34 @@ export function shellQuoteShiftArg(value: string): string {
     : `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-function candidateStateDirs(baseStateDir: string, includeHostManaged = false): string[] {
-  const dirs: string[] = [];
+interface CandidateStateDir {
+  stateDir: string;
+  hostManaged: boolean;
+}
+
+function candidateStateDirs(baseStateDir: string, includeHostManaged = false): CandidateStateDir[] {
+  const dirs: CandidateStateDir[] = [];
   const seen = new Set<string>();
-  const add = (dir: string): void => {
+  const add = (dir: string, hostManaged: boolean): void => {
     const abs = resolve(dir);
     const key = canonicalDir(abs);
     if (seen.has(key)) return;
     seen.add(key);
-    dirs.push(abs);
+    dirs.push({ stateDir: abs, hostManaged });
   };
 
   const base = resolve(baseStateDir);
   if (existsSync(shiftSocketPath(base)) && isSocketFile(shiftSocketPath(base))) {
-    add(base);
+    add(base, false);
   }
 
-  const roots = includeHostManaged
-    ? [managedShiftsRoot(base), hostManagedShiftsRoot(base)]
-    : [managedShiftsRoot(base)];
-  for (const shiftsRoot of roots) {
+  const roots: Array<{ root: string; hostManaged: boolean }> = includeHostManaged
+    ? [
+        { root: managedShiftsRoot(base), hostManaged: false },
+        { root: hostManagedShiftsRoot(base), hostManaged: true },
+      ]
+    : [{ root: managedShiftsRoot(base), hostManaged: false }];
+  for (const { root: shiftsRoot, hostManaged } of roots) {
     let entries: string[];
     try {
       entries = readdirSync(shiftsRoot).sort();
@@ -89,7 +98,7 @@ function candidateStateDirs(baseStateDir: string, includeHostManaged = false): s
       if (entry.startsWith('.')) continue;
       const dir = join(shiftsRoot, entry);
       const sock = shiftSocketPath(dir);
-      if (existsSync(sock) && isSocketFile(sock)) add(dir);
+      if (existsSync(sock) && isSocketFile(sock)) add(dir, hostManaged);
     }
   }
   return dirs;
@@ -107,12 +116,12 @@ export async function discoverActiveShifts(
   const timeoutMs = options.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
   const dirs = candidateStateDirs(baseStateDir, options.includeHostManaged === true);
   const probed = await Promise.all(
-    dirs.map(async (stateDir): Promise<DiscoveredShift | undefined> => {
+    dirs.map(async ({ stateDir, hostManaged }): Promise<DiscoveredShift | undefined> => {
       const socketPath = shiftSocketPath(stateDir);
       try {
         const response = await requestShift(socketPath, { op: 'status' }, { timeoutMs });
         if (!isShiftStatus(response)) return undefined;
-        return { stateDir, socketPath, status: response };
+        return { stateDir, socketPath, status: response, hostManaged };
       } catch {
         return undefined;
       }
@@ -133,6 +142,7 @@ function formatShiftCrews(status: ShiftStatus): string {
 
 export function formatShiftChoiceLine(shift: DiscoveredShift): string {
   const parts: string[] = [];
+  if (shift.hostManaged === true) parts.push('host-managed');
   if (shift.status.shift_id !== undefined) parts.push(`id: ${shift.status.shift_id}`);
   parts.push(`crews: ${formatShiftCrews(shift.status)}`);
   if (shift.status.serve_scopes !== undefined && shift.status.serve_scopes.length > 0) {
@@ -201,7 +211,13 @@ export function matchShiftSelector(shifts: readonly DiscoveredShift[], rawSelect
  */
 export async function resolveShiftTarget(
   baseStateDir: string,
-  options: { directStateDir?: string; selector?: string; command: string; timeoutMs?: number },
+  options: {
+    directStateDir?: string;
+    selector?: string;
+    command: string;
+    timeoutMs?: number;
+    includeHostManaged?: boolean;
+  },
 ): Promise<ResolvedShiftTarget> {
   if (options.directStateDir !== undefined && options.selector === undefined) {
     return { kind: 'direct', socketPath: shiftSocketPath(resolve(options.directStateDir)) };
@@ -213,12 +229,15 @@ export async function resolveShiftTarget(
         const socketPath = shiftSocketPath(stateDir);
         try {
           const response = await requestShift(socketPath, { op: 'status' }, { timeoutMs: options.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS });
-          return isShiftStatus(response) ? [{ stateDir, socketPath, status: response }] : [];
+          return isShiftStatus(response) ? [{ stateDir, socketPath, status: response, hostManaged: false }] : [];
         } catch {
           return [];
         }
       })()
-    : await discoverActiveShifts(baseStateDir, { timeoutMs: options.timeoutMs });
+    : await discoverActiveShifts(baseStateDir, {
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options.includeHostManaged !== undefined ? { includeHostManaged: options.includeHostManaged } : {}),
+      });
 
   if (options.selector !== undefined) {
     if (active.length === 0) {

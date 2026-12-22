@@ -330,7 +330,7 @@ holds `credentials.json`, `allowed_signers`, `org-root.pub`, `grants/`, and
 ### `shift start <crew...>`
 
 ```text
-owenloop shift start <crew...> [--all] [--serve-commands] [--origin <url>] [--as <account>] [--name <n>]
+owenloop shift start <crew...> [--all] [--standalone] [--scope <scope>]... [--serve-commands] [--origin <url>] [--as <account>] [--name <n>]
 [--cap <n>] [--max-agents <n>] [--exec-reserve <n>] [--local-queue-hold <ms>] [--poll-interval <ms>] [--once]
 [--disk-floor <bytes>]
 [--workflow <id>] [--cache-dir <p>] [--state-dir <p>] [--log-dir <p>] [--log-max-age <ms>]
@@ -339,8 +339,25 @@ owenloop shift start <crew...> [--all] [--serve-commands] [--origin <url>] [--as
 
 At least one named crew is required unless `--all` is present. `--all` and
 named crews are mutually exclusive. Duplicate named crews collapse to one
-entry before routing. Without an explicit state-dir override (`--state-dir`, `OWENLOOP_STATE_DIR`, or
-`settings.stateDir`), each `shift start` allocates its own managed state
+entry before routing.
+
+**Unified host daemon delegation.** When a local `owenloop host` supervisor
+daemon is running for the resolved account on `<baseStateDir>/host-<acct6>.sock`
+and its `origin` matches the resolved Hub origin, `owenloop shift start`
+delegates to the Hub human REST API (`GET /api/hosts` followed by
+`POST /api/hosts/<agentId>/shifts`, reusing an existing shift's `shiftId` and
+`expectedRevision` when a shift with the same name already exists on that host)
+instead of spawning an unowned local process. Delegation requires a stored human
+credential (`owenloop login --hub <origin> --as human`); if human login is
+missing or the Hub returns HTTP `404` for `/api/hosts`, `shift start` exits
+non-zero with actionable instructions (`owenloop login` or `--standalone`) and
+never spawns a split-brain shift. Delegation is **never** used when any of
+`--standalone`, `--once`, `--state-dir`, `--serve-commands`, `--workflow`,
+`--work-root`, or `OWENLOOP_HOST_POLICY_SNAPSHOT` is set, or when no local host
+daemon is running (in which case standalone execution runs seamlessly).
+
+Without an explicit state-dir override (`--state-dir`, `OWENLOOP_STATE_DIR`, or
+`settings.stateDir`), each standalone `shift start` allocates its own managed state
 directory under `<baseStateDir>/s/<slot>/` so independent shifts can coexist on
 one machine (an explicit `--name` that collides with an already running shift on
 the same machine is refused, serialized across concurrent starts). With an
@@ -351,6 +368,8 @@ one loop sweep and exits instead of keeping the foreground daemon running.
 
 | option | default and behavior |
 |---|---|
+| `--standalone` | bypass local host daemon delegation and always run an unmanaged standalone local shift under `<baseStateDir>/s/<slot>/` |
+| `--scope <scope>` | **repeatable.** optional run scopes this shift filters for (forwarded to the Hub when delegated) |
 | `--serve-commands` | use the command-only lane for this Shift. The Hub checks each command against the worker’s grants. |
 | `--origin <url>` | use this hub origin; otherwise use `hubOrigin` from the execution settings file; there is no hub-origin fallback |
 | `--as <account>` | use this Scoped Identity account; defaults to `default` |
@@ -754,11 +773,18 @@ stderr.
 owenloop shift status [<name|id>] [--shift <name|id>] [--state-dir <p>]
 ```
 
+`shift list` and `shift status` discover both host-managed shifts under
+`<baseStateDir>/h/*` (`"managed": true`) and standalone shifts under
+`<baseStateDir>/s/*` or root (`"managed": false`). `shift add` and
+`shift remove` refuse to mutate a host-managed shift directly over its local
+socket and instruct you to update its crews via the Dashboard or
+`owenloop shift start <crews...> --name <shiftName>`.
+
 With one active shift (or an explicit `--shift` / positional `<name|id>` /
 `--state-dir`), status exits `0` and prints:
 
 ```json
-{ "name": "host/project#abc123", "shift_id": "shf_...", "origin": "https://api.owenloop.com", "serve_crews": ["alpha"], "cap": 3, "free": 3, "running": 0, "agent_ceiling": 2, "attended_at": null, "started_at": 1738000000000, "last_poll_at": 1738000005000, "cycles_completed": 1, "in_flight": [] }
+{ "name": "host/project#abc123", "shift_id": "shf_...", "origin": "https://api.owenloop.com", "serve_crews": ["alpha"], "cap": 3, "free": 3, "running": 0, "agent_ceiling": 2, "attended_at": null, "started_at": 1738000000000, "last_poll_at": 1738000005000, "cycles_completed": 1, "in_flight": [], "managed": false }
 ```
 
 `shift_id` is the shift process incarnation id (`shf_<uuid>`). `in_flight` lists
@@ -797,7 +823,14 @@ nothing.
 An explicit end stops the loop, resolves an in-flight `next` with an `ended`
 event, sends the final presence update with `attended_at` omitted so the hub
 clears the attendance stamp, closes the socket, and prints
-`{ "ok": true, "ended": true }` with exit `0`. Detached `exec` and `agent-run`
+`{ "ok": true, "ended": true }` with exit `0`. When targeting a host-managed
+shift under `<baseStateDir>/h/*` (without `--state-dir`), `shift end` delegates
+to the Hub human REST API (`POST /api/hosts/<agentId>/shifts/<shiftId>/state`
+with `{ "desiredState": "stopped", "expectedRevision": ... }`) using the local
+human credential (failing with actionable `owenloop login` guidance when absent)
+and prints `{ "ok": true, "ended": true, "managed": true, "hostAgentId": "...", "shiftId": "...", "name": "...", "desiredState": "stopped" }`.
+Standalone and `--state-dir` shifts continue using the local Unix socket `end`
+operation. Detached `exec` and `agent-run`
 children remain alive to finish under their own leases. Signal shutdown (for
 example, Ctrl-C) stops the daemon but does not synthesize the `ended` event or
 perform the explicit attendance-clearing update.
@@ -815,8 +848,10 @@ under `<baseStateDir>/h-policy/<id6>.json`.
 
 ```text
 owenloop host init [--policy <abs-path>]
-owenloop host start [--policy <abs-path>] [--as <account>] [--origin <url>]
+owenloop host start [--policy <abs-path>] [--as <account>] [--origin <url>] [--github-auth gh|env|none]
 owenloop host status [--as <account>]
+owenloop host install [--as <account>] [--policy <abs-path>] [--origin <url>] [--github-auth gh|env|none] [--dry-run]
+owenloop host uninstall [--as <account>] [--dry-run]
 owenloop host approve <defDigest> [--steps a,b|*] [--policy <abs-path>]
 owenloop host revoke <defDigest> [--policy <abs-path>]
 ```
@@ -829,14 +864,17 @@ owenloop host revoke <defDigest> [--policy <abs-path>]
   an existing file. The starter template sets `remoteControl: false` so an
   operator must explicitly fill in `allowedWorkdirRoots`, `allowedCrews`, and
   signer/digest approval material before enabling remote control.
-- **`host start [--policy <abs-path>] [--as <account>] [--origin <url>]`** —
+- **`host start [--policy <abs-path>] [--as <account>] [--origin <url>] [--github-auth gh|env|none]`** —
   loads and validates `host-policy.json` into an immutable frozen object **before**
   resolving credentials, binding a socket, or issuing any Hub HTTP request. If
   the policy file is missing, relative, malformed, contains unknown keys, or
   violates any startup invariant, `host start` exits non-zero with zero Hub
   requests. Once validated, it acquires the per-account singleton Unix socket
   `<baseStateDir>/host-<acct6>.sock` (refusing a second live supervisor for the
-  same account), posts the non-secret policy envelope (`POST /api/host/envelope`),
+  same account), posts the non-secret policy envelope (`POST /api/host/envelope`,
+  including `allowedScopes` when configured on `host-policy.json` with a
+  one-time automatic retry without `allowedScopes` on older Hubs that return
+  HTTP `400` `managed_host_input_invalid`),
   and polls outbound `GET /api/wake` (with a 60-second fallback sync). On wake
   cursor changes it refreshes the Hub roster cache as the machine's single
   writer, fetches `GET /api/host/desired_shifts`, validates every directive
@@ -847,9 +885,49 @@ owenloop host revoke <defDigest> [--policy <abs-path>]
   the supervisor and closes its singleton socket while leaving managed child
   shifts running; a restarted supervisor rediscovers them under `h/*` and
   reconciles by revision.
-- **`host status [--as <account>]`** — queries `<baseStateDir>/host-<acct6>.sock`
-  and prints `{ account, origin, pid, startedAt, policyPath, revision, shifts }`
-  as JSON. Exits `1` if no supervisor is running for the account.
+
+  **Runtime GitHub auth (`--github-auth` / `OWENLOOP_HOST_GH_AUTH`).** Controls
+  how managed child shifts receive GitHub tokens (precedence: `--github-auth`
+  flag, then `OWENLOOP_HOST_GH_AUTH`, then `'env'`; invalid values fail closed
+  with exit `2` at startup):
+  - `env` (default): inherit `GH_TOKEN` from the supervisor environment without
+    spawning subprocesses.
+  - `none`: strip `GH_TOKEN` and `GITHUB_TOKEN` when spawning child shifts.
+  - `gh`: when `GH_TOKEN` is unset, resolve a token strictly in-memory via
+    `execFile('gh', ['auth', 'token'])` with a 5-second timeout and pass it only
+    in `childEnv.GH_TOKEN` (never written to plists, systemd units, `h-policy`
+    snapshots, or logs; errors are redacted and logged as a non-fatal warning so
+    non-GitHub steps continue unblocked).
+- **`host status [--as <account>]`** — queries the read-only
+  `<baseStateDir>/host-<acct6>.sock` socket
+  and prints `{ account, origin, pid, startedAt, policyPath, revision, shifts, agentId? }`
+  as JSON (`agentId` is included once learned from Hub responses). Exits `1` if
+  no supervisor is running for the account.
+- **`host install [--as <account>] [--policy <abs-path>] [--origin <url>] [--github-auth gh|env|none] [--dry-run]`** —
+  validates `host-policy.json` fail-closed via `loadHostPolicy` **before**
+  creating any directories, writing any unit file, or invoking the platform
+  service manager (including under `--dry-run`). Derives a sanitized account
+  label (`[A-Za-z0-9.-]+`) and installs a user background service with an
+  explicit non-secret environment allowlist (`HOME`, `PATH`, and optional
+  `TMPDIR` — never writing `GH_TOKEN`, `GITHUB_TOKEN`, or `OWENLOOP_TOKEN` to
+  disk):
+  - **macOS (`darwin`)**: writes
+    `~/Library/LaunchAgents/com.owenloop.host.<sanitized>.plist` atomically
+    (`0644`, `LimitLoadToSessionType: Aqua`, `RunAtLoad: true`,
+    `KeepAlive: true`, `ProcessType: Background`, logs under
+    `~/.local/state/owenloop/host-<sanitized>.{out,err}.log` with mode `0700`)
+    and loads it via `launchctl bootout` + `launchctl bootstrap`.
+  - **Linux (`linux`)**: writes
+    `~/.config/systemd/user/owenloop-host-<sanitized>.service` atomically
+    (`0644`, `Restart=always`, `RestartSec=5`) and enables it via
+    `systemctl --user daemon-reload && systemctl --user enable --now`.
+  - **`--dry-run`**: prints `# Target: <path>` and the rendered plist/unit to
+    stdout without writing to disk or invoking `launchctl`/`systemctl`.
+- **`host uninstall [--as <account>] [--dry-run]`** — unloads/stops the user
+  service (`launchctl bootout` on macOS, `systemctl --user disable --now` +
+  `daemon-reload` on Linux) and removes the unit file. Idempotent if the service
+  is already unloaded or absent. `--dry-run` prints the target path and planned
+  action without modifying the system.
 - **`host approve <defDigest> [--steps a,b|*] [--policy <abs-path>]`** — pins a
   64-character lowercase hex workflow definition digest in `pinnedDigests`
   (atomically rewritten with mode `0600`). Re-approving an already-pinned digest
@@ -874,6 +952,7 @@ runtime; policy edits take effect only after an explicit supervisor restart.
 | `permissionModeCeiling` | `'ask' \| 'auto-safe' \| 'full-access'` | default `'auto-safe'`; enforced in preflight, adapters, and gatekeeper (see [`docs/agent-runner.md`](agent-runner.md)) |
 | `allowedWorkdirRoots` | `string[]` | required non-empty array of absolute paths; workers verify `realpath` + separator-bounded prefix for both explicit `order.workdir` and auto-provisioned `workRoot` (for orders that omit `workdir`, `workRoot` must lie within `allowedWorkdirRoots` or `agent-run` refuses fail-closed) |
 | `allowedCrews` | `string[]` | required non-empty array of crew names |
+| `allowedScopes` | `string[]` | optional non-empty array of strict scope names; advertised in `HostEnvelopePolicy` when configured (with automatic single retry without `allowedScopes` on older Hubs) |
 | `allowedCapabilities` | `string[]` | optional; absent imposes no local capability filter beyond `allowedCrews` (advertised as `[]` on the Hub envelope so Hub-side `rosterOverrides` stay denied fail-closed), empty array denies all capabilities |
 | `allowedHarnesses` | `{ [harness]: { models: string[] \| '*', maxEffort } }` | optional; absent denies all directive `rosterOverrides` while leaving local/Hub-synced roster layers unclamped — configure explicitly whenever you want hard harness/model/effort clamping across all layers |
 | `maxConcurrentAgents` | positive integer | optional aggregate concurrent-agent ceiling across all active directives (defaults to `4`) |
