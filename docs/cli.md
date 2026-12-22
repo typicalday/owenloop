@@ -948,7 +948,7 @@ runtime; policy edits take effect only after an explicit supervisor restart.
 | `remoteControl` | `boolean` | required; must be `true` or `host start` fails closed |
 | `defPolicy` | `'enforce'` | required; must equal `'enforce'` |
 | `artifactPolicy` | `'enforce'` | default `'enforce'`; any other value fails startup |
-| `allowCommandLane` | `false` | default `false`; `true` fails startup (never remotely toggleable) |
+| `allowCommandLane` | `boolean` | default `false`; opt-in local-only boolean (never remotely toggleable; non-booleans fail startup; toggling triggers a clean managed child shift respawn while keeping `defPolicy`, `artifactPolicy`, and `allowedWorkdirRoots` enforced) |
 | `permissionModeCeiling` | `'ask' \| 'auto-safe' \| 'full-access'` | default `'auto-safe'`; enforced in preflight, adapters, and gatekeeper (see [`docs/agent-runner.md`](agent-runner.md)) |
 | `allowedWorkdirRoots` | `string[]` | required non-empty array of absolute paths; workers verify `realpath` + separator-bounded prefix for both explicit `order.workdir` and auto-provisioned `workRoot` (for orders that omit `workdir`, `workRoot` must lie within `allowedWorkdirRoots` or `agent-run` refuses fail-closed) |
 | `allowedCrews` | `string[]` | required non-empty array of crew names |
@@ -989,9 +989,11 @@ via `OWENLOOP_HOST_POLICY_SNAPSHOT`. Managed shifts and their worker children
   org trust sync). When `allowHubAutoFetch` is `false`, missing bundles are
   never fetched from the Hub.
 - **Supervised shift invariants**: managed shifts force `execReserve = 0` when
-  `allowCommandLane === false`, skip org-trust sync and Hub roster-cache writes
-  (leaving the supervisor as the sole writer), discover sibling shifts from the
-  parent `<baseStateDir>`, and refresh rosters on wake cursor changes.
+  `allowCommandLane === false`, launch dispatched workers with
+  `cwd = allowedWorkdirRoots[0]` (instead of inheriting the shift's private
+  state directory), skip org-trust sync and Hub roster-cache writes (leaving the
+  supervisor as the sole writer), discover sibling shifts from the parent
+  `<baseStateDir>`, and refresh rosters on wake cursor changes.
 
 ## `work` — execution-side CLI companion
 
