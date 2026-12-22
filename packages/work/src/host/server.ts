@@ -32,6 +32,7 @@ export interface HostStatusResponse {
   policyPath: string;
   revision: number;
   shifts: ObservedShiftReport[];
+  agentId?: string;
 }
 
 export type HostSocketRequest = { op: 'status' };

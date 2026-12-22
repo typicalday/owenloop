@@ -2492,7 +2492,7 @@ ${' '.repeat(41)}refresh the local hub-rosters cache with an agent credential
   mcp [--hub <url>]                       serve the hub control plane over stdio MCP (spawned by MCP hosts, not run by humans)
   work <subcommand> [args]                run execution-side shift/hold/exec/agent-run/... commands
   shift start|list|status|add|remove|next|logs|end [args]  run, inspect, tail logs, and update local Unix-socket shift daemons
-  host init|start|status|approve|revoke [args]  run and configure the standing host supervisor and host-policy.json ceiling
+  host init|start|status|install|uninstall|approve|revoke [args]  run and configure the standing host supervisor and host-policy.json ceiling
   lint [<def-name>]                      check def(s) for wiring problems
   check <def> [--format text|json] [--max-depth N] [--max-states N] [--max-collection N] [--assume-provided] [--strict-inputs]
                                          bounded reachability check (stall states, true deadlocks, stuck, dead steps, declared invariants)
@@ -2606,8 +2606,8 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['enrollments', cmdOpts('hub')],
   ['mcp', cmdOpts('hub')],
   ['work', cmdOpts()],
-  ['shift', cmdOpts('all', 'origin', 'as', 'name', 'shift', 'cap', 'max-agents', 'exec-reserve', 'local-queue-hold', 'disk-floor', 'workflow', 'poll-interval', 'once', 'cache-dir', 'state-dir', 'log-dir', 'log-max-age', 'work-root', 'serve-commands', 'wait')],
-  ['host', cmdOpts('policy', 'as', 'origin', 'steps')],
+  ['shift', cmdOpts('all', 'origin', 'as', 'name', 'shift', 'scope', 'standalone', 'cap', 'max-agents', 'exec-reserve', 'local-queue-hold', 'disk-floor', 'workflow', 'poll-interval', 'once', 'cache-dir', 'state-dir', 'log-dir', 'log-max-age', 'work-root', 'serve-commands', 'wait')],
+  ['host', cmdOpts('policy', 'as', 'origin', 'steps', 'github-auth', 'dry-run')],
   ['lint', cmdOpts()],
   ['check', cmdOpts('format', 'max-depth', 'max-states', 'max-collection', 'assume-provided', 'strict-inputs')],
   ['create', cmdOpts('title', 'provide', 'param')],

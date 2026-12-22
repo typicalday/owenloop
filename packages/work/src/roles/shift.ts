@@ -10,14 +10,26 @@
  * directly.
  */
 import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { hostname as osHostname } from 'node:os';
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { resolveBearer } from '../credentials/resolve.ts';
+import { HostClientError, hostSocketPath, requestHostStatus } from '../host/server.ts';
+import { HOST_POLICY_SNAPSHOT_ENV } from '../host/snapshot.ts';
+import { deriveHostShiftId6 } from '../host/validator.ts';
+import { createHubClient } from '../hub/client.ts';
+import {
+  HubError,
+  type HubManagedHostShiftSummary,
+  type HubManagedHostSummary,
+} from '../hub/types.ts';
 import { loadSettings } from '../settings/settings.ts';
 import { hostManagedShiftsRoot, listManagedStateDirs, resolveStateDir } from '../shift/state.ts';
 import { resolveShiftLogDir, runLogFile, shiftLogFile } from '../shift/logretention.ts';
 import { DEFAULT_SHIFT_LOG_MAX_BACKUPS } from '../shift/logsink.ts';
 import {
   assertShiftDaemonPlatform,
+  resolveShiftName,
   resolveStateDirOverride,
   runShiftRuntime,
   type ParsedArgs,
@@ -37,20 +49,34 @@ import {
   formatShiftChoices,
   matchShiftSelector,
   resolveShiftTarget,
+  shellQuoteShiftArg,
 } from '../shift/registry.ts';
 import { normalizeScopes, validateScopeValue } from '../shift/scopes.ts';
 import { isShiftError } from '../shift/protocol.ts';
 
-interface StartArgs extends ParsedArgs {
+export interface StartArgs extends ParsedArgs {
   all?: boolean;
+  standalone?: boolean;
   crews: string[];
+}
+
+export interface ShiftCliDeps {
+  env?: Record<string, string | undefined>;
+  out?: (line: string) => void;
+  err?: (line: string) => void;
+  requestHostStatus?: typeof requestHostStatus;
+  resolveBearer?: typeof resolveBearer;
+  createHubClient?: typeof createHubClient;
+  hostname?: () => string;
+  cwd?: () => string;
+  runShiftRuntime?: typeof runShiftRuntime;
 }
 
 export type ShiftClientCommand = 'list' | 'status' | 'add' | 'remove' | 'next' | 'end';
 
-function usage(): void {
-  process.stderr.write(
-    'usage: owenloop shift start <crew...> [--all] [--scope <scope>]... [--serve-commands] [--origin <url>] [--as <account>] [--name <n>]\n' +
+function usage(err: (line: string) => void = (line) => void process.stderr.write(`${line}\n`)): void {
+  err(
+    'usage: owenloop shift start <crew...> [--all] [--standalone] [--scope <scope>]... [--serve-commands] [--origin <url>] [--as <account>] [--name <n>]\n' +
       '                              [--cap <n>] [--max-agents <n>] [--exec-reserve <n>] [--local-queue-hold <ms>] [--poll-interval <ms>] [--once]\n' +
       '                              [--cache-dir <p>] [--state-dir <p>]\n' +
       '                              [--workflow <id>] [--log-dir <p>] [--log-max-age <ms>]\n' +
@@ -61,7 +87,7 @@ function usage(): void {
       '       owenloop shift remove <crew...> [--shift <name|id>] [--state-dir <p>]\n' +
       '       owenloop shift next [--wait <seconds>] [--workflow <id>] [--shift <name|id>] [--state-dir <p>]\n' +
       '       owenloop shift logs [--shift <name|id>] [--run <run_id>] [--workflow <wf>] [--tail|--lines <n>] [--follow|-f] [--state-dir <p>] [--log-dir <p>]\n' +
-      '       owenloop shift end [<name|id>] [--shift <name|id>] [--state-dir <p>]\n',
+      '       owenloop shift end [<name|id>] [--shift <name|id>] [--state-dir <p>]',
   );
 }
 
@@ -84,6 +110,11 @@ function parseStartArgs(args: string[]): StartArgs {
     const name = raw.startsWith('--') && raw.includes('=') ? raw.slice(0, raw.indexOf('=')) : raw;
     if (name === '--all') {
       parsed.all = true;
+      continue;
+    }
+    if (name === '--standalone') {
+      if (raw !== name) return { crews: parsed.crews, error: '--standalone takes no value' };
+      parsed.standalone = true;
       continue;
     }
     if (name === '--serve-commands') {
@@ -170,8 +201,10 @@ function parseStartArgs(args: string[]): StartArgs {
   return parsed;
 }
 
-function resolveBaseStateDir(flag: string | undefined): { stateDir?: string; pinned?: boolean; error?: string } {
-  const env = process.env;
+function resolveBaseStateDir(
+  flag: string | undefined,
+  env: Record<string, string | undefined> = process.env,
+): { stateDir?: string; pinned?: boolean; error?: string } {
   let settingsStateDir: string | undefined;
   if (flag === undefined && (env['OWENLOOP_STATE_DIR'] === undefined || env['OWENLOOP_STATE_DIR']?.trim() === '')) {
     try {
@@ -183,7 +216,12 @@ function resolveBaseStateDir(flag: string | undefined): { stateDir?: string; pin
   const override = resolveStateDirOverride(flag, env, settingsStateDir);
   try {
     const stateDir = resolveStateDir(env, override);
-    return { stateDir, pinned: override !== undefined };
+    // Only explicit `--state-dir` pins direct `<dir>/shift.sock` targeting and
+    // bypasses `h/*` discovery; `OWENLOOP_STATE_DIR` and `settings.stateDir`
+    // configure the base state root used by both `host start` (`h/*`) and
+    // standalone shifts (`shift.sock` / `s/*`).
+    const explicitFlagPinned = flag !== undefined && flag.trim() !== '';
+    return { stateDir, pinned: explicitFlagPinned };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }
@@ -197,8 +235,84 @@ function resolveSocketPath(flag: string | undefined): { path?: string; error?: s
   return { path: shiftSocketPath(resolved.stateDir) };
 }
 
-function printJson(value: unknown): void {
-  process.stdout.write(`${JSON.stringify(value)}\n`);
+function defaultOut(line: string): void {
+  process.stdout.write(`${line}\n`);
+}
+
+function defaultErr(line: string): void {
+  process.stderr.write(`${line}\n`);
+}
+
+function normalizeOrigin(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+function resolveShiftAccount(
+  asFlag: string | undefined,
+  env: Record<string, string | undefined>,
+  settingsAccount: string | undefined,
+): string {
+  const envAccount = env['OWENLOOP_ACCOUNT']?.trim();
+  const sAccount = settingsAccount?.trim();
+  return (
+    asFlag ??
+    (envAccount !== undefined && envAccount !== '' ? envAccount : undefined) ??
+    (sAccount !== undefined && sAccount !== '' ? sAccount : undefined) ??
+    'default'
+  );
+}
+
+/**
+ * Recursion and compatibility guards for `owenloop shift start` host delegation.
+ * Any of these 7 conditions MUST bypass Hub delegation and run standalone/child mode.
+ */
+export function shouldBypassHostDelegation(
+  parsed: StartArgs,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (parsed.standalone === true) return true;
+  if (parsed.once === true) return true;
+  if (parsed.stateDir !== undefined) return true;
+  if (parsed.serveCommands === true) return true;
+  if (parsed.workflow !== undefined) return true;
+  if (parsed.workRoots !== undefined && parsed.workRoots.length > 0) return true;
+  const snapshotEnv = env[HOST_POLICY_SNAPSHOT_ENV];
+  if (snapshotEnv !== undefined && snapshotEnv.trim() !== '') return true;
+  return false;
+}
+
+function matchManagedHost(
+  hosts: readonly HubManagedHostSummary[],
+  opts: { agentId?: string; account: string; hostname: string },
+): HubManagedHostSummary | undefined {
+  if (opts.agentId !== undefined) {
+    // When the local host daemon already reported its Hub agentId, fail closed if
+    // that agentId is absent rather than falling through to a different host.
+    return hosts.find((h) => h.agentId === opts.agentId);
+  }
+  const byAccount = hosts.filter((h) => h.agentName === opts.account || h.name === opts.account);
+  if (byAccount.length === 1) {
+    const candidate = byAccount[0]!;
+    if (candidate.envelope?.hostname === undefined || candidate.envelope.hostname === opts.hostname) {
+      return candidate;
+    }
+    // Explicit hostname conflict with this machine — never route to a remote host.
+  } else if (byAccount.length > 1) {
+    const byAccountAndHost = byAccount.filter((h) => h.envelope?.hostname === opts.hostname);
+    return byAccountAndHost.length === 1 ? byAccountAndHost[0] : undefined;
+  }
+  const byHostname = hosts.filter((h) => h.envelope?.hostname === opts.hostname);
+  if (byHostname.length === 1) return byHostname[0];
+  return undefined;
+}
+
+function hostShiftsOf(host: HubManagedHostSummary): HubManagedHostShiftSummary[] {
+  return host.shifts ?? host.desiredShifts ?? [];
 }
 
 export function shiftDaemonClientPlatformError(
@@ -213,65 +327,246 @@ export function shiftDaemonClientPlatformError(
   }
 }
 
-function rejectUnsupportedDaemonClient(command: ShiftClientCommand): boolean {
+function rejectUnsupportedDaemonClient(
+  command: ShiftClientCommand,
+  err: (line: string) => void = defaultErr,
+): boolean {
   const error = shiftDaemonClientPlatformError(command);
   if (error === undefined) return false;
-  process.stderr.write(`${error}\n`);
+  err(error);
   return true;
 }
 
-async function runList(args: string[]): Promise<number> {
-  const parsed = parseStateDirArgs(args);
+export async function runStart(args: string[], deps: ShiftCliDeps = {}): Promise<number> {
+  const env = deps.env ?? process.env;
+  const out = deps.out ?? defaultOut;
+  const err = deps.err ?? defaultErr;
+  const runShiftRuntimeImpl = deps.runShiftRuntime ?? runShiftRuntime;
+  const parsed = parseStartArgs(args);
   if (parsed.error !== undefined) {
-    process.stderr.write(`owenloop shift list: ${parsed.error}\n`);
-    usage();
+    err(`owenloop shift start: ${parsed.error}`);
+    usage(err);
     return 2;
   }
-  if (rejectUnsupportedDaemonClient('list')) return 1;
-  const resolved = resolveBaseStateDir(parsed.stateDir);
+
+  const runStandalone = (): Promise<number> =>
+    runShiftRuntimeImpl(parsed, {
+      daemon: true,
+      managedStateDir: parsed.stateDir === undefined,
+      role: 'shift',
+    });
+
+  if (shouldBypassHostDelegation(parsed, env)) {
+    return runStandalone();
+  }
+
+  // Probe the local per-account host supervisor socket before starting a standalone daemon.
+  let settings: ReturnType<typeof loadSettings>;
+  try {
+    settings = loadSettings(env);
+  } catch {
+    return runStandalone();
+  }
+  const origin = parsed.origin ?? settings.hubOrigin;
+  if (origin === undefined || origin.trim() === '') {
+    return runStandalone();
+  }
+  const account = resolveShiftAccount(parsed.as, env, settings.defaultAccount);
+  let baseStateDir: string;
+  try {
+    baseStateDir = resolveStateDir(env, resolveStateDirOverride(undefined, env, settings.stateDir));
+  } catch {
+    return runStandalone();
+  }
+
+  const requestHostStatusImpl = deps.requestHostStatus ?? requestHostStatus;
+  const socketPath = hostSocketPath(baseStateDir, account);
+  let hostStatus;
+  try {
+    hostStatus = await requestHostStatusImpl(socketPath, 2_000);
+  } catch (error) {
+    if (error instanceof HostClientError && error.absent) {
+      // No local host daemon is running — preserve existing standalone behavior seamlessly.
+      return runStandalone();
+    }
+    err(
+      `owenloop shift start: failed to query local host daemon at ${socketPath}: ` +
+        `${error instanceof Error ? error.message : String(error)}. ` +
+        `Check 'owenloop host status' or pass '--standalone' to run an unmanaged local shift.`,
+    );
+    return 1;
+  }
+
+  // Only delegate when the running host daemon targets the same Hub origin.
+  if (normalizeOrigin(hostStatus.origin) !== normalizeOrigin(origin)) {
+    return runStandalone();
+  }
+
+  const resolveBearerImpl = deps.resolveBearer ?? resolveBearer;
+  const bearer = await resolveBearerImpl({ principal: 'human', origin, env });
+  if (!bearer.ok) {
+    err(
+      `owenloop shift start: local host daemon '${account}' is running for ${origin}, ` +
+        `but human login is required (${bearer.message}). ` +
+        `Run 'owenloop login --hub ${origin} --as human' to start a host-managed shift, ` +
+        `or pass '--standalone' to run an unmanaged local shift.`,
+    );
+    return bearer.code;
+  }
+
+  const createHubClientImpl = deps.createHubClient ?? createHubClient;
+  const hub = createHubClientImpl({ origin, getToken: async () => bearer.token });
+  if (hub.listHosts === undefined || hub.upsertHostShift === undefined) {
+    err(
+      `owenloop shift start: hub client does not support managed host REST methods — pass '--standalone' to run an unmanaged local shift.`,
+    );
+    return 1;
+  }
+
+  let hostsRes;
+  try {
+    hostsRes = await hub.listHosts();
+  } catch (error) {
+    if (error instanceof HubError && error.status === 404) {
+      err(
+        `owenloop shift start: hub ${origin} does not support managed host REST endpoints (HTTP 404). ` +
+          `Upgrade the Hub or pass '--standalone' to run an unmanaged local shift.`,
+      );
+      return 1;
+    }
+    err(
+      `owenloop shift start: failed to list managed hosts on ${origin}: ` +
+        `${error instanceof Error ? error.message : String(error)}. ` +
+        `Pass '--standalone' to run an unmanaged local shift.`,
+    );
+    return 1;
+  }
+
+  const currentHostname = deps.hostname?.() ?? osHostname();
+  const matchedHost = matchManagedHost(hostsRes.hosts, {
+    ...(hostStatus.agentId !== undefined ? { agentId: hostStatus.agentId } : {}),
+    account,
+    hostname: currentHostname,
+  });
+  if (matchedHost === undefined) {
+    err(
+      `owenloop shift start: local host daemon '${account}' is running, but no matching host was found on ${origin}. ` +
+        `Check 'owenloop host status' or pass '--standalone' to run an unmanaged local shift.`,
+    );
+    return 1;
+  }
+
+  let crews: string[];
+  if (parsed.all === true) {
+    const allowed = matchedHost.envelope?.policy?.allowedCrews;
+    if (allowed !== undefined && allowed.length > 0) {
+      crews = [...allowed];
+    } else {
+      err(
+        `owenloop shift start: cannot expand '--all' on host '${account}' because the host envelope does not advertise allowedCrews. ` +
+          `Name explicit crews or pass '--standalone'.`,
+      );
+      return 1;
+    }
+  } else {
+    crews = [...parsed.crews];
+  }
+
+  const currentCwd = deps.cwd?.() ?? process.cwd();
+  const shiftName = parsed.name ?? resolveShiftName(undefined, { hostname: currentHostname, cwd: currentCwd });
+  const existing = hostShiftsOf(matchedHost).find((s) => s.name === shiftName);
+
+  try {
+    await hub.upsertHostShift(matchedHost.agentId, {
+      ...(existing !== undefined ? { shiftId: existing.id, expectedRevision: existing.revision } : {}),
+      name: shiftName,
+      crews,
+      ...(parsed.serveScopes !== undefined && parsed.serveScopes.length > 0 ? { scopes: parsed.serveScopes } : {}),
+      ...(parsed.maxAgents !== undefined ? { maxConcurrentAgents: parsed.maxAgents } : {}),
+      ...(parsed.cap !== undefined ? { dispatchCap: parsed.cap } : {}),
+      desiredState: 'running',
+    });
+  } catch (error) {
+    if (error instanceof HubError && error.status === 404) {
+      err(
+        `owenloop shift start: hub ${origin} does not support managed host shift upsert (HTTP 404). ` +
+          `Upgrade the Hub or pass '--standalone' to run an unmanaged local shift.`,
+      );
+      return 1;
+    }
+    err(
+      `owenloop shift start: failed to start shift '${shiftName}' on host '${account}': ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+    );
+    return 1;
+  }
+
+  out(`Started shift '${shiftName}' on host '${account}' (managed via ${origin})`);
+  return 0;
+}
+
+export async function runList(args: string[], deps: ShiftCliDeps = {}): Promise<number> {
+  const env = deps.env ?? process.env;
+  const out = deps.out ?? defaultOut;
+  const err = deps.err ?? defaultErr;
+  const parsed = parseStateDirArgs(args);
+  if (parsed.error !== undefined) {
+    err(`owenloop shift list: ${parsed.error}`);
+    usage(err);
+    return 2;
+  }
+  if (rejectUnsupportedDaemonClient('list', err)) return 1;
+  const resolved = resolveBaseStateDir(parsed.stateDir, env);
   if (resolved.error !== undefined || resolved.stateDir === undefined) {
-    process.stderr.write(`owenloop shift list: ${resolved.error ?? 'cannot resolve state directory'}\n`);
+    err(`owenloop shift list: ${resolved.error ?? 'cannot resolve state directory'}`);
     return 1;
   }
   try {
-    const active = await discoverActiveShifts(resolved.stateDir);
-    printJson({
-      shifts: active.map((entry) => ({
-        ...entry.status,
-        scope_all: entry.status.serve_crews.length === 0,
-      })),
-    });
+    const active = await discoverActiveShifts(resolved.stateDir, { includeHostManaged: true });
+    out(
+      JSON.stringify({
+        shifts: active.map((entry) => ({
+          ...entry.status,
+          scope_all: entry.status.serve_crews.length === 0,
+          managed: entry.hostManaged === true,
+        })),
+      }),
+    );
     return 0;
   } catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    err(error instanceof Error ? error.message : String(error));
     return 1;
   }
 }
 
-async function runNext(args: string[]): Promise<number> {
+export async function runNext(args: string[], deps: ShiftCliDeps = {}): Promise<number> {
+  const env = deps.env ?? process.env;
+  const out = deps.out ?? defaultOut;
+  const err = deps.err ?? defaultErr;
   const parsed = parseNextArgs(args);
   if (parsed.error !== undefined) {
-    process.stderr.write(`owenloop shift next: ${parsed.error}\n`);
-    usage();
+    err(`owenloop shift next: ${parsed.error}`);
+    usage(err);
     return 2;
   }
-  if (rejectUnsupportedDaemonClient('next')) return 1;
-  const resolved = resolveBaseStateDir(parsed.stateDir);
+  if (rejectUnsupportedDaemonClient('next', err)) return 1;
+  const resolved = resolveBaseStateDir(parsed.stateDir, env);
   if (resolved.error !== undefined || resolved.stateDir === undefined) {
-    process.stderr.write(`owenloop shift next: ${resolved.error ?? 'cannot resolve state directory'}\n`);
+    err(`owenloop shift next: ${resolved.error ?? 'cannot resolve state directory'}`);
     return 1;
   }
   const target = await resolveShiftTarget(resolved.stateDir, {
     ...(resolved.pinned === true ? { directStateDir: resolved.stateDir } : {}),
     selector: parsed.shift,
     command: 'next',
+    includeHostManaged: true,
   });
   if (target.kind === 'ambiguous' || target.kind === 'not-found') {
-    process.stderr.write(`${target.message}\n`);
+    err(target.message);
     return 1;
   }
   if (target.kind === 'none') {
-    process.stderr.write(`${noDaemonMessage(target.fallbackSocketPath)}\n`);
+    err(noDaemonMessage(target.fallbackSocketPath));
     return 1;
   }
   const socketPath = target.kind === 'direct' ? target.socketPath : target.shift.socketPath;
@@ -282,89 +577,109 @@ async function runNext(args: string[]): Promise<number> {
       ...(parsed.workflow !== undefined ? { workflow: parsed.workflow } : {}),
     });
     if (isShiftError(response)) {
-      process.stderr.write(`${response.error}\n`);
+      err(response.error);
       return 1;
     }
-    printJson(response);
+    out(JSON.stringify(response));
     return 0;
   } catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    err(error instanceof Error ? error.message : String(error));
     return 1;
   }
 }
 
-async function runStatus(args: string[]): Promise<number> {
+export async function runStatus(args: string[], deps: ShiftCliDeps = {}): Promise<number> {
+  const env = deps.env ?? process.env;
+  const out = deps.out ?? defaultOut;
+  const err = deps.err ?? defaultErr;
   const parsed = parseTargetArgs(args, { allowPositionalShift: true });
   if (parsed.error !== undefined) {
-    process.stderr.write(`owenloop shift status: ${parsed.error}\n`);
-    usage();
+    err(`owenloop shift status: ${parsed.error}`);
+    usage(err);
     return 2;
   }
-  if (rejectUnsupportedDaemonClient('status')) return 1;
-  const resolved = resolveBaseStateDir(parsed.stateDir);
+  if (rejectUnsupportedDaemonClient('status', err)) return 1;
+  const resolved = resolveBaseStateDir(parsed.stateDir, env);
   if (resolved.error !== undefined || resolved.stateDir === undefined) {
-    process.stderr.write(`owenloop shift status: ${resolved.error ?? 'cannot resolve state directory'}\n`);
+    err(`owenloop shift status: ${resolved.error ?? 'cannot resolve state directory'}`);
     return 1;
   }
   const target = await resolveShiftTarget(resolved.stateDir, {
     ...(resolved.pinned === true ? { directStateDir: resolved.stateDir } : {}),
     selector: parsed.shift,
     command: 'status',
+    includeHostManaged: true,
   });
   if (target.kind === 'ambiguous' || target.kind === 'not-found') {
-    process.stderr.write(`${target.message}\n`);
+    err(target.message);
     return 1;
   }
   if (target.kind === 'none') {
-    printJson({ status: 'no daemon', socket: target.fallbackSocketPath });
+    out(JSON.stringify({ status: 'no daemon', socket: target.fallbackSocketPath }));
     return 0;
   }
   if (target.kind === 'found') {
-    printJson(target.shift.status);
+    out(JSON.stringify({ ...target.shift.status, managed: target.shift.hostManaged === true }));
     return 0;
   }
   try {
     const response = await requestShift(target.socketPath, { op: 'status' });
     if (isShiftError(response)) {
-      process.stderr.write(`${response.error}\n`);
+      err(response.error);
       return 1;
     }
-    printJson(response);
+    out(JSON.stringify(response));
     return 0;
   } catch (error) {
     if (error instanceof ShiftClientError && error.absent) {
-      printJson({ status: 'no daemon', socket: target.socketPath });
+      out(JSON.stringify({ status: 'no daemon', socket: target.socketPath }));
       return 0;
     }
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    err(error instanceof Error ? error.message : String(error));
     return 1;
   }
 }
 
-async function runCrewEdit(verb: 'add' | 'remove', args: string[]): Promise<number> {
+export async function runCrewEdit(
+  verb: 'add' | 'remove',
+  args: string[],
+  deps: ShiftCliDeps = {},
+): Promise<number> {
+  const env = deps.env ?? process.env;
+  const out = deps.out ?? defaultOut;
+  const err = deps.err ?? defaultErr;
   const parsed = parseCrewEditArgs(args, verb);
   if (parsed.error !== undefined) {
-    process.stderr.write(`owenloop shift ${verb}: ${parsed.error}\n`);
-    usage();
+    err(`owenloop shift ${verb}: ${parsed.error}`);
+    usage(err);
     return 2;
   }
-  if (rejectUnsupportedDaemonClient(verb)) return 1;
-  const resolved = resolveBaseStateDir(parsed.stateDir);
+  if (rejectUnsupportedDaemonClient(verb, err)) return 1;
+  const resolved = resolveBaseStateDir(parsed.stateDir, env);
   if (resolved.error !== undefined || resolved.stateDir === undefined) {
-    process.stderr.write(`owenloop shift ${verb}: ${resolved.error ?? 'cannot resolve state directory'}\n`);
+    err(`owenloop shift ${verb}: ${resolved.error ?? 'cannot resolve state directory'}`);
     return 1;
   }
   const target = await resolveShiftTarget(resolved.stateDir, {
     ...(resolved.pinned === true ? { directStateDir: resolved.stateDir } : {}),
     selector: parsed.shift,
     command: verb,
+    includeHostManaged: true,
   });
   if (target.kind === 'ambiguous' || target.kind === 'not-found') {
-    process.stderr.write(`${target.message}\n`);
+    err(target.message);
     return 1;
   }
   if (target.kind === 'none') {
-    process.stderr.write(`${noDaemonMessage(target.fallbackSocketPath)}\n`);
+    err(noDaemonMessage(target.fallbackSocketPath));
+    return 1;
+  }
+  if (target.kind === 'found' && target.shift.hostManaged === true) {
+    const quotedName = shellQuoteShiftArg(target.shift.status.name);
+    err(
+      `owenloop shift ${verb}: shift '${target.shift.status.name}' is managed by the local host daemon — ` +
+        `update its crews via the Dashboard or run: owenloop shift start <crews...> --name ${quotedName}`,
+    );
     return 1;
   }
   const socketPath = target.kind === 'direct' ? target.socketPath : target.shift.socketPath;
@@ -375,62 +690,219 @@ async function runCrewEdit(verb: 'add' | 'remove', args: string[]): Promise<numb
       const legacyHint = response.error === `unknown operation '${op}'`
         ? " (the running shift daemon is an older version — restart it with 'owenloop shift end' and 'owenloop shift start <crew...>')"
         : '';
-      process.stderr.write(`${response.error}${legacyHint}\n`);
+      err(`${response.error}${legacyHint}`);
       return 1;
     }
-    printJson(response);
+    out(JSON.stringify(response));
     return 0;
   } catch (error) {
     if (error instanceof ShiftClientError && error.absent) {
-      process.stderr.write(`${noDaemonMessage(socketPath)}\n`);
+      err(noDaemonMessage(socketPath));
       return 1;
     }
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    err(error instanceof Error ? error.message : String(error));
     return 1;
   }
 }
 
-async function runEnd(args: string[]): Promise<number> {
+export async function runEnd(args: string[], deps: ShiftCliDeps = {}): Promise<number> {
+  const env = deps.env ?? process.env;
+  const out = deps.out ?? defaultOut;
+  const err = deps.err ?? defaultErr;
   const parsed = parseTargetArgs(args, { allowPositionalShift: true });
   if (parsed.error !== undefined) {
-    process.stderr.write(`owenloop shift end: ${parsed.error}\n`);
-    usage();
+    err(`owenloop shift end: ${parsed.error}`);
+    usage(err);
     return 2;
   }
-  if (rejectUnsupportedDaemonClient('end')) return 1;
-  const resolved = resolveBaseStateDir(parsed.stateDir);
+  if (rejectUnsupportedDaemonClient('end', err)) return 1;
+  const resolved = resolveBaseStateDir(parsed.stateDir, env);
   if (resolved.error !== undefined || resolved.stateDir === undefined) {
-    process.stderr.write(`owenloop shift end: ${resolved.error ?? 'cannot resolve state directory'}\n`);
+    err(`owenloop shift end: ${resolved.error ?? 'cannot resolve state directory'}`);
     return 1;
   }
   const target = await resolveShiftTarget(resolved.stateDir, {
     ...(resolved.pinned === true ? { directStateDir: resolved.stateDir } : {}),
     selector: parsed.shift,
     command: 'end',
+    includeHostManaged: true,
   });
   if (target.kind === 'ambiguous' || target.kind === 'not-found') {
-    process.stderr.write(`${target.message}\n`);
+    err(target.message);
     return 1;
   }
   if (target.kind === 'none') {
-    process.stderr.write(`${noDaemonMessage(target.fallbackSocketPath)}\n`);
+    err(noDaemonMessage(target.fallbackSocketPath));
     return 1;
   }
+
+  if (target.kind === 'found' && target.shift.hostManaged === true) {
+    let settings: ReturnType<typeof loadSettings> | undefined;
+    try {
+      settings = loadSettings(env);
+    } catch {
+      settings = undefined;
+    }
+    const origin = target.shift.status.origin ?? settings?.hubOrigin;
+    if (origin === undefined || origin.trim() === '') {
+      err(
+        `owenloop shift end: shift '${target.shift.status.name}' is managed by the local host daemon, ` +
+          `but its Hub origin could not be determined.`,
+      );
+      return 1;
+    }
+
+    const resolveBearerImpl = deps.resolveBearer ?? resolveBearer;
+    const bearer = await resolveBearerImpl({ principal: 'human', origin, env });
+    if (!bearer.ok) {
+      err(
+        `owenloop shift end: shift '${target.shift.status.name}' is managed by the local host daemon — ` +
+          `${bearer.message}`,
+      );
+      return bearer.code;
+    }
+
+    const account = resolveShiftAccount(undefined, env, settings?.defaultAccount);
+    const requestHostStatusImpl = deps.requestHostStatus ?? requestHostStatus;
+    let hostAgentId: string | undefined;
+    try {
+      const hostStatus = await requestHostStatusImpl(hostSocketPath(resolved.stateDir, account), 1_500);
+      if (normalizeOrigin(hostStatus.origin) === normalizeOrigin(origin)) {
+        hostAgentId = hostStatus.agentId;
+      }
+    } catch {
+      // Best effort: we can still locate the host and shift by id6/account/hostname.
+    }
+
+    const createHubClientImpl = deps.createHubClient ?? createHubClient;
+    const hub = createHubClientImpl({ origin, getToken: async () => bearer.token });
+    if (hub.listHosts === undefined || hub.setHostShiftState === undefined) {
+      err('owenloop shift end: hub client does not support managed host REST methods');
+      return 1;
+    }
+
+    let hostsRes;
+    try {
+      hostsRes = await hub.listHosts();
+    } catch (error) {
+      if (error instanceof HubError && error.status === 404) {
+        err(
+          `owenloop shift end: hub ${origin} does not support managed host REST endpoints (HTTP 404).`,
+        );
+        return 1;
+      }
+      err(
+        `owenloop shift end: failed to list managed hosts on ${origin}: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      );
+      return 1;
+    }
+
+    const currentHostname = deps.hostname?.() ?? osHostname();
+    const targetId6 = basename(target.shift.stateDir);
+    const preferredHost = matchManagedHost(hostsRes.hosts, {
+      ...(hostAgentId !== undefined ? { agentId: hostAgentId } : {}),
+      account,
+      hostname: currentHostname,
+    });
+    const localHostnameHosts = hostsRes.hosts.filter((h) => h.envelope?.hostname === currentHostname);
+    const verifiedLocalHost: HubManagedHostSummary | undefined =
+      (hostAgentId !== undefined ? hostsRes.hosts.find((h) => h.agentId === hostAgentId) : undefined) ??
+      (localHostnameHosts.length === 1 ? localHostnameHosts[0] : undefined);
+
+    let matchedHost: HubManagedHostSummary | undefined;
+    let matchedShift: HubManagedHostShiftSummary | undefined;
+
+    // 1. Match by exact cryptographic id6 first (checking verified local / preferred host first).
+    const id6CandidateHosts: HubManagedHostSummary[] = [];
+    if (verifiedLocalHost !== undefined) id6CandidateHosts.push(verifiedLocalHost);
+    if (preferredHost !== undefined && preferredHost !== verifiedLocalHost) {
+      id6CandidateHosts.push(preferredHost);
+    }
+    for (const candidateHost of id6CandidateHosts) {
+      const byId6 = hostShiftsOf(candidateHost).find((s) => deriveHostShiftId6(s.id) === targetId6);
+      if (byId6 !== undefined) {
+        matchedHost = candidateHost;
+        matchedShift = byId6;
+        break;
+      }
+    }
+
+    // 2. Scan all hosts for a unique cryptographic id6 match before any name fallback.
+    if (matchedHost === undefined || matchedShift === undefined) {
+      const id6Matches: Array<{ host: HubManagedHostSummary; shift: HubManagedHostShiftSummary }> = [];
+      for (const host of hostsRes.hosts) {
+        for (const shift of hostShiftsOf(host)) {
+          if (deriveHostShiftId6(shift.id) === targetId6) {
+            id6Matches.push({ host, shift });
+          }
+        }
+      }
+      if (id6Matches.length === 1) {
+        matchedHost = id6Matches[0]!.host;
+        matchedShift = id6Matches[0]!.shift;
+      }
+    }
+
+    // 3. Allow name fallback ONLY when the host is verified to be this local host
+    //    (matched by same-origin local hostAgentId or unique envelope.hostname === currentHostname).
+    if ((matchedHost === undefined || matchedShift === undefined) && verifiedLocalHost !== undefined) {
+      const byName = hostShiftsOf(verifiedLocalHost).find((s) => s.name === target.shift.status.name);
+      if (byName !== undefined) {
+        matchedHost = verifiedLocalHost;
+        matchedShift = byName;
+      }
+    }
+
+    if (matchedHost === undefined || matchedShift === undefined) {
+      err(
+        `owenloop shift end: could not find managed shift '${target.shift.status.name}' on ${origin}.`,
+      );
+      return 1;
+    }
+
+    try {
+      await hub.setHostShiftState(matchedHost.agentId, matchedShift.id, {
+        desiredState: 'stopped',
+        expectedRevision: matchedShift.revision,
+      });
+    } catch (error) {
+      err(
+        `owenloop shift end: failed to stop managed shift '${target.shift.status.name}' on ${origin}: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      );
+      return 1;
+    }
+
+    out(
+      JSON.stringify({
+        ok: true,
+        ended: true,
+        managed: true,
+        hostAgentId: matchedHost.agentId,
+        shiftId: matchedShift.id,
+        name: target.shift.status.name,
+        desiredState: 'stopped',
+      }),
+    );
+    return 0;
+  }
+
   const socketPath = target.kind === 'direct' ? target.socketPath : target.shift.socketPath;
   try {
     const response = await requestShift(socketPath, { op: 'end' });
     if (isShiftError(response)) {
-      process.stderr.write(`${response.error}\n`);
+      err(response.error);
       return 1;
     }
-    printJson(response);
+    out(JSON.stringify(response));
     return 0;
   } catch (error) {
     if (error instanceof ShiftClientError && error.absent) {
-      process.stderr.write(`${noDaemonMessage(socketPath)}\n`);
+      err(noDaemonMessage(socketPath));
       return 1;
     }
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    err(error instanceof Error ? error.message : String(error));
     return 1;
   }
 }
@@ -963,34 +1435,23 @@ export async function runLogs(args: string[], deps: ShiftLogsDeps = {}): Promise
   });
 }
 
-export async function run(args: string[]): Promise<number> {
+export async function run(args: string[], deps: ShiftCliDeps = {}): Promise<number> {
+  const err = deps.err ?? defaultErr;
   const [command, ...rest] = args;
   if (command === undefined || command === '--help' || command === '-h' || command === 'help') {
-    usage();
+    usage(err);
     return command === undefined ? 2 : 0;
   }
-  if (command === 'start') {
-    const parsed = parseStartArgs(rest);
-    if (parsed.error !== undefined) {
-      process.stderr.write(`owenloop shift start: ${parsed.error}\n`);
-      usage();
-      return 2;
-    }
-    return runShiftRuntime(parsed, {
-      daemon: true,
-      managedStateDir: parsed.stateDir === undefined,
-      role: 'shift',
-    });
-  }
-  if (command === 'list') return runList(rest);
-  if (command === 'status') return runStatus(rest);
-  if (command === 'add') return runCrewEdit('add', rest);
-  if (command === 'remove') return runCrewEdit('remove', rest);
-  if (command === 'next') return runNext(rest);
-  if (command === 'logs') return runLogs(rest);
-  if (command === 'end') return runEnd(rest);
-  process.stderr.write(`owenloop shift: unknown command '${command}'\n`);
-  usage();
+  if (command === 'start') return runStart(rest, deps);
+  if (command === 'list') return runList(rest, deps);
+  if (command === 'status') return runStatus(rest, deps);
+  if (command === 'add') return runCrewEdit('add', rest, deps);
+  if (command === 'remove') return runCrewEdit('remove', rest, deps);
+  if (command === 'next') return runNext(rest, deps);
+  if (command === 'logs') return runLogs(rest, deps);
+  if (command === 'end') return runEnd(rest, deps);
+  err(`owenloop shift: unknown command '${command}'`);
+  usage(err);
   return 2;
 }
 

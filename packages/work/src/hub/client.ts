@@ -38,11 +38,14 @@ import type {
   HostEnvelope,
   HostEnvelopeResponse,
   ListHarnessModelsResponse,
+  ListHostsResponse,
   ListPendingApprovalsResponse,
   ReportHostStateRequest,
   ReportHostStateResponse,
   RequestApprovalRequest,
   RequestApprovalResponse,
+  SetHostShiftStateRequest,
+  SetHostShiftStateResponse,
   GetOrderRequest,
   GetOrderResponse,
   HeartbeatRequest,
@@ -61,6 +64,8 @@ import type {
   ReportResolutionResponse,
   SubmitRequest,
   SubmitResponse,
+  UpsertHostShiftRequest,
+  UpsertHostShiftResponse,
   WakeResponse,
   WhatsNextRequest,
   WhatsNextResponse,
@@ -78,6 +83,8 @@ export interface HubClientOptions {
   reviewerFeedback?: boolean;
   /** Defer exclusive reoffers that are incomplete because a sibling is held. */
   completeGroups?: boolean;
+  /** Optional sink for non-fatal client compatibility notices (defaults to stderr). */
+  warn?: (line: string) => void;
 }
 
 export interface HubClient {
@@ -149,6 +156,21 @@ export interface HubClient {
   getDesiredShifts?(signal?: AbortSignal): Promise<DesiredShiftsResponse>;
   /** Standing host supervisor: report observed child shift states and policy denials. */
   reportHostState?(req: ReportHostStateRequest, signal?: AbortSignal): Promise<ReportHostStateResponse>;
+  /** Human REST API: list managed hosts visible to the authenticated human operator. */
+  listHosts?(signal?: AbortSignal): Promise<ListHostsResponse>;
+  /** Human REST API: create or update a desired managed shift on a host. */
+  upsertHostShift?(
+    agentId: string,
+    req: UpsertHostShiftRequest,
+    signal?: AbortSignal,
+  ): Promise<UpsertHostShiftResponse>;
+  /** Human REST API: transition a managed shift's desiredState (e.g. 'stopped'). */
+  setHostShiftState?(
+    agentId: string,
+    shiftId: string,
+    req: SetHostShiftStateRequest,
+    signal?: AbortSignal,
+  ): Promise<SetHostShiftStateResponse>;
   /**
    * Store opaque bytes as a file artifact and return the envelope naming them.
    *
@@ -163,6 +185,11 @@ export interface HubClient {
 export function createHubClient(opts: HubClientOptions): HubClient {
   const base = opts.origin.replace(/\/+$/, '');
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+  const warn = opts.warn ?? ((line: string): void => {
+    process.stderr.write(`${line}\n`);
+  });
+  let omitAllowedScopesCompat = false;
+  let warnedAllowedScopesCompat = false;
 
   async function authHeaders(): Promise<Record<string, string>> {
     const token = await opts.getToken();
@@ -342,7 +369,7 @@ export function createHubClient(opts: HubClientOptions): HubClient {
       }
       const maxConcurrentAgents = env.policy.maxConcurrentAgents ?? 4;
       const dispatchCap = env.policy.dispatchCap ?? Math.max(4, maxConcurrentAgents);
-      const wireEnvelope = {
+      const buildWireEnvelope = (includeAllowedScopes: boolean): Record<string, unknown> => ({
         ...(env.hostId !== undefined ? { hostId: env.hostId } : {}),
         hostname: env.hostname,
         platform: env.platform,
@@ -350,6 +377,9 @@ export function createHubClient(opts: HubClientOptions): HubClient {
         policy: {
           remoteControl: env.policy.remoteControl,
           allowedCrews: [...env.policy.allowedCrews],
+          ...(includeAllowedScopes && env.policy.allowedScopes !== undefined
+            ? { allowedScopes: [...env.policy.allowedScopes] }
+            : {}),
           allowedCapabilities: env.policy.allowedCapabilities !== undefined ? [...env.policy.allowedCapabilities] : [],
           allowedHarnesses: normalizedHarnesses,
           installedHarnesses: [...env.policy.installedHarnesses],
@@ -368,8 +398,28 @@ export function createHubClient(opts: HubClientOptions): HubClient {
             ? { localAllowedOperators: [...env.policy.localAllowedOperators] }
             : {}),
         },
-      };
-      const res = await post<unknown>('host/envelope', wireEnvelope, signal);
+      });
+      const sendingAllowedScopes = env.policy.allowedScopes !== undefined && !omitAllowedScopesCompat;
+      let res: unknown;
+      try {
+        res = await post<unknown>('host/envelope', buildWireEnvelope(sendingAllowedScopes), signal);
+      } catch (error) {
+        const shouldRetryWithoutAllowedScopes =
+          sendingAllowedScopes &&
+          error instanceof HubError &&
+          error.status === 400 &&
+          error.code === 'managed_host_input_invalid' &&
+          /allowedScopes/i.test(error.message);
+        if (!shouldRetryWithoutAllowedScopes) throw error;
+        omitAllowedScopesCompat = true;
+        if (!warnedAllowedScopesCompat) {
+          warnedAllowedScopesCompat = true;
+          warn(
+            'owenloop host: hub rejected allowedScopes in host envelope (older Hub); retrying without allowedScopes',
+          );
+        }
+        res = await post<unknown>('host/envelope', buildWireEnvelope(false), signal);
+      }
       if (typeof res !== 'object' || res === null || Array.isArray(res) || (res as Record<string, unknown>)['ok'] !== true) {
         throw new HubError(200, 'malformed /api/host/envelope response: expected object with ok: true', 'malformed_response');
       }
@@ -434,6 +484,40 @@ export function createHubClient(opts: HubClientOptions): HubClient {
         throw new HubError(200, 'malformed /api/host/report_state response: expected object with ok: true', 'malformed_response');
       }
       return res as ReportHostStateResponse;
+    },
+    listHosts: async (signal) => {
+      const res = await get<unknown>('hosts', undefined, signal);
+      if (
+        typeof res !== 'object' ||
+        res === null ||
+        Array.isArray(res) ||
+        !Array.isArray((res as Record<string, unknown>)['hosts'])
+      ) {
+        throw new HubError(200, 'malformed /api/hosts response: expected object with hosts[]', 'malformed_response');
+      }
+      return res as ListHostsResponse;
+    },
+    upsertHostShift: async (agentId, req, signal) => {
+      const res = await post<unknown>(`hosts/${encodeURIComponent(agentId)}/shifts`, req, signal);
+      if (typeof res !== 'object' || res === null || Array.isArray(res)) {
+        throw new HubError(200, 'malformed /api/hosts/:agentId/shifts response: expected object', 'malformed_response');
+      }
+      return res as UpsertHostShiftResponse;
+    },
+    setHostShiftState: async (agentId, shiftId, req, signal) => {
+      const res = await post<unknown>(
+        `hosts/${encodeURIComponent(agentId)}/shifts/${encodeURIComponent(shiftId)}/state`,
+        req,
+        signal,
+      );
+      if (typeof res !== 'object' || res === null || Array.isArray(res)) {
+        throw new HubError(
+          200,
+          'malformed /api/hosts/:agentId/shifts/:shiftId/state response: expected object',
+          'malformed_response',
+        );
+      }
+      return res as SetHostShiftStateResponse;
     },
     putFileArtifact: (req) => postBytes<PutFileArtifactResponse>('/api/file-artifacts', req),
   };

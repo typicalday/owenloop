@@ -697,3 +697,155 @@ test('whatsNext forwards optional worker_kinds and serve_scopes and omits them w
   assert.equal(Object.hasOwn(captured[1]!.body as object, 'worker_kinds'), false);
   assert.equal(Object.hasOwn(captured[1]!.body as object, 'serve_scopes'), false);
 });
+
+test('postHostEnvelope sends allowedScopes, retries once on older-Hub 400 managed_host_input_invalid, and does not retry unrelated 400s', async () => {
+  const baseEnvelope = {
+    hostname: 'mac-studio',
+    platform: 'darwin',
+    cliVersion: '0.5.80',
+    policy: {
+      remoteControl: true,
+      allowedCrews: ['crew-a'],
+      allowedScopes: ['repo-a', 'repo-b'],
+      installedHarnesses: ['harness-one'],
+      allowCommandLane: false as const,
+      defPolicy: 'enforce' as const,
+      artifactPolicy: 'enforce' as const,
+      permissionModeCeiling: 'auto-safe' as const,
+      allowedWorkdirRootsConfigured: true,
+      defApprovalMode: 'pinned' as const,
+      approvedSignerKeyIds: [],
+      pinnedDefDigests: ['a'.repeat(64)],
+      allowHubAutoFetch: false,
+    },
+  };
+
+  // 1. Modern Hub accepts allowedScopes on first POST
+  const modernCaptured: Captured[] = [];
+  const modernClient = createHubClient({
+    origin: 'https://hub.example',
+    getToken: async () => 'tok-123',
+    fetchImpl: fakeFetch(modernCaptured, { body: { ok: true } }),
+  });
+  await modernClient.postHostEnvelope!(baseEnvelope);
+  assert.equal(modernCaptured.length, 1);
+  assert.deepEqual((modernCaptured[0]!.body as { policy: { allowedScopes?: string[] } }).policy.allowedScopes, [
+    'repo-a',
+    'repo-b',
+  ]);
+
+  // 2. Older Hub returns HTTP 400 managed_host_input_invalid mentioning allowedScopes -> single retry + one-time warning + cached downgrade
+  const retryBodies: Array<Record<string, unknown>> = [];
+  const warnings: string[] = [];
+  let attempt = 0;
+  const legacyClient = createHubClient({
+    origin: 'https://hub.example',
+    getToken: async () => 'tok-123',
+    warn: (line) => warnings.push(line),
+    fetchImpl: async (_url, init) => {
+      attempt += 1;
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      retryBodies.push(parsed);
+      if (attempt === 1) {
+        return new Response(
+          JSON.stringify({
+            error: 'managed_host_input_invalid',
+            message: 'unknown field policy.allowedScopes',
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  const res1 = await legacyClient.postHostEnvelope!(baseEnvelope);
+  assert.equal(res1.ok, true);
+  assert.equal(retryBodies.length, 2);
+  assert.deepEqual((retryBodies[0]!['policy'] as Record<string, unknown>)['allowedScopes'], ['repo-a', 'repo-b']);
+  assert.equal(Object.hasOwn(retryBodies[1]!['policy'] as object, 'allowedScopes'), false);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /allowedScopes/);
+
+  // Subsequent call uses cached downgrade (no extra 400 retry or duplicate warning)
+  const res2 = await legacyClient.postHostEnvelope!(baseEnvelope);
+  assert.equal(res2.ok, true);
+  assert.equal(retryBodies.length, 3);
+  assert.equal(Object.hasOwn(retryBodies[2]!['policy'] as object, 'allowedScopes'), false);
+  assert.equal(warnings.length, 1);
+
+  // 3. Unrelated HTTP 400 is NOT retried
+  let unrelatedCalls = 0;
+  const unrelatedClient = createHubClient({
+    origin: 'https://hub.example',
+    getToken: async () => 'tok-123',
+    fetchImpl: async () => {
+      unrelatedCalls += 1;
+      return new Response(
+        JSON.stringify({ error: 'managed_host_input_invalid', message: 'policy.allowedCrews must be non-empty' }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  await assert.rejects(unrelatedClient.postHostEnvelope!(baseEnvelope), (err: unknown) => {
+    assert.ok(err instanceof HubError);
+    assert.equal(err.status, 400);
+    assert.equal(err.code, 'managed_host_input_invalid');
+    return true;
+  });
+  assert.equal(unrelatedCalls, 1);
+});
+
+test('hub client: listHosts, upsertHostShift, and setHostShiftState wire shapes and URL encoding', async () => {
+  const captured: Captured[] = [];
+  const cList = client(fakeFetch(captured, { body: { ok: true, hosts: [{ agentId: 'agt/1' }] } }));
+  const hostsRes = await cList.listHosts!();
+  assert.equal(hostsRes.hosts.length, 1);
+  assert.equal(captured[0]!.method, 'GET');
+  assert.equal(captured[0]!.url, 'https://hub.example/api/hosts');
+
+  const cUpsert = client(fakeFetch(captured, { body: { ok: true, shiftId: 's/2', revision: 2 } }));
+  const upsertRes = await cUpsert.upsertHostShift!('agt/1', {
+    shiftId: 's/2',
+    expectedRevision: 1,
+    name: 'primary',
+    crews: ['delivery'],
+    scopes: ['repo-a'],
+    maxConcurrentAgents: 2,
+    dispatchCap: 4,
+    desiredState: 'running',
+  });
+  assert.equal(upsertRes.revision, 2);
+  assert.equal(captured[1]!.method, 'POST');
+  assert.equal(captured[1]!.url, 'https://hub.example/api/hosts/agt%2F1/shifts');
+  assert.deepEqual(captured[1]!.body, {
+    shiftId: 's/2',
+    expectedRevision: 1,
+    name: 'primary',
+    crews: ['delivery'],
+    scopes: ['repo-a'],
+    maxConcurrentAgents: 2,
+    dispatchCap: 4,
+    desiredState: 'running',
+  });
+
+  const cState = client(fakeFetch(captured, { body: { ok: true, revision: 3 } }));
+  const stateRes = await cState.setHostShiftState!('agt/1', 's/2', {
+    desiredState: 'stopped',
+    expectedRevision: 2,
+  });
+  assert.equal(stateRes.revision, 3);
+  assert.equal(captured[2]!.method, 'POST');
+  assert.equal(captured[2]!.url, 'https://hub.example/api/hosts/agt%2F1/shifts/s%2F2/state');
+  assert.deepEqual(captured[2]!.body, { desiredState: 'stopped', expectedRevision: 2 });
+
+  // Malformed /api/hosts response fails closed
+  const badHosts = client(fakeFetch(captured, { body: { ok: true } }));
+  await assert.rejects(badHosts.listHosts!(), (err: unknown) => {
+    assert.ok(err instanceof HubError);
+    assert.equal(err.code, 'malformed_response');
+    return true;
+  });
+});

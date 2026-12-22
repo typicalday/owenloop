@@ -67,6 +67,7 @@ export interface HostLoopOptions {
 }
 
 export interface HostLoopStatusSnapshot {
+  agentId?: string;
   revision: number;
   shifts: ObservedShiftReport[];
 }
@@ -177,6 +178,7 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
   let lastDesiredSignature: string | undefined;
   let lastSyncMono = -Infinity;
   let lastRosterSyncMono = -Infinity;
+  let lastAgentId: string | undefined;
   let lastRevision = 0;
   let lastReports: ObservedShiftReport[] = [];
 
@@ -230,9 +232,13 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
         throw new Error('hub client does not support postHostEnvelope');
       }
       try {
-        await boundedHubCall('host postHostEnvelope', (signal) =>
+        const envRes = await boundedHubCall('host postHostEnvelope', (signal) =>
           opts.hub.postHostEnvelope!(opts.envelope, signal),
         );
+        const envAgentId = (envRes as Record<string, unknown>)['agentId'];
+        if (typeof envAgentId === 'string' && envAgentId.trim() !== '') {
+          lastAgentId = envAgentId.trim();
+        }
         envelopePosted = true;
       } catch (error) {
         if (stopped || stopAbort.signal.aborted) return;
@@ -293,6 +299,9 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
       const response = await boundedHubCall('host getDesiredShifts', (signal) =>
         opts.hub.getDesiredShifts!(signal),
       );
+      if (typeof response.agentId === 'string' && response.agentId.trim() !== '') {
+        lastAgentId = response.agentId.trim();
+      }
       desiredShifts = response.shifts;
       desiredRevision = response.revision;
     } catch (error) {
@@ -424,6 +433,7 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
     iterate,
     stop,
     getStatusSnapshot: () => ({
+      ...(lastAgentId !== undefined ? { agentId: lastAgentId } : {}),
       revision: lastRevision,
       shifts: lastReports.map((r) => ({ ...r })),
     }),

@@ -811,6 +811,7 @@ export interface HostEnvelopeHarnessRule {
 export interface HostEnvelopePolicy {
   remoteControl: boolean;
   allowedCrews: string[];
+  allowedScopes?: string[];
   allowedCapabilities?: string[];
   allowedHarnesses?: Record<string, HostEnvelopeHarnessRule>;
   installedHarnesses: string[];
@@ -902,6 +903,67 @@ export interface ReportHostStateRequest {
 
 export interface ReportHostStateResponse {
   ok: true;
+  [key: string]: unknown;
+}
+
+export interface HubManagedHostShiftSummary {
+  id: string;
+  name: string;
+  desiredState: DesiredShiftState;
+  crews: string[];
+  scopes?: string[];
+  maxConcurrentAgents?: number | null;
+  dispatchCap?: number | null;
+  revision: number;
+  [key: string]: unknown;
+}
+
+export interface HubManagedHostSummary {
+  agentId: string;
+  agentName?: string;
+  name?: string;
+  revision?: number;
+  envelope?: Partial<HostEnvelope>;
+  shifts?: HubManagedHostShiftSummary[];
+  desiredShifts?: HubManagedHostShiftSummary[];
+  [key: string]: unknown;
+}
+
+export interface ListHostsResponse {
+  ok?: true;
+  hosts: HubManagedHostSummary[];
+  [key: string]: unknown;
+}
+
+export interface UpsertHostShiftRequest {
+  shiftId?: string;
+  expectedRevision?: number;
+  name: string;
+  crews: string[];
+  scopes?: string[];
+  maxConcurrentAgents?: number;
+  dispatchCap?: number;
+  desiredState: 'running';
+}
+
+export interface UpsertHostShiftResponse {
+  ok?: true;
+  shift?: HubManagedHostShiftSummary;
+  shiftId?: string;
+  id?: string;
+  revision?: number;
+  [key: string]: unknown;
+}
+
+export interface SetHostShiftStateRequest {
+  desiredState: DesiredShiftState;
+  expectedRevision: number;
+}
+
+export interface SetHostShiftStateResponse {
+  ok?: true;
+  shift?: HubManagedHostShiftSummary;
+  revision?: number;
   [key: string]: unknown;
 }
 

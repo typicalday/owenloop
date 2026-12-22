@@ -12,7 +12,7 @@
  *  - Valid `stopped`: sends `end` if running (detached in-flight workers finish their leases).
  *  - Any running child shift under `h/*` not in the desired set is ended.
  */
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -37,6 +37,7 @@ import { isShiftError, type ShiftStatus } from '../shift/protocol.ts';
 import { hostManagedShiftsRoot, hostShiftDir } from '../shift/state.ts';
 import { normalizeScopes, scopesWidenedOrCleared } from '../shift/scopes.ts';
 import { readSecureLocalFile, type HostPolicy } from './policy.ts';
+import type { HostGithubAuthMode } from './service.ts';
 import {
   buildHostPolicySnapshot,
   HOST_POLICY_SNAPSHOT_ENV,
@@ -498,6 +499,89 @@ export async function discoverObservedHostShifts(
   return found;
 }
 
+export const DEFAULT_GH_AUTH_TIMEOUT_MS = 5_000;
+
+export type ExecGhAuthTokenFn = (env: NodeJS.ProcessEnv, timeoutMs: number) => Promise<string>;
+
+/**
+ * Redact GitHub PATs, OAuth tokens, and bearer/token credential values from
+ * diagnostic strings so failed `gh auth token` calls never leak secrets to logs.
+ */
+export function redactGithubSecrets(text: string): string {
+  return text
+    .replace(/gh[pousr]_[A-Za-z0-9_]+/g, '<redacted>')
+    .replace(/github_pat_[A-Za-z0-9_]+/g, '<redacted>')
+    .replace(/\bBearer\s+\S+/gi, 'Bearer <redacted>')
+    .replace(/\b(token\s*[=:]\s*|\btoken\s+)\S+/gi, '$1<redacted>');
+}
+
+function defaultExecGhAuthToken(env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string> {
+  return new Promise<string>((resolvePromise, reject) => {
+    execFile(
+      'gh',
+      ['auth', 'token'],
+      {
+        timeout: timeoutMs,
+        maxBuffer: 64 * 1024,
+        env,
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        if (error !== null) {
+          const stderrText = typeof stderr === 'string' ? stderr.trim() : '';
+          const detail = stderrText.length > 0 ? `${error.message}: ${stderrText}` : error.message;
+          reject(new Error(redactGithubSecrets(detail)));
+          return;
+        }
+        resolvePromise(typeof stdout === 'string' ? stdout.trim() : '');
+      },
+    );
+  });
+}
+
+/**
+ * Resolve child-shift GitHub auth environment strictly in memory according to
+ * `HostGithubAuthMode` (`'env' | 'none' | 'gh'`). Never writes tokens to disk,
+ * snapshots, or logs, and continues non-fatally if `gh auth token` fails.
+ */
+export async function resolveManagedShiftGithubEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  mode: HostGithubAuthMode,
+  deps: {
+    execGhAuthToken?: ExecGhAuthTokenFn;
+    err?: (line: string) => void;
+    timeoutMs?: number;
+  } = {},
+): Promise<NodeJS.ProcessEnv> {
+  const childEnv: NodeJS.ProcessEnv = { ...baseEnv };
+  if (mode === 'env') {
+    return childEnv;
+  }
+  if (mode === 'none') {
+    delete childEnv['GH_TOKEN'];
+    delete childEnv['GITHUB_TOKEN'];
+    return childEnv;
+  }
+  const existing = baseEnv['GH_TOKEN'];
+  if (existing !== undefined && existing.trim() !== '') {
+    return childEnv;
+  }
+  const execGh = deps.execGhAuthToken ?? defaultExecGhAuthToken;
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_GH_AUTH_TIMEOUT_MS;
+  try {
+    const token = (await execGh(baseEnv, timeoutMs)).trim();
+    if (token.length > 0) {
+      childEnv['GH_TOKEN'] = token;
+    } else {
+      deps.err?.('owenloop host: gh auth token returned empty output; continuing without GH_TOKEN');
+    }
+  } catch (error) {
+    const detail = redactGithubSecrets(error instanceof Error ? error.message : String(error));
+    deps.err?.(`owenloop host: gh auth token failed (${detail}); continuing without GH_TOKEN`);
+  }
+  return childEnv;
+}
+
 export interface DefaultReconcilerOptions {
   policy: HostPolicy;
   baseStateDir: string;
@@ -508,6 +592,9 @@ export interface DefaultReconcilerOptions {
   pollIntervalMs?: number;
   spawnTimeoutMs?: number;
   socketTimeoutMs?: number;
+  githubAuth?: HostGithubAuthMode;
+  execGhAuthToken?: ExecGhAuthTokenFn;
+  ghAuthTimeoutMs?: number;
   err?: (line: string) => void;
 }
 
@@ -629,8 +716,17 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
 
       const args = buildManagedShiftSpawnArgs(bin, params, opts);
 
+      const resolvedGithubEnv = await resolveManagedShiftGithubEnv(
+        baseEnv,
+        opts.githubAuth ?? 'env',
+        {
+          ...(opts.execGhAuthToken !== undefined ? { execGhAuthToken: opts.execGhAuthToken } : {}),
+          ...(opts.err !== undefined ? { err: opts.err } : {}),
+          ...(opts.ghAuthTimeoutMs !== undefined ? { timeoutMs: opts.ghAuthTimeoutMs } : {}),
+        },
+      );
       const childEnv: NodeJS.ProcessEnv = {
-        ...baseEnv,
+        ...resolvedGithubEnv,
         [HOST_POLICY_SNAPSHOT_ENV]: params.snapshotPath,
         [HOST_SHIFT_CONTROL_TOKEN_ENV]: controlToken,
       };
