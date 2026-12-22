@@ -291,11 +291,21 @@ function matchManagedHost(
   opts: { agentId?: string; account: string; hostname: string },
 ): HubManagedHostSummary | undefined {
   if (opts.agentId !== undefined) {
-    const byId = hosts.find((h) => h.agentId === opts.agentId);
-    if (byId !== undefined) return byId;
+    // When the local host daemon already reported its Hub agentId, fail closed if
+    // that agentId is absent rather than falling through to a different host.
+    return hosts.find((h) => h.agentId === opts.agentId);
   }
-  const byAccount = hosts.find((h) => h.agentName === opts.account || h.name === opts.account);
-  if (byAccount !== undefined) return byAccount;
+  const byAccount = hosts.filter((h) => h.agentName === opts.account || h.name === opts.account);
+  if (byAccount.length === 1) {
+    const candidate = byAccount[0]!;
+    if (candidate.envelope?.hostname === undefined || candidate.envelope.hostname === opts.hostname) {
+      return candidate;
+    }
+    // Explicit hostname conflict with this machine — never route to a remote host.
+  } else if (byAccount.length > 1) {
+    const byAccountAndHost = byAccount.filter((h) => h.envelope?.hostname === opts.hostname);
+    return byAccountAndHost.length === 1 ? byAccountAndHost[0] : undefined;
+  }
   const byHostname = hosts.filter((h) => h.envelope?.hostname === opts.hostname);
   if (byHostname.length === 1) return byHostname[0];
   return undefined;

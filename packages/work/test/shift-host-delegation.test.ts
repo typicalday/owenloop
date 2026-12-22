@@ -1119,3 +1119,166 @@ test('shift end never misroutes across hosts with shared shift names and guards 
     }
   });
 });
+
+test('shift start never misroutes across hosts when agentId is absent from Hub or unset with remote account collisions', async () => {
+  await withTempSocketRoot('s-xs-', async (dir) => {
+    let hub: Awaited<ReturnType<typeof startMockHostHub>> | undefined;
+    let hostServer: Awaited<ReturnType<typeof startHostStatusServer>> | undefined;
+    try {
+      const hostsList: HubManagedHostSummary[] = [
+        {
+          agentId: 'agt_remote_a',
+          agentName: 'default',
+          envelope: { hostname: 'mac-a' },
+          shifts: [],
+        },
+        {
+          agentId: 'agt_other_on_b',
+          agentName: 'other',
+          envelope: { hostname: 'mac-b' },
+          shifts: [],
+        },
+      ];
+      hub = await startMockHostHub({ hosts: hostsList });
+
+      const env = makeTestEnv(dir);
+      await storeCredential(
+        { env },
+        hub.origin,
+        { principal: 'human' },
+        { kind: 'oauth-pasted', accessToken: 'human-xs-tok' },
+      );
+
+      const baseStateDir = resolveStateDir(env, undefined);
+      let reportedAgentId: string | undefined = 'agt_local_missing';
+      hostServer = await startHostStatusServer({
+        account: 'default',
+        socketPath: hostSocketPath(baseStateDir, 'default'),
+        getStatus: (): HostStatusResponse => ({
+          account: 'default',
+          origin: hub!.origin,
+          pid: process.pid,
+          startedAt: Date.now(),
+          policyPath: join(dir, 'host-policy.json'),
+          revision: 1,
+          shifts: [],
+          ...(reportedAgentId !== undefined ? { agentId: reportedAgentId } : {}),
+        }),
+      });
+
+      let standaloneCalls = 0;
+      const fakeStandalone = async (): Promise<number> => {
+        standaloneCalls += 1;
+        return 0;
+      };
+
+      // (a) Local host status reports a known agentId absent from /api/hosts:
+      //     MUST fail closed rather than falling through to remote 'default' or another agentId on 'mac-b'.
+      const errA: string[] = [];
+      const codeA = await runStart(['delivery', '--name', 'primary', '--origin', hub.origin], {
+        env,
+        out: () => {},
+        err: (l) => errA.push(l),
+        hostname: () => 'mac-b',
+        cwd: () => dir,
+        runShiftRuntime: fakeStandalone,
+      });
+      assert.equal(codeA, 1);
+      assert.match(errA.join('\n'), /no matching host was found/i);
+      assert.equal(standaloneCalls, 0);
+      assert.equal(
+        hub.requests.filter((r) => r.method === 'POST').length,
+        0,
+        'must not POST to any host when known agentId is absent',
+      );
+
+      // (b1) hostStatus.agentId is undefined; remote host 'mac-a' has agentName 'default'
+      //      while local host 'mac-b' has a distinct agentName -> targets 'mac-b', never 'mac-a'.
+      reportedAgentId = undefined;
+      const outB1: string[] = [];
+      const errB1: string[] = [];
+      const codeB1 = await runStart(['delivery', '--name', 'primary', '--origin', hub.origin], {
+        env,
+        out: (l) => outB1.push(l),
+        err: (l) => errB1.push(l),
+        hostname: () => 'mac-b',
+        cwd: () => dir,
+        runShiftRuntime: fakeStandalone,
+      });
+      assert.equal(codeB1, 0, errB1.join('\n'));
+      assert.equal(standaloneCalls, 0);
+      const postB1 = hub.requests.filter((r) => r.method === 'POST');
+      assert.equal(postB1.length, 1);
+      assert.equal(postB1[0]!.url, '/api/hosts/agt_other_on_b/shifts');
+
+      // (b2) hostStatus.agentId is undefined; ONLY remote 'default' host on 'mac-a' exists ('mac-b' absent)
+      //      -> fails closed, never POSTs to 'mac-a' and spawns no standalone shift.
+      hostsList.splice(1, 1);
+      const errB2: string[] = [];
+      const codeB2 = await runStart(['delivery', '--name', 'secondary', '--origin', hub.origin], {
+        env,
+        out: () => {},
+        err: (l) => errB2.push(l),
+        hostname: () => 'mac-b',
+        cwd: () => dir,
+        runShiftRuntime: fakeStandalone,
+      });
+      assert.equal(codeB2, 1);
+      assert.equal(standaloneCalls, 0);
+      assert.equal(
+        hub.requests.filter((r) => r.url === '/api/hosts/agt_remote_a/shifts').length,
+        0,
+        'must never POST to remote host mac-a',
+      );
+
+      // (b3) Multiple hosts with agentName 'default' (one on 'mac-a', one on 'mac-b')
+      //      -> narrows uniquely by hostname to 'mac-b'.
+      hostsList.push({
+        agentId: 'agt_local_default_b',
+        agentName: 'default',
+        envelope: { hostname: 'mac-b' },
+        shifts: [],
+      });
+      const codeB3 = await runStart(['delivery', '--name', 'narrowed', '--origin', hub.origin], {
+        env,
+        out: () => {},
+        err: () => {},
+        hostname: () => 'mac-b',
+        cwd: () => dir,
+        runShiftRuntime: fakeStandalone,
+      });
+      assert.equal(codeB3, 0);
+      assert.equal(
+        hub.requests.filter((r) => r.url === '/api/hosts/agt_local_default_b/shifts').length,
+        1,
+      );
+      assert.equal(
+        hub.requests.filter((r) => r.url === '/api/hosts/agt_remote_a/shifts').length,
+        0,
+      );
+
+      // (b4) Multiple 'default' hosts sharing the same hostname 'mac-b' (ambiguous) -> fails closed.
+      hostsList.push({
+        agentId: 'agt_local_default_b2',
+        agentName: 'default',
+        envelope: { hostname: 'mac-b' },
+        shifts: [],
+      });
+      const postsBeforeB4 = hub.requests.filter((r) => r.method === 'POST').length;
+      const codeB4 = await runStart(['delivery', '--name', 'ambiguous', '--origin', hub.origin], {
+        env,
+        out: () => {},
+        err: () => {},
+        hostname: () => 'mac-b',
+        cwd: () => dir,
+        runShiftRuntime: fakeStandalone,
+      });
+      assert.equal(codeB4, 1);
+      assert.equal(standaloneCalls, 0);
+      assert.equal(hub.requests.filter((r) => r.method === 'POST').length, postsBeforeB4);
+    } finally {
+      await hostServer?.close();
+      await hub?.close();
+    }
+  });
+});
