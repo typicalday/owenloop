@@ -1,5 +1,5 @@
 /**
- * Public `owenloop host init|start|status|approve|revoke` command surface.
+ * Public `owenloop host init|start|status|install|uninstall|approve|revoke` command surface.
  *
  * Security-critical startup order for `owenloop host start`:
  *  1. Validate arguments & platform.
@@ -38,6 +38,12 @@ import {
   startHostStatusServer,
   type HostStatusResponse,
 } from '../host/server.ts';
+import {
+  installHostService,
+  isHostGithubAuthMode,
+  uninstallHostService,
+  type HostGithubAuthMode,
+} from '../host/service.ts';
 import { createHubClient } from '../hub/client.ts';
 import type { HostEnvelope } from '../hub/types.ts';
 import { syncHubRosterCache, withHubRosterSyncTimeout } from '../settings/hub-roster-cache.ts';
@@ -53,6 +59,8 @@ function usage(): void {
     'usage: owenloop host init [--policy <abs-path>]\n' +
       '       owenloop host start [--policy <abs-path>] [--as <account>] [--origin <url>]\n' +
       '       owenloop host status [--as <account>]\n' +
+      '       owenloop host install [--as <account>] [--policy <abs-path>] [--origin <url>] [--github-auth gh|env|none] [--dry-run]\n' +
+      '       owenloop host uninstall [--as <account>] [--dry-run]\n' +
       '       owenloop host approve <defDigest> [--steps a,b|*] [--policy <abs-path>]\n' +
       '       owenloop host revoke <defDigest> [--policy <abs-path>]\n',
   );
@@ -497,6 +505,169 @@ async function runStart(args: string[]): Promise<number> {
   }
 }
 
+async function runInstall(args: string[]): Promise<number> {
+  let asFlag: string | undefined;
+  let policyFlag: string | undefined;
+  let originFlag: string | undefined;
+  let githubAuth: HostGithubAuthMode | undefined;
+  let dryRun = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const raw = args[i]!;
+    const name = raw.startsWith('--') && raw.includes('=') ? raw.slice(0, raw.indexOf('=')) : raw;
+    if (name === '--dry-run') {
+      if (raw !== name) {
+        process.stderr.write('owenloop host install: --dry-run takes no value\n');
+        return 2;
+      }
+      dryRun = true;
+      continue;
+    }
+    if (name === '--as' || name === '--policy' || name === '--origin' || name === '--github-auth') {
+      const taken = takeFlagValue(args, i, raw);
+      if ('error' in taken) {
+        process.stderr.write(`owenloop host install: ${taken.error}\n`);
+        return 2;
+      }
+      if (name === '--as') asFlag = taken.value;
+      else if (name === '--policy') policyFlag = taken.value;
+      else if (name === '--origin') originFlag = taken.value;
+      else {
+        const mode = taken.value.trim();
+        if (!isHostGithubAuthMode(mode)) {
+          process.stderr.write(
+            `owenloop host install: invalid --github-auth '${taken.value}' (expected gh, env, or none)\n`,
+          );
+          return 2;
+        }
+        githubAuth = mode;
+      }
+      i = taken.next;
+      continue;
+    }
+    process.stderr.write(`owenloop host install: unexpected argument '${raw}'\n`);
+    usage();
+    return 2;
+  }
+
+  const env = process.env;
+  const resolvedPolicy = resolvePolicyPathFlag(policyFlag, env);
+  if (resolvedPolicy.error !== undefined || resolvedPolicy.path === undefined) {
+    process.stderr.write(`owenloop host install: ${resolvedPolicy.error ?? 'invalid policy path'}\n`);
+    return 1;
+  }
+
+  let settings;
+  try {
+    settings = loadSettings(env);
+  } catch (error) {
+    process.stderr.write(`owenloop host install: ${errMsg(error)}\n`);
+    return 1;
+  }
+  const origin = originFlag ?? settings.hubOrigin;
+  if (origin === undefined || origin.trim() === '') {
+    process.stderr.write(
+      'owenloop host install: no hub origin — pass --origin <url> or set hubOrigin in settings\n',
+    );
+    return 2;
+  }
+  const account = resolveAccount(asFlag, env, settings.defaultAccount);
+
+  try {
+    const result = installHostService(
+      {
+        account,
+        policyPath: resolvedPolicy.path,
+        origin,
+        ...(githubAuth !== undefined ? { githubAuth } : {}),
+        dryRun,
+      },
+      { env },
+    );
+    if (dryRun) {
+      process.stdout.write(`# Target: ${result.spec.unitPath}\n${result.content}`);
+    } else {
+      printJson({
+        ok: true,
+        action: 'install',
+        platform: result.spec.platform,
+        account: result.spec.account,
+        label: result.spec.label,
+        path: result.spec.unitPath,
+      });
+    }
+    return 0;
+  } catch (error) {
+    process.stderr.write(`owenloop host install: ${errMsg(error)}\n`);
+    return 1;
+  }
+}
+
+async function runUninstall(args: string[]): Promise<number> {
+  let asFlag: string | undefined;
+  let dryRun = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const raw = args[i]!;
+    const name = raw.startsWith('--') && raw.includes('=') ? raw.slice(0, raw.indexOf('=')) : raw;
+    if (name === '--dry-run') {
+      if (raw !== name) {
+        process.stderr.write('owenloop host uninstall: --dry-run takes no value\n');
+        return 2;
+      }
+      dryRun = true;
+      continue;
+    }
+    if (name === '--as') {
+      const taken = takeFlagValue(args, i, raw);
+      if ('error' in taken) {
+        process.stderr.write(`owenloop host uninstall: ${taken.error}\n`);
+        return 2;
+      }
+      asFlag = taken.value;
+      i = taken.next;
+      continue;
+    }
+    process.stderr.write(`owenloop host uninstall: unexpected argument '${raw}'\n`);
+    usage();
+    return 2;
+  }
+
+  const env = process.env;
+  let settings;
+  try {
+    settings = loadSettings(env);
+  } catch (error) {
+    process.stderr.write(`owenloop host uninstall: ${errMsg(error)}\n`);
+    return 1;
+  }
+  const account = resolveAccount(asFlag, env, settings.defaultAccount);
+
+  try {
+    const result = uninstallHostService({ account, dryRun }, { env });
+    if (dryRun) {
+      const cmdSummary = result.commands.map((c) => `${c.cmd} ${c.args.join(' ')}`).join(' && ');
+      process.stdout.write(
+        `# Target: ${result.unitPath}\n# Action: uninstall ${result.label} (${cmdSummary})\n`,
+      );
+    } else {
+      printJson({
+        ok: true,
+        action: 'uninstall',
+        platform: result.platform,
+        account: result.account,
+        label: result.label,
+        path: result.unitPath,
+        removed: result.removed,
+      });
+    }
+    return 0;
+  } catch (error) {
+    process.stderr.write(`owenloop host uninstall: ${errMsg(error)}\n`);
+    return 1;
+  }
+}
+
 export async function run(args: string[]): Promise<number> {
   const sub = args[0];
   if (sub === undefined || sub === '-h' || sub === '--help' || sub === 'help') {
@@ -511,6 +682,10 @@ export async function run(args: string[]): Promise<number> {
       return await runStart(rest);
     case 'status':
       return await runStatus(rest);
+    case 'install':
+      return await runInstall(rest);
+    case 'uninstall':
+      return await runUninstall(rest);
     case 'approve':
       return await runApprove(rest);
     case 'revoke':
