@@ -216,7 +216,12 @@ function resolveBaseStateDir(
   const override = resolveStateDirOverride(flag, env, settingsStateDir);
   try {
     const stateDir = resolveStateDir(env, override);
-    return { stateDir, pinned: override !== undefined };
+    // Only explicit `--state-dir` pins direct `<dir>/shift.sock` targeting and
+    // bypasses `h/*` discovery; `OWENLOOP_STATE_DIR` and `settings.stateDir`
+    // configure the base state root used by both `host start` (`h/*`) and
+    // standalone shifts (`shift.sock` / `s/*`).
+    const explicitFlagPinned = flag !== undefined && flag.trim() !== '';
+    return { stateDir, pinned: explicitFlagPinned };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }
@@ -752,7 +757,9 @@ export async function runEnd(args: string[], deps: ShiftCliDeps = {}): Promise<n
     let hostAgentId: string | undefined;
     try {
       const hostStatus = await requestHostStatusImpl(hostSocketPath(resolved.stateDir, account), 1_500);
-      hostAgentId = hostStatus.agentId;
+      if (normalizeOrigin(hostStatus.origin) === normalizeOrigin(origin)) {
+        hostAgentId = hostStatus.agentId;
+      }
     } catch {
       // Best effort: we can still locate the host and shift by id6/account/hostname.
     }
@@ -788,20 +795,30 @@ export async function runEnd(args: string[], deps: ShiftCliDeps = {}): Promise<n
       account,
       hostname: currentHostname,
     });
+    const localHostnameHosts = hostsRes.hosts.filter((h) => h.envelope?.hostname === currentHostname);
+    const verifiedLocalHost: HubManagedHostSummary | undefined =
+      (hostAgentId !== undefined ? hostsRes.hosts.find((h) => h.agentId === hostAgentId) : undefined) ??
+      (localHostnameHosts.length === 1 ? localHostnameHosts[0] : undefined);
 
     let matchedHost: HubManagedHostSummary | undefined;
     let matchedShift: HubManagedHostShiftSummary | undefined;
 
-    if (preferredHost !== undefined) {
-      const shifts = hostShiftsOf(preferredHost);
-      const byId6 = shifts.find((s) => deriveHostShiftId6(s.id) === targetId6);
-      const byName = shifts.find((s) => s.name === target.shift.status.name);
-      if (byId6 !== undefined || byName !== undefined) {
-        matchedHost = preferredHost;
-        matchedShift = byId6 ?? byName;
+    // 1. Match by exact cryptographic id6 first (checking verified local / preferred host first).
+    const id6CandidateHosts: HubManagedHostSummary[] = [];
+    if (verifiedLocalHost !== undefined) id6CandidateHosts.push(verifiedLocalHost);
+    if (preferredHost !== undefined && preferredHost !== verifiedLocalHost) {
+      id6CandidateHosts.push(preferredHost);
+    }
+    for (const candidateHost of id6CandidateHosts) {
+      const byId6 = hostShiftsOf(candidateHost).find((s) => deriveHostShiftId6(s.id) === targetId6);
+      if (byId6 !== undefined) {
+        matchedHost = candidateHost;
+        matchedShift = byId6;
+        break;
       }
     }
 
+    // 2. Scan all hosts for a unique cryptographic id6 match before any name fallback.
     if (matchedHost === undefined || matchedShift === undefined) {
       const id6Matches: Array<{ host: HubManagedHostSummary; shift: HubManagedHostShiftSummary }> = [];
       for (const host of hostsRes.hosts) {
@@ -814,6 +831,16 @@ export async function runEnd(args: string[], deps: ShiftCliDeps = {}): Promise<n
       if (id6Matches.length === 1) {
         matchedHost = id6Matches[0]!.host;
         matchedShift = id6Matches[0]!.shift;
+      }
+    }
+
+    // 3. Allow name fallback ONLY when the host is verified to be this local host
+    //    (matched by same-origin local hostAgentId or unique envelope.hostname === currentHostname).
+    if ((matchedHost === undefined || matchedShift === undefined) && verifiedLocalHost !== undefined) {
+      const byName = hostShiftsOf(verifiedLocalHost).find((s) => s.name === target.shift.status.name);
+      if (byName !== undefined) {
+        matchedHost = verifiedLocalHost;
+        matchedShift = byName;
       }
     }
 

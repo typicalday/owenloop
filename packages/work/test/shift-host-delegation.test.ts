@@ -22,6 +22,7 @@ import {
   runCrewEdit,
   runEnd,
   runList,
+  runNext,
   runStart,
   runStatus,
   shouldBypassHostDelegation,
@@ -109,6 +110,10 @@ async function startFakeShiftSocket(opts: {
       }
       if (req.op === 'status') {
         socket.end(`${JSON.stringify(status)}\n`);
+        return;
+      }
+      if (req.op === 'next') {
+        socket.end(`${JSON.stringify({ kind: 'timeout' })}\n`);
         return;
       }
       if (req.op === 'end') {
@@ -840,6 +845,276 @@ test('shift end delegates host-managed shifts via Hub REST and preserves direct 
       await managedDaemon?.close();
       await standaloneDaemon?.close();
       await pinnedDaemon?.close();
+      await hub?.close();
+    }
+  });
+});
+
+test('OWENLOOP_STATE_DIR and settings.stateDir discover h/* across list, status, next, add/remove, and end', async () => {
+  for (const mode of ['env', 'settings'] as const) {
+    await withTempSocketRoot(`s-${mode === 'env' ? 'ev' : 'st'}-`, async (dir) => {
+      const managedShiftId = `mshift_${mode}_01`;
+      let hub: Awaited<ReturnType<typeof startMockHostHub>> | undefined;
+      let managedDaemon: { close(): Promise<void> } | undefined;
+      let hostServer: Awaited<ReturnType<typeof startHostStatusServer>> | undefined;
+      try {
+        hub = await startMockHostHub({
+          hosts: [
+            {
+              agentId: `agt_${mode}_1`,
+              agentName: 'default',
+              envelope: { hostname: 'cfg-host' },
+              shifts: [
+                {
+                  id: managedShiftId,
+                  name: 'managed-cfg',
+                  desiredState: 'running',
+                  crews: ['delivery'],
+                  revision: 4,
+                },
+              ],
+            },
+          ],
+        });
+
+        const customStateDir = join(dir, 'sd');
+        mkdirSync(customStateDir, { recursive: true });
+        const env = makeTestEnv(dir, mode === 'env' ? { OWENLOOP_STATE_DIR: customStateDir } : {});
+        writeFileSync(
+          join(env['OWENLOOP_CONFIG_DIR']!, 'settings.json'),
+          JSON.stringify(
+            mode === 'settings'
+              ? { hubOrigin: hub.origin, stateDir: customStateDir }
+              : { hubOrigin: hub.origin },
+          ),
+        );
+        await storeCredential(
+          { env },
+          hub.origin,
+          { principal: 'human' },
+          { kind: 'oauth-pasted', accessToken: `human-${mode}-tok` },
+        );
+
+        const managedDir = hostShiftDir(customStateDir, managedShiftId);
+        managedDaemon = await startFakeShiftSocket({
+          stateDir: managedDir,
+          name: 'managed-cfg',
+          crews: ['delivery'],
+          origin: hub.origin,
+          hostManaged: true,
+        });
+        hostServer = await startHostStatusServer({
+          account: 'default',
+          socketPath: hostSocketPath(customStateDir, 'default'),
+          getStatus: (): HostStatusResponse => ({
+            account: 'default',
+            origin: hub!.origin,
+            pid: process.pid,
+            startedAt: Date.now(),
+            policyPath: join(dir, 'host-policy.json'),
+            revision: 4,
+            shifts: [],
+            agentId: `agt_${mode}_1`,
+          }),
+        });
+
+        // shift list sees h/* with managed: true
+        const listOut: string[] = [];
+        assert.equal(await runList([], { env, out: (l) => listOut.push(l), err: () => {} }), 0);
+        const listed = JSON.parse(listOut[0]!) as { shifts: Array<{ name: string; managed: boolean }> };
+        assert.equal(listed.shifts.length, 1);
+        assert.equal(listed.shifts[0]!.name, 'managed-cfg');
+        assert.equal(listed.shifts[0]!.managed, true);
+
+        // bare shift status and named shift status both see h/* with managed: true (never "no daemon")
+        for (const argv of [[], ['managed-cfg']]) {
+          const stOut: string[] = [];
+          const stErr: string[] = [];
+          const stCode = await runStatus(argv, { env, out: (l) => stOut.push(l), err: (l) => stErr.push(l) });
+          assert.equal(stCode, 0, `${mode} status ${argv.join(' ')}: ${stErr.join('\n')}`);
+          const stJson = JSON.parse(stOut[0]!) as { name?: string; managed?: boolean; status?: string };
+          assert.equal(stJson.name, 'managed-cfg');
+          assert.equal(stJson.managed, true);
+        }
+
+        // shift next discovers h/* shift socket
+        const nextOut: string[] = [];
+        const nextErr: string[] = [];
+        assert.equal(
+          await runNext(['--wait', '0'], { env, out: (l) => nextOut.push(l), err: (l) => nextErr.push(l) }),
+          0,
+          nextErr.join('\n'),
+        );
+        assert.deepEqual(JSON.parse(nextOut[0]!), { kind: 'timeout' });
+
+        // shift add / remove refuse with Dashboard / shift start guidance (not "no active shifts found")
+        for (const verb of ['add', 'remove'] as const) {
+          const editErr: string[] = [];
+          const editCode = await runCrewEdit(verb, ['qa', '--shift', 'managed-cfg'], {
+            env,
+            out: () => {},
+            err: (l) => editErr.push(l),
+          });
+          assert.equal(editCode, 1);
+          assert.match(editErr.join('\n'), /Dashboard/);
+          assert.match(editErr.join('\n'), /owenloop shift start/);
+        }
+
+        // shift end delegates via Hub REST instead of failing "no active shifts found"
+        const endOut: string[] = [];
+        const endErr: string[] = [];
+        const endCode = await runEnd(['managed-cfg'], {
+          env,
+          out: (l) => endOut.push(l),
+          err: (l) => endErr.push(l),
+          hostname: () => 'cfg-host',
+        });
+        assert.equal(endCode, 0, endErr.join('\n'));
+        const endJson = JSON.parse(endOut[0]!) as Record<string, unknown>;
+        assert.equal(endJson['managed'], true);
+        assert.equal(endJson['hostAgentId'], `agt_${mode}_1`);
+        assert.equal(endJson['shiftId'], managedShiftId);
+        assert.equal(endJson['desiredState'], 'stopped');
+      } finally {
+        await hostServer?.close();
+        await managedDaemon?.close();
+        await hub?.close();
+      }
+    });
+  }
+});
+
+test('shift end never misroutes across hosts with shared shift names and guards local host status origin', async () => {
+  await withTempSocketRoot('s-xh-', async (dir) => {
+    const remoteShiftId = 'mshift_remote_a';
+    const localShiftId = 'mshift_local_b';
+    let hub: Awaited<ReturnType<typeof startMockHostHub>> | undefined;
+    let localManagedDaemon: { close(): Promise<void> } | undefined;
+    let orphanManagedDaemon: { close(): Promise<void> } | undefined;
+    let otherOriginHostServer: Awaited<ReturnType<typeof startHostStatusServer>> | undefined;
+    try {
+      hub = await startMockHostHub({
+        hosts: [
+          {
+            agentId: 'agt_remote_a',
+            agentName: 'default',
+            envelope: { hostname: 'mac-a' },
+            shifts: [
+              {
+                id: remoteShiftId,
+                name: 'primary',
+                desiredState: 'running',
+                crews: ['delivery'],
+                revision: 3,
+              },
+            ],
+          },
+          {
+            agentId: 'agt_local_b',
+            agentName: 'work',
+            envelope: { hostname: 'mac-b' },
+            shifts: [
+              {
+                id: localShiftId,
+                name: 'primary',
+                desiredState: 'running',
+                crews: ['delivery'],
+                revision: 7,
+              },
+            ],
+          },
+        ],
+      });
+
+      const env = makeTestEnv(dir);
+      await storeCredential(
+        { env },
+        hub.origin,
+        { principal: 'human' },
+        { kind: 'oauth-pasted', accessToken: 'human-xhost-tok' },
+      );
+
+      const baseStateDir = resolveStateDir(env, undefined);
+      // Local host B runs shift `mshift_local_b` named 'primary' under account 'work'
+      // (while `shift end` defaults to account 'default' when --as is not passed).
+      localManagedDaemon = await startFakeShiftSocket({
+        stateDir: hostShiftDir(baseStateDir, localShiftId),
+        name: 'primary',
+        crews: ['delivery'],
+        origin: hub.origin,
+        hostManaged: true,
+      });
+
+      // A local host daemon for 'default' pointing at a DIFFERENT Hub origin carrying
+      // remote Host A's agentId must be ignored by the origin guard.
+      otherOriginHostServer = await startHostStatusServer({
+        account: 'default',
+        socketPath: hostSocketPath(baseStateDir, 'default'),
+        getStatus: (): HostStatusResponse => ({
+          account: 'default',
+          origin: 'http://127.0.0.1:59999',
+          pid: process.pid,
+          startedAt: Date.now(),
+          policyPath: join(dir, 'host-policy.json'),
+          revision: 3,
+          shifts: [],
+          agentId: 'agt_remote_a',
+        }),
+      });
+
+      const endOut: string[] = [];
+      const endErr: string[] = [];
+      const endCode = await runEnd(['primary'], {
+        env,
+        out: (l) => endOut.push(l),
+        err: (l) => endErr.push(l),
+        hostname: () => 'mac-b',
+      });
+      assert.equal(endCode, 0, endErr.join('\n'));
+      const endJson = JSON.parse(endOut[0]!) as Record<string, unknown>;
+      assert.equal(endJson['hostAgentId'], 'agt_local_b');
+      assert.equal(endJson['shiftId'], localShiftId);
+
+      // Local Host B shift stopped at revision 7; Remote Host A shift completely untouched!
+      const localReq = hub.requests.find((r) => r.url === `/api/hosts/agt_local_b/shifts/${localShiftId}/state`);
+      assert.ok(localReq !== undefined);
+      assert.deepEqual(localReq.body, { desiredState: 'stopped', expectedRevision: 7 });
+      const remoteReq = hub.requests.find((r) => r.url === `/api/hosts/agt_remote_a/shifts/${remoteShiftId}/state`);
+      assert.equal(remoteReq, undefined, 'must never stop remote host shift');
+      assert.equal(hub.hosts[0]!.shifts![0]!.desiredState, 'running');
+      assert.equal(hub.hosts[0]!.shifts![0]!.revision, 3);
+
+      // Even if a local h/<id6> shift does not match any id6 on the Hub and the local
+      // hostname is absent from the Hub, `runEnd` must NEVER fall back by name to a
+      // remote host matched solely by `account === 'default'`.
+      await localManagedDaemon.close();
+      localManagedDaemon = undefined;
+      orphanManagedDaemon = await startFakeShiftSocket({
+        stateDir: hostShiftDir(baseStateDir, 'mshift_unregistered_999'),
+        name: 'primary',
+        crews: ['delivery'],
+        origin: hub.origin,
+        hostManaged: true,
+      });
+      const orphanErr: string[] = [];
+      const orphanCode = await runEnd(['primary'], {
+        env,
+        out: () => {},
+        err: (l) => orphanErr.push(l),
+        hostname: () => 'mac-unregistered',
+      });
+      assert.equal(orphanCode, 1);
+      assert.match(orphanErr.join('\n'), /could not find managed shift/i);
+      assert.equal(
+        hub.requests.find((r) => r.url === `/api/hosts/agt_remote_a/shifts/${remoteShiftId}/state`),
+        undefined,
+        'name fallback must never target a remote host matched only by account',
+      );
+      assert.equal(hub.hosts[0]!.shifts![0]!.desiredState, 'running');
+    } finally {
+      await otherOriginHostServer?.close();
+      await orphanManagedDaemon?.close();
+      await localManagedDaemon?.close();
       await hub?.close();
     }
   });
