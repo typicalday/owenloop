@@ -508,6 +508,22 @@ test('host-policy: allowedScopes enforces strict validation, canonical sorting, 
     const loaded = loadHostPolicy(policyPath, { OWENLOOP_CONFIG_DIR: dir });
     assert.deepEqual(loaded.allowedScopes, ['repo-a', 'repo-b']);
 
+    // hostEnvelopePolicy() includes allowedScopes when defined and omits it when absent.
+    const envWithScopes = hostEnvelopePolicy(loaded, ['codex']);
+    assert.deepEqual(envWithScopes.allowedScopes, ['repo-a', 'repo-b']);
+
+    writeFileSync(policyPath, JSON.stringify(basePolicy), { mode: 0o600 });
+    const loadedWithoutScopes = loadHostPolicy(policyPath, { OWENLOOP_CONFIG_DIR: dir });
+    const envWithoutScopes = hostEnvelopePolicy(loadedWithoutScopes, ['codex']);
+    assert.equal(Object.hasOwn(envWithoutScopes, 'allowedScopes'), false);
+
+    // Restore scoped policy for DesiredShift ceiling checks below.
+    writeFileSync(
+      policyPath,
+      JSON.stringify({ ...basePolicy, allowedScopes: [' repo-b ', 'repo-a', 'repo-b'] }),
+      { mode: 0o600 },
+    );
+
     // DesiredShift must specify scopes within allowedScopes (omitting or widening fails closed).
     const baseShift = {
       id: 'shift-1',
