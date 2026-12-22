@@ -512,6 +512,11 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
     const drainingField = opts.loop.isDraining?.() === true ? { draining: true as const } : {};
     const appliedRevision = opts.loop.getAppliedRevision?.();
     const revisionField = appliedRevision !== undefined ? { applied_revision: appliedRevision } : {};
+    const maxConcurrentAgents = opts.loop.getMaxConcurrentAgents?.();
+    const maxAgentsField =
+      maxConcurrentAgents !== undefined ? { max_concurrent_agents: maxConcurrentAgents } : {};
+    const execReserve = opts.loop.getExecReserve?.();
+    const execReserveField = execReserve !== undefined ? { exec_reserve: execReserve } : {};
     if (snapshot !== undefined) {
       return {
         name: shift.name,
@@ -524,6 +529,8 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
         free: snapshot.free,
         running: snapshot.running,
         agent_ceiling: opts.loop.agentCeiling(),
+        ...maxAgentsField,
+        ...execReserveField,
         attended_at: opts.loop.getAttendedAt() ?? null,
         started_at: opts.startedAt,
         last_poll_at: opts.loop.getLastPollAt() ?? null,
@@ -544,6 +551,8 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       ...scopesField,
       ...capacity(),
       agent_ceiling: opts.loop.agentCeiling(),
+      ...maxAgentsField,
+      ...execReserveField,
       attended_at: opts.loop.getAttendedAt() ?? null,
       started_at: opts.startedAt,
       last_poll_at: opts.loop.getLastPollAt() ?? null,

@@ -436,16 +436,19 @@ export function resolveHostSupervisedInvariants(args: {
   requestedExecReserve: number;
   requestedAllowedWorkdirRoots: string[];
   requestedServeCommands?: boolean;
+  cwd?: string;
 }): {
   hostManaged: boolean;
   siblingBaseStateDir: string;
   execReserve: number;
   serveCommands: boolean;
   allowedWorkdirRoots: string[];
+  projectRoot: string;
   skipOrgTrustSync: boolean;
   disableRosterCacheWrites: boolean;
 } {
   const { snapshot, stateDir, baseStateDir } = args;
+  const fallbackCwd = args.cwd ?? process.cwd();
   if (snapshot === undefined) {
     return {
       hostManaged: false,
@@ -453,6 +456,7 @@ export function resolveHostSupervisedInvariants(args: {
       execReserve: args.requestedExecReserve,
       serveCommands: args.requestedServeCommands ?? false,
       allowedWorkdirRoots: args.requestedAllowedWorkdirRoots,
+      projectRoot: join(fallbackCwd, 'workflows'),
       skipOrgTrustSync: false,
       disableRosterCacheWrites: false,
     };
@@ -460,12 +464,17 @@ export function resolveHostSupervisedInvariants(args: {
   const parent = dirname(resolve(stateDir));
   const siblingBaseStateDir =
     basename(parent) === HOST_MANAGED_SHIFTS_DIR_NAME ? dirname(parent) : baseStateDir;
+  const projectBaseDir =
+    snapshot.policy.allowedWorkdirRoots.length > 0
+      ? snapshot.policy.allowedWorkdirRoots[0]!
+      : fallbackCwd;
   return {
     hostManaged: true,
     siblingBaseStateDir,
     execReserve: snapshot.policy.allowCommandLane === false ? 0 : args.requestedExecReserve,
     serveCommands: snapshot.policy.allowCommandLane === false ? false : (args.requestedServeCommands ?? false),
     allowedWorkdirRoots: [...snapshot.policy.allowedWorkdirRoots],
+    projectRoot: join(projectBaseDir, 'workflows'),
     skipOrgTrustSync: true,
     disableRosterCacheWrites: true,
   };
@@ -731,6 +740,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     requestedExecReserve,
     requestedAllowedWorkdirRoots,
     requestedServeCommands: parsed.serveCommands,
+    cwd: process.cwd(),
   });
   const execReserve = supervised.execReserve;
   const allowedWorkdirRoots = supervised.allowedWorkdirRoots;
@@ -754,14 +764,14 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
         origin,
         token,
         home,
-        projectRoot: join(process.cwd(), 'workflows'),
+        projectRoot: supervised.projectRoot,
         env,
         warn: (line) => process.stderr.write(`${roleLabel}: ${line}\n`),
       });
   const instructionSource = home === undefined
     ? undefined
     : createStoreInstructionSource({
-	projectRoot: join(process.cwd(), 'workflows'),
+	projectRoot: supervised.projectRoot,
 	globalRoot: globalStoreRoot(home),
 	verifier: createBundleIngestor(),
 	...(shiftRecoveryHandler !== undefined ? { onMissing: shiftRecoveryHandler } : {}),

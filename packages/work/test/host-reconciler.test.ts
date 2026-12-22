@@ -1168,3 +1168,169 @@ test('host validator and reconciler thread optional scopes through validation, d
     '2',
   ]);
 });
+
+test('host reconciler: allowCommandLane true with execReserve on equal caps converges idempotently without reconfigure loop', async () => {
+  const basePolicy: HostPolicy = {
+    ...samplePolicy(),
+    allowCommandLane: true,
+    maxConcurrentAgents: 4,
+    dispatchCap: 4,
+  };
+  const live = new Map<string, ObservedChildShift>();
+  const persisted = new Map<string, ManagedShiftPolicySnapshot>();
+  const events: string[] = [];
+
+  const computeCeiling = (cap: number, maxAgents: number, execReserve: number): number => {
+    const effReserve = Math.min(execReserve, Math.max(0, cap - 1));
+    return Math.max(0, Math.min(maxAgents, cap - effReserve));
+  };
+
+  const makeDeps = (policy: HostPolicy): ReconcilerDeps => ({
+    policy,
+    baseStateDir: '/tmp/base',
+    now: () => 1_700_000_000_000,
+    readSnapshot(shiftId) {
+      const snap = persisted.get(shiftId);
+      return snap === undefined ? { kind: 'missing' } : { kind: 'present', snapshot: snap };
+    },
+    writeSnapshot(snap) {
+      persisted.set(snap.shiftId, snap);
+      events.push(`snapshot:${snap.shiftId}@${snap.revision}`);
+      return `/tmp/base/h-policy/${deriveHostShiftId6(snap.shiftId)}.json`;
+    },
+    async spawnShift(params) {
+      events.push(`spawn:${params.shift.id}`);
+      const cap = params.effectiveDispatchCap ?? 4;
+      const maxAgents = params.effectiveMaxConcurrentAgents ?? 4;
+      const execReserve = policy.allowCommandLane ? 1 : 0;
+      const status = makeShiftStatus({
+        name: params.shift.name,
+        serve_crews: params.shift.crews,
+        applied_revision: params.shift.revision,
+        cap,
+        free: cap,
+        agent_ceiling: computeCeiling(cap, maxAgents, execReserve),
+        max_concurrent_agents: maxAgents,
+        exec_reserve: execReserve,
+      });
+      const id6 = deriveHostShiftId6(params.shift.id);
+      live.set(id6, { id6, stateDir: params.stateDir, socketPath: params.socketPath, status });
+      return status;
+    },
+    async reconfigureShift(socketPath, params) {
+      events.push(`reconfigure:${params.revision}`);
+      for (const obs of live.values()) {
+        if (obs.socketPath === socketPath) {
+          const nextCap = params.dispatchCap ?? obs.status.cap;
+          const nextMaxAgents =
+            params.maxConcurrentAgents ?? obs.status.max_concurrent_agents ?? obs.status.agent_ceiling;
+          const nextReserve = obs.status.exec_reserve ?? (policy.allowCommandLane ? 1 : 0);
+          obs.status = {
+            ...obs.status,
+            serve_crews: params.crews,
+            applied_revision: params.revision,
+            cap: nextCap,
+            free: nextCap,
+            agent_ceiling: computeCeiling(nextCap, nextMaxAgents, nextReserve),
+            max_concurrent_agents: nextMaxAgents,
+            exec_reserve: nextReserve,
+          };
+          return obs.status;
+        }
+      }
+      throw new Error('socket not found');
+    },
+    async drainShift(socketPath, revision) {
+      events.push(`drain:${String(revision ?? '')}`);
+      for (const obs of live.values()) {
+        if (obs.socketPath === socketPath) return { ...obs.status, draining: true };
+      }
+      throw new Error('socket not found');
+    },
+    async endShift(socketPath) {
+      events.push(`end:${socketPath}`);
+      for (const [k, obs] of live.entries()) {
+        if (obs.socketPath === socketPath) live.delete(k);
+      }
+    },
+  });
+
+  const shift1: DesiredShift = {
+    id: 'shift-cmd-1',
+    name: 'CmdAlpha',
+    desiredState: 'running',
+    crews: ['alpha'],
+    revision: 1,
+  };
+  const id6 = deriveHostShiftId6('shift-cmd-1');
+
+  // 1. Initial spawn with equal 4/4 caps and allowCommandLane: true -> agent_ceiling=3, max_concurrent_agents=4, exec_reserve=1.
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(basePolicy));
+  assert.deepEqual(events, ['snapshot:shift-cmd-1@1', 'spawn:shift-cmd-1']);
+  const spawned = live.get(id6)!.status;
+  assert.equal(spawned.cap, 4);
+  assert.equal(spawned.agent_ceiling, 3);
+  assert.equal(spawned.max_concurrent_agents, 4);
+  assert.equal(spawned.exec_reserve, 1);
+
+  // 2. Repeat reconcile pass must converge idempotently (zero snapshot writes, zero reconfigure calls).
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(basePolicy));
+  assert.deepEqual(events, []);
+
+  // 3. Fallback when max_concurrent_agents is omitted but exec_reserve is present ({ cap: 4, agent_ceiling: 3, exec_reserve: 1 }):
+  //    also converges idempotently without reconfiguring.
+  const entry = live.get(id6)!;
+  const { max_concurrent_agents: _omittedMax, ...execReserveOnlyStatus } = entry.status;
+  entry.status = execReserveOnlyStatus;
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(basePolicy));
+  assert.deepEqual(events, []);
+
+  // 4. Genuine maxConcurrentAgents drift (4 -> 2) is detected on the exec_reserve-only status too,
+  //    reconfigures cleanly, and converges on the next pass.
+  const loweredMaxAgentsPolicy: HostPolicy = {
+    ...basePolicy,
+    maxConcurrentAgents: 2,
+  };
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(loweredMaxAgentsPolicy));
+  assert.deepEqual(events, ['snapshot:shift-cmd-1@1', 'reconfigure:1']);
+  assert.equal(live.get(id6)!.status.cap, 4);
+  assert.equal(live.get(id6)!.status.agent_ceiling, 2);
+  assert.equal(live.get(id6)!.status.max_concurrent_agents, 2);
+
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(loweredMaxAgentsPolicy));
+  assert.deepEqual(events, []);
+
+  // 5. Genuine maxConcurrentAgents drift (2 -> 4) with max_concurrent_agents present also triggers reconfigure
+  //    and converges back to cap=4, agent_ceiling=3, max_concurrent_agents=4.
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(basePolicy));
+  assert.deepEqual(events, ['snapshot:shift-cmd-1@1', 'reconfigure:1']);
+  assert.equal(live.get(id6)!.status.agent_ceiling, 3);
+  assert.equal(live.get(id6)!.status.max_concurrent_agents, 4);
+
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(basePolicy));
+  assert.deepEqual(events, []);
+
+  // 6. Legacy ShiftStatus omitting both max_concurrent_agents and exec_reserve preserves fallback math.
+  const legacyPolicy: HostPolicy = {
+    ...basePolicy,
+    maxConcurrentAgents: 2,
+    dispatchCap: 3,
+  };
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(legacyPolicy));
+  const { max_concurrent_agents: _m, exec_reserve: _r, ...legacyStatus } = live.get(id6)!.status;
+  live.get(id6)!.status = legacyStatus;
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(legacyPolicy));
+  assert.deepEqual(events, []);
+
+  const legacyDriftedPolicy: HostPolicy = { ...legacyPolicy, maxConcurrentAgents: 1 };
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(legacyDriftedPolicy));
+  assert.deepEqual(events, ['snapshot:shift-cmd-1@1', 'reconfigure:1']);
+});

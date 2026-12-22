@@ -406,6 +406,10 @@ export interface ShiftLoop {
   getCap(): number;
   /** Live agent-lane ceiling after the exec reserve is applied. */
   agentCeiling(): number;
+  /** Live configured maxConcurrentAgents cap before exec-reserve adjustment. */
+  getMaxConcurrentAgents?(): number;
+  /** Effective exec-reserve slots currently deducted from cap when computing agentCeiling(). */
+  getExecReserve?(): number;
   /** Adjust the live dispatch cap for internal callers and tests. */
   setCap(cap: number): void;
   /** The shift's live identity: the presence name and the crew scope (`serve_crews`)
@@ -3230,6 +3234,8 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     },
     getCap: () => cap,
     agentCeiling: () => agentLane().ceiling,
+    getMaxConcurrentAgents: () => agentLane().requested,
+    getExecReserve: () => agentLane().reserve,
     setCap: (next: number) => {
       if (next !== cap) resetIdlePolling();
       cap = next;

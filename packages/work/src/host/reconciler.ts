@@ -282,17 +282,31 @@ export async function reconcileDesiredShifts(
             (persisted !== undefined &&
               (persisted.kind !== 'present' || shiftBootInvariantsChanged(persisted.snapshot, nextSnapshot)));
 
+          const effCap = effDispatchCap ?? obs.status.cap;
+          const maxAgentsDrifted =
+            effMaxAgents !== undefined &&
+            (obs.status.max_concurrent_agents !== undefined
+              ? obs.status.max_concurrent_agents !== effMaxAgents
+              : obs.status.exec_reserve !== undefined
+                ? obs.status.agent_ceiling !==
+                  Math.max(
+                    0,
+                    Math.min(
+                      effMaxAgents,
+                      effCap - Math.min(Math.max(0, obs.status.exec_reserve), Math.max(0, effCap - 1)),
+                    ),
+                  )
+                : obs.status.agent_ceiling !== Math.min(effMaxAgents, effCap));
           const capsDrifted =
-            (effDispatchCap !== undefined && obs.status.cap !== effDispatchCap) ||
-            (effMaxAgents !== undefined &&
-              obs.status.agent_ceiling !== Math.min(effMaxAgents, effDispatchCap ?? obs.status.cap));
+            (effDispatchCap !== undefined && obs.status.cap !== effDispatchCap) || maxAgentsDrifted;
           const crewsDrifted = !sameStringSet(obs.status.serve_crews, shift.crews);
           const scopesDrifted = !sameStringSet(obs.status.serve_scopes ?? [], desiredScopes);
 
           if (bootInvariantsDrifted) {
-            // Boot-time shift invariants (allowHubAutoFetch, approvedSigners,
-            // allowedWorkdirRoots) changed or snapshot is missing/corrupt: end
-            // the running shift, atomically rewrite the snapshot, and respawn.
+            // Boot-time shift invariants (allowCommandLane, allowHubAutoFetch,
+            // approvedSigners, allowedWorkdirRoots) changed or snapshot is
+            // missing/corrupt: end the running shift, atomically rewrite the
+            // snapshot, and respawn.
             await deps.endShift(obs.socketPath);
             const snapshotPath = deps.writeSnapshot(nextSnapshot);
             const stateDir = hostShiftDir(deps.baseStateDir, shift.id);
@@ -373,9 +387,10 @@ export async function reconcileDesiredShifts(
             (persisted !== undefined &&
               (persisted.kind !== 'present' || shiftBootInvariantsChanged(persisted.snapshot, nextSnapshot)));
           if (bootInvariantsDrifted) {
-            // Boot invariants (allowedWorkdirRoots, approvedSigners, allowHubAutoFetch)
-            // tightened while draining: end immediately and clear snapshot so no worker
-            // continues under superseded boot trust.
+            // Boot invariants (allowCommandLane, allowedWorkdirRoots,
+            // approvedSigners, allowHubAutoFetch) tightened while draining: end
+            // immediately and clear snapshot so no worker continues under
+            // superseded boot trust.
             await deps.endShift(obs.socketPath);
             deps.removeSnapshot?.(shift.id);
             reports.push({
