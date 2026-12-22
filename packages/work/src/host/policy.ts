@@ -1097,6 +1097,7 @@ export function hostEnvelopePolicy(
   return {
     remoteControl: policy.remoteControl,
     allowedCrews: [...policy.allowedCrews],
+    ...(policy.allowedScopes !== undefined ? { allowedScopes: [...policy.allowedScopes] } : {}),
     ...(policy.allowedCapabilities !== undefined ? { allowedCapabilities: [...policy.allowedCapabilities] } : {}),
     ...(allowedHarnesses !== undefined ? { allowedHarnesses } : {}),
     installedHarnesses: [...installedHarnesses],
