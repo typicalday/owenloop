@@ -542,6 +542,28 @@ test('host reconciler: detects same-revision snapshot policy drift and respawns 
   assert.equal(events[2], 'spawn:shift-a');
   assert.deepEqual(persisted.get('shift-a')?.policy.allowedWorkdirRoots, ['/tmp/work/sub']);
 
+  // 5. Boot-invariant drift (allowCommandLane false -> true -> false) at SAME Hub revision ->
+  //    ends child shift, rewrites snapshot, and respawns (never live reconfigure).
+  const cmdEnabledPolicy: HostPolicy = {
+    ...narrowedRootsPolicy,
+    allowCommandLane: true,
+  };
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(cmdEnabledPolicy));
+  assert.equal(events.length, 3);
+  assert.ok(events[0]!.startsWith('end:'));
+  assert.equal(events[1], 'snapshot:shift-a@1');
+  assert.equal(events[2], 'spawn:shift-a');
+  assert.equal(persisted.get('shift-a')?.policy.allowCommandLane, true);
+
+  events.splice(0);
+  await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(narrowedRootsPolicy));
+  assert.equal(events.length, 3);
+  assert.ok(events[0]!.startsWith('end:'));
+  assert.equal(events[1], 'snapshot:shift-a@1');
+  assert.equal(events[2], 'spawn:shift-a');
+  assert.equal(persisted.get('shift-a')?.policy.allowCommandLane, false);
+
   // Confirm buildHostPolicySnapshot shape stays consistent with persisted snapshot.
   assert.deepEqual(
     persisted.get('shift-a'),

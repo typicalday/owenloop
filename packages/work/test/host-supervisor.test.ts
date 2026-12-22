@@ -760,7 +760,7 @@ test('host-e2e: supervisor restart applies revoked digest and tightened policy a
     chmodSync(policyPath, 0o600);
 
     const sup3 = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
-    await waitFor(
+    const stAfterRootsRespawn = await waitFor(
       async () => {
         try {
           const st = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 1_000 })) as ShiftStatus;
@@ -773,12 +773,43 @@ test('host-e2e: supervisor restart applies revoked digest and tightened policy a
       'child shift respawned after allowedWorkdirRoots boot-invariant drift',
     );
     const snapAfterRespawn = JSON.parse(readFileSync(snapPath, 'utf8')) as {
-      policy: { allowedWorkdirRoots: string[] };
+      policy: { allowedWorkdirRoots: string[]; allowCommandLane: boolean };
     };
     assert.deepEqual(snapAfterRespawn.policy.allowedWorkdirRoots, [subWorkRoot]);
+    assert.equal(snapAfterRespawn.policy.allowCommandLane, false);
 
     sup3.child.kill('SIGTERM');
     assert.equal((await sup3.done).code, 0, sup3.stderr());
+
+    // 6. Toggle allowCommandLane: true locally and restart supervisor at SAME revision 1 ->
+    //    publishes allowCommandLane: true in Hub envelope, updates sealed snapshot, and respawns child shift.
+    const envelopesBeforeCmdToggle = hub.envelopes.length;
+    rawPolicy['allowCommandLane'] = true;
+    writeFileSync(policyPath, `${JSON.stringify(rawPolicy, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(policyPath, 0o600);
+
+    const sup4 = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
+    await waitFor(
+      async () => {
+        try {
+          const st = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 1_000 })) as ShiftStatus;
+          return st.shift_id !== stAfterRootsRespawn.shift_id ? st : undefined;
+        } catch {
+          return undefined;
+        }
+      },
+      15_000,
+      'child shift respawned after allowCommandLane boot-invariant toggle',
+    );
+    assert.ok(hub.envelopes.length > envelopesBeforeCmdToggle, 'expected Hub envelope repost after restart');
+    assert.equal(hub.envelopes.at(-1)?.policy.allowCommandLane, true);
+    const snapAfterCmdToggle = JSON.parse(readFileSync(snapPath, 'utf8')) as {
+      policy: { allowCommandLane: boolean };
+    };
+    assert.equal(snapAfterCmdToggle.policy.allowCommandLane, true);
+
+    sup4.child.kill('SIGTERM');
+    assert.equal((await sup4.done).code, 0, sup4.stderr());
 
     // Stop the surviving managed child shift explicitly and confirm its socket closes.
     await stopAllManagedChildShifts(stateBase);

@@ -7,8 +7,10 @@ import { test } from 'node:test';
 import {
   HOST_POLICY_SNAPSHOT_ENV,
   clearHostPolicySnapshotCache,
+  readHostPolicySnapshot,
   writeHostPolicySnapshot,
 } from '../src/host/snapshot.ts';
+import { createConsumedVerifier } from '../src/consumed-verifier.ts';
 import type { HubClient } from '../src/hub/client.ts';
 import type { GetOrderResponse, OrderPacket } from '../src/hub/types.ts';
 import { run as runAgent } from '../src/roles/agent-run.ts';
@@ -41,8 +43,9 @@ function makeOrder(workdir: string): OrderPacket {
   };
 }
 
-function makeStubHub(order: OrderPacket): { hub: HubClient; releases: Array<{ reason?: string }> } {
+function makeStubHub(order: OrderPacket): { hub: HubClient; releases: Array<{ reason?: string }>; submits: Array<{ path: string; value: unknown }> } {
   const releases: Array<{ reason?: string }> = [];
+  const submits: Array<{ path: string; value: unknown }> = [];
   let calls = 0;
   const hub: HubClient = {
     whatsNext: async () => ({ text: 'ok', orders: [] }),
@@ -71,7 +74,10 @@ function makeStubHub(order: OrderPacket): { hub: HubClient; releases: Array<{ re
       else releases.push({});
       return { text: 'ok', released: true };
     },
-    submit: async () => ({ text: 'ok', closed: true }),
+    submit: async (req) => {
+      submits.push({ path: req.path, value: req.value });
+      return { text: 'ok', outcome: 'green', closed: true };
+    },
     reject: async () => ({ text: 'ok', ok: true }),
     ask: async () => ({ text: 'ok', ok: true }),
     requestApproval: async () => ({ text: 'ok', ok: true, status: 'denied' }),
@@ -90,7 +96,7 @@ function makeStubHub(order: OrderPacket): { hub: HubClient; releases: Array<{ re
     presencePing: async () => ({ text: 'ok', ok: true, name: 'test', lastSeen: Date.now() }),
     putFileArtifact: async () => ({ text: 'ok', __file: 'f', hash: 'h', size: 1, contentType: 'text/plain' }),
   };
-  return { hub, releases };
+  return { hub, releases, submits };
 }
 
 test('host wiring: workers refuse out-of-root workdirs and the command lane under the snapshot', async () => {
@@ -308,6 +314,171 @@ test('host wiring: workers refuse out-of-root workdirs and the command lane unde
     assert.equal(autoCode, 1);
     assert.match(autoErrs.join('\n'), /auto workdir root.*allowedWorkdirRoots/i);
     assert.equal(existsSync(join(outOfRootWorkRoot, 'wf_host_wire', 'run_wire_1')), false);
+  } finally {
+    clearHostPolicySnapshotCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('host wiring: exec allows command lane when snapshot allowCommandLane=true while enforcing cwd, defPolicy, and artifactPolicy', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-host-exec-allow-'));
+  try {
+    clearHostPolicySnapshotCache();
+    const stateDir = join(dir, 'state');
+    const allowedRoot = join(dir, 'work');
+    const outsidePrefix = join(dir, 'workshop');
+    mkdirSync(allowedRoot, { recursive: true });
+    mkdirSync(outsidePrefix, { recursive: true });
+
+    const snapshotPath = writeHostPolicySnapshot(stateDir, {
+      version: 1,
+      shiftId: 'shift-exec-allow-1',
+      revision: 1,
+      approvedSignerKeyIds: [],
+      policy: {
+        defPolicy: 'enforce',
+        artifactPolicy: 'enforce',
+        allowCommandLane: true,
+        permissionModeCeiling: 'auto-safe',
+        allowedWorkdirRoots: [allowedRoot],
+        pinnedDigests: { ['a'.repeat(64)]: { steps: '*' } },
+        defApprovalMode: 'pinned',
+        allowHubAutoFetch: false,
+      },
+      rosterOverrides: {},
+    });
+
+    const managedAllowCmdEnv = {
+      HOME: dir,
+      OWENLOOP_TOKEN: 'test-token',
+      [HOST_POLICY_SNAPSHOT_ENV]: snapshotPath,
+    };
+
+    const cmdOrder: OrderPacket = {
+      ...makeOrder(allowedRoot),
+      worker: 'command',
+    };
+    const verifiedCmdInstructions: InstructionResolver = {
+      resolveCommand: async () => ({ ok: true, command: 'echo ok' }),
+      resolveStep: async () => ({ ok: false, kind: 'unknown-step', reason: 'not agent' }),
+    };
+
+    // 1. allowCommandLane: true with allowed cwd runs command and exits 0
+    const startedCwds: string[] = [];
+    const okErrs: string[] = [];
+    const okStub = makeStubHub(cmdOrder);
+    const okCode = await runExec(
+      ['wf_host_wire/run_wire_1', '--origin', 'http://127.0.0.1:1', '--heartbeat-interval', '20'],
+      {
+        env: managedAllowCmdEnv,
+        cwd: allowedRoot,
+        hub: okStub.hub,
+        instructions: verifiedCmdInstructions,
+        runner: {
+          start: (_command, opts) => {
+            startedCwds.push(opts.cwd);
+            return {
+              done: Promise.resolve({
+                exitCode: 0,
+                outputHash: `sha256:${'0'.repeat(64)}`,
+                stdoutBytes: 3,
+                stderrBytes: 0,
+                outputTail: 'ok\n',
+                startedAt: 1000,
+                finishedAt: 1005,
+                durationMs: 5,
+              }),
+              kill: async () => {},
+            };
+          },
+        },
+        signalHost: fakeSignalHost(),
+        out: () => {},
+        err: (line) => okErrs.push(line),
+      },
+    );
+    assert.equal(okCode, 0, okErrs.join('\n'));
+    assert.deepEqual(startedCwds, [allowedRoot]);
+    assert.equal(okStub.submits.length, 1);
+    assert.equal(okStub.submits[0]!.path, 'out');
+
+    // 2. allowCommandLane: true with out-of-root cwd still fails closed at roles/exec.ts:246
+    let outsideRunnerCalled = false;
+    const outsideErrs: string[] = [];
+    const outsideCode = await runExec(
+      ['wf_host_wire/run_wire_1', '--origin', 'http://127.0.0.1:1', '--heartbeat-interval', '20'],
+      {
+        env: managedAllowCmdEnv,
+        cwd: outsidePrefix,
+        hub: makeStubHub(cmdOrder).hub,
+        instructions: verifiedCmdInstructions,
+        runner: {
+          start: () => {
+            outsideRunnerCalled = true;
+            throw new Error('runner must never run with out-of-root cwd');
+          },
+        },
+        signalHost: fakeSignalHost(),
+        out: () => {},
+        err: (line) => outsideErrs.push(line),
+      },
+    );
+    assert.equal(outsideCode, 1);
+    assert.equal(outsideRunnerCalled, false);
+    assert.match(outsideErrs.join('\n'), /outside host allowedWorkdirRoots/i);
+
+    // 3. allowCommandLane: true still enforces defPolicy='enforce' and artifactPolicy='enforce'
+    //    even when env sets OWENLOOP_DEF_POLICY='off' and OWENLOOP_ARTIFACT_POLICY='off'
+    const relaxedEnv = {
+      ...managedAllowCmdEnv,
+      OWENLOOP_DEF_POLICY: 'off',
+      OWENLOOP_ARTIFACT_POLICY: 'off',
+    };
+    let unpinnedRunnerCalled = false;
+    const defErrs: string[] = [];
+    const unpinnedOrder: OrderPacket = {
+      ...cmdOrder,
+      defDigest: 'b'.repeat(64), // not pinned in snapshot and not present in store
+    };
+    const defCode = await runExec(
+      ['wf_host_wire/run_wire_1', '--origin', 'http://127.0.0.1:1', '--heartbeat-interval', '20'],
+      {
+        env: relaxedEnv,
+        cwd: allowedRoot,
+        hub: makeStubHub(unpinnedOrder).hub,
+        runner: {
+          start: () => {
+            unpinnedRunnerCalled = true;
+            throw new Error('runner must never run for unpinned/unverified definition');
+          },
+        },
+        signalHost: fakeSignalHost(),
+        out: () => {},
+        err: (line) => defErrs.push(line),
+      },
+    );
+    assert.equal(defCode, 1);
+    assert.equal(unpinnedRunnerCalled, false);
+    assert.ok(defErrs.length > 0, 'expected refusal diagnostics for unpinned/unverified definition');
+
+    const hostPolicySnapshot = readHostPolicySnapshot(managedAllowCmdEnv);
+    assert.ok(hostPolicySnapshot);
+    assert.equal(hostPolicySnapshot.policy.allowCommandLane, true);
+    const verifier = createConsumedVerifier({
+      env: relaxedEnv,
+      now: () => Date.now(),
+      hostPolicySnapshot,
+    });
+    const unprovenOrder: OrderPacket = {
+      ...cmdOrder,
+      inputs: ['plan'],
+      consumes: { plan: { summary: 'unproven' } },
+    };
+    const consumedResult = await verifier(unprovenOrder, { hardRule: true });
+    assert.equal(consumedResult.ok, false);
+    if (!consumedResult.ok) {
+      assert.match(consumedResult.reason, /consumed artifact refusal/i);
+    }
   } finally {
     clearHostPolicySnapshotCache();
     rmSync(dir, { recursive: true, force: true });

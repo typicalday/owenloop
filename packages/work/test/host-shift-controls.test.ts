@@ -131,7 +131,24 @@ test('host shift controls: reconfigure and drain ops, h/* discovery, execReserve
     assert.equal(inv.skipOrgTrustSync, true);
     assert.equal(inv.disableRosterCacheWrites, true);
 
-    // 3. spawn.ts propagates OWENLOOP_HOST_POLICY_SNAPSHOT to child workers
+    // 2b. When allowCommandLane === true, supervised invariants preserve requestedExecReserve and requestedServeCommands
+    const invCmdEnabled = resolveHostSupervisedInvariants({
+      snapshot: {
+        ...snapshot,
+        policy: { ...snapshot.policy, allowCommandLane: true },
+      },
+      stateDir: shiftStateDir,
+      baseStateDir: shiftStateDir,
+      requestedExecReserve: 2,
+      requestedAllowedWorkdirRoots: ['/some/other/root'],
+      requestedServeCommands: true,
+    });
+    assert.equal(invCmdEnabled.hostManaged, true);
+    assert.equal(invCmdEnabled.execReserve, 2);
+    assert.equal(invCmdEnabled.serveCommands, true);
+    assert.deepEqual(invCmdEnabled.allowedWorkdirRoots, [join(dir, 'work')]);
+
+    // 3. spawn.ts propagates OWENLOOP_HOST_POLICY_SNAPSHOT and cwd = allowedWorkdirRoots[0] to child workers
     const plan = buildSpawnPlan(
       { workflow: 'wf', run: 'r1', kind: 'agent-run' },
       'http://127.0.0.1:1',
@@ -144,6 +161,7 @@ test('host shift controls: reconfigure and drain ops, h/* discovery, execReserve
       snapshotPath,
     );
     assert.equal(plan.options.env[HOST_POLICY_SNAPSHOT_ENV], snapshotPath);
+    assert.equal(plan.options.cwd, inv.allowedWorkdirRoots[0]);
 
     // 4. Live shift daemon over Unix socket: status omits `draining` when false,
     //    `reconfigure` atomically updates crews/caps/revision, `drain` sets `draining: true`
