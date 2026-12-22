@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { createConnection, createServer as createNetServer, type AddressInfo } from 'node:net';
+import { createConnection, createServer as createNetServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -29,18 +29,35 @@ import {
 } from '../src/roles/shift.ts';
 import { shiftSocketPath } from '../src/shift/client.ts';
 import type { ShiftStatus } from '../src/shift/protocol.ts';
+import { shiftSocketAddress } from '../src/shift/socket-address.ts';
 import { hostShiftDir, managedShiftStateDir, resolveStateDir } from '../src/shift/state.ts';
 import { strippedOwenloopEnv } from './helpers/ambient-env.ts';
 
+/**
+ * Create a temporary directory under `os.tmpdir()` and run `fn` with `cwd`
+ * inside that directory so `shiftSocketAddress()` always yields a short
+ * relative Unix socket path well within macOS's 104-byte `sun_path` limit,
+ * even when `TMPDIR` under `OWENLOOP_COMMAND_SANDBOX=1` is long.
+ */
+async function withTempSocketRoot<T>(prefix: string, fn: (dir: string) => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const prevCwd = process.cwd();
+  process.chdir(dir);
+  try {
+    return await fn(dir);
+  } finally {
+    process.chdir(prevCwd);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function makeTestEnv(root: string, extra: Record<string, string | undefined> = {}): Record<string, string | undefined> {
-  const xdgStateHome = join(root, 'st');
-  const configDir = join(root, 'cfg');
-  mkdirSync(xdgStateHome, { recursive: true });
+  const configDir = join(root, 'c');
   mkdirSync(configDir, { recursive: true });
   return {
     ...strippedOwenloopEnv(),
     HOME: root,
-    XDG_STATE_HOME: xdgStateHome,
+    XDG_STATE_HOME: root,
     OWENLOOP_CONFIG_DIR: configDir,
     OWENLOOP_NO_KEYCHAIN: '1',
     ...extra,
@@ -73,7 +90,10 @@ async function startFakeShiftSocket(opts: {
     in_flight: [],
   };
 
+  const connections = new Set<Socket>();
   const server = createNetServer((socket) => {
+    connections.add(socket);
+    socket.once('close', () => connections.delete(socket));
     let buf = '';
     socket.on('data', (chunk) => {
       buf += chunk.toString('utf8');
@@ -106,10 +126,11 @@ async function startFakeShiftSocket(opts: {
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(sockPath, () => resolve());
+    server.listen(shiftSocketAddress(sockPath), () => resolve());
   });
   return {
     async close() {
+      for (const s of connections) s.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };
@@ -255,8 +276,7 @@ async function startMockHostHub(opts: {
 }
 
 test('host status socket remains strictly read-only and exposes agentId learned from Hub responses', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ol-shd-stat-'));
-  try {
+  await withTempSocketRoot('s-st-', async (dir) => {
     const fakeHub = {
       postHostEnvelope: async () => ({ ok: true as const, agentId: 'agt_from_envelope' }),
       wake: async () => ({ cursor: 1, changed: true }),
@@ -322,7 +342,7 @@ test('host status socket remains strictly read-only and exposes agentId learned 
 
       // Non-status mutating ops MUST be rejected (strictly read-only socket).
       const reply = await new Promise<string>((resolve, reject) => {
-        const sock = createConnection(sockPath);
+        const sock = createConnection(shiftSocketAddress(sockPath));
         let buf = '';
         sock.once('connect', () => sock.write(`${JSON.stringify({ op: 'start_shift' })}\n`));
         sock.on('data', (chunk) => {
@@ -339,290 +359,291 @@ test('host status socket remains strictly read-only and exposes agentId learned 
     } finally {
       await server.close();
     }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('shift list, status, add, and remove surface h/* (managed: true) alongside s/* (managed: false)', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ol-shd-lst-'));
-  let managedDaemon: { close(): Promise<void> } | undefined;
-  let standaloneDaemon: { close(): Promise<void> } | undefined;
-  try {
-    const env = makeTestEnv(dir);
-    const baseStateDir = resolveStateDir(env, undefined);
-    const managedShiftId = 'mshift_managed_01';
-    const managedDir = hostShiftDir(baseStateDir, managedShiftId);
-    const standaloneDir = managedShiftStateDir(baseStateDir, 'shf_11111111-1111-1111-1111-111111111111');
-    const origin = 'http://127.0.0.1:49999';
+  await withTempSocketRoot('s-ls-', async (dir) => {
+    let managedDaemon: { close(): Promise<void> } | undefined;
+    let standaloneDaemon: { close(): Promise<void> } | undefined;
+    try {
+      const env = makeTestEnv(dir);
+      const baseStateDir = resolveStateDir(env, undefined);
+      const managedShiftId = 'mshift_managed_01';
+      const managedDir = hostShiftDir(baseStateDir, managedShiftId);
+      const standaloneDir = managedShiftStateDir(baseStateDir, 'shf_11111111-1111-1111-1111-111111111111');
+      const origin = 'http://127.0.0.1:49999';
 
-    managedDaemon = await startFakeShiftSocket({
-      stateDir: managedDir,
-      name: 'host-primary',
-      crews: ['delivery'],
-      origin,
-      hostManaged: true,
-    });
-    standaloneDaemon = await startFakeShiftSocket({
-      stateDir: standaloneDir,
-      name: 'local-adhoc',
-      crews: ['qa'],
-      origin,
-      hostManaged: false,
-    });
-
-    // shift list returns both h/* and s/* with managed indicator
-    const listOut: string[] = [];
-    const listErr: string[] = [];
-    const listCode = await runList([], { env, out: (l) => listOut.push(l), err: (l) => listErr.push(l) });
-    assert.equal(listCode, 0, listErr.join('\n'));
-    const listed = JSON.parse(listOut.join('\n')) as {
-      shifts: Array<{ name: string; managed: boolean; serve_crews: string[] }>;
-    };
-    const byName = new Map(listed.shifts.map((s) => [s.name, s]));
-    assert.equal(byName.get('host-primary')?.managed, true);
-    assert.equal(byName.get('local-adhoc')?.managed, false);
-
-    // shift status <name> shows managed: true for h/* and managed: false for s/*
-    const stManagedOut: string[] = [];
-    assert.equal(
-      await runStatus(['host-primary'], { env, out: (l) => stManagedOut.push(l), err: () => {} }),
-      0,
-    );
-    assert.equal((JSON.parse(stManagedOut[0]!) as { managed: boolean }).managed, true);
-
-    const stStandaloneOut: string[] = [];
-    assert.equal(
-      await runStatus(['local-adhoc'], { env, out: (l) => stStandaloneOut.push(l), err: () => {} }),
-      0,
-    );
-    assert.equal((JSON.parse(stStandaloneOut[0]!) as { managed: boolean }).managed, false);
-
-    // shift add / remove targeting a host-managed shift fail cleanly with Dashboard / shift start guidance
-    for (const verb of ['add', 'remove'] as const) {
-      const editErr: string[] = [];
-      const code = await runCrewEdit(verb, ['qa', '--shift', 'host-primary'], {
-        env,
-        out: () => {},
-        err: (l) => editErr.push(l),
+      managedDaemon = await startFakeShiftSocket({
+        stateDir: managedDir,
+        name: 'host-primary',
+        crews: ['delivery'],
+        origin,
+        hostManaged: true,
       });
-      assert.equal(code, 1);
-      assert.match(editErr.join('\n'), /Dashboard/);
-      assert.match(editErr.join('\n'), /owenloop shift start/);
+      standaloneDaemon = await startFakeShiftSocket({
+        stateDir: standaloneDir,
+        name: 'local-adhoc',
+        crews: ['qa'],
+        origin,
+        hostManaged: false,
+      });
+
+      // shift list returns both h/* and s/* with managed indicator
+      const listOut: string[] = [];
+      const listErr: string[] = [];
+      const listCode = await runList([], { env, out: (l) => listOut.push(l), err: (l) => listErr.push(l) });
+      assert.equal(listCode, 0, listErr.join('\n'));
+      const listed = JSON.parse(listOut.join('\n')) as {
+        shifts: Array<{ name: string; managed: boolean; serve_crews: string[] }>;
+      };
+      const byName = new Map(listed.shifts.map((s) => [s.name, s]));
+      assert.equal(byName.get('host-primary')?.managed, true);
+      assert.equal(byName.get('local-adhoc')?.managed, false);
+
+      // shift status <name> shows managed: true for h/* and managed: false for s/*
+      const stManagedOut: string[] = [];
+      assert.equal(
+        await runStatus(['host-primary'], { env, out: (l) => stManagedOut.push(l), err: () => {} }),
+        0,
+      );
+      assert.equal((JSON.parse(stManagedOut[0]!) as { managed: boolean }).managed, true);
+
+      const stStandaloneOut: string[] = [];
+      assert.equal(
+        await runStatus(['local-adhoc'], { env, out: (l) => stStandaloneOut.push(l), err: () => {} }),
+        0,
+      );
+      assert.equal((JSON.parse(stStandaloneOut[0]!) as { managed: boolean }).managed, false);
+
+      // shift add / remove targeting a host-managed shift fail cleanly with Dashboard / shift start guidance
+      for (const verb of ['add', 'remove'] as const) {
+        const editErr: string[] = [];
+        const code = await runCrewEdit(verb, ['qa', '--shift', 'host-primary'], {
+          env,
+          out: () => {},
+          err: (l) => editErr.push(l),
+        });
+        assert.equal(code, 1);
+        assert.match(editErr.join('\n'), /Dashboard/);
+        assert.match(editErr.join('\n'), /owenloop shift start/);
+      }
+    } finally {
+      await managedDaemon?.close();
+      await standaloneDaemon?.close();
     }
-  } finally {
-    await managedDaemon?.close();
-    await standaloneDaemon?.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('shift start delegates to Hub human REST (create + update reusing shiftId/expectedRevision) and obeys all 7 non-delegation guards', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ol-shd-del-'));
-  const hub = await startMockHostHub({
-    hosts: [
-      {
-        agentId: 'agt_host_99',
-        agentName: 'default',
-        envelope: {
-          hostname: 'dev-mac',
-          policy: {
-            remoteControl: true,
-            allowedCrews: ['delivery', 'qa'],
-            installedHarnesses: [],
-            allowCommandLane: false,
-            defPolicy: 'enforce',
-            artifactPolicy: 'enforce',
-            permissionModeCeiling: 'auto-safe',
-            allowedWorkdirRootsConfigured: true,
-            defApprovalMode: 'pinned',
-            approvedSignerKeyIds: [],
-            pinnedDefDigests: [],
-            allowHubAutoFetch: false,
+  await withTempSocketRoot('s-dl-', async (dir) => {
+    let hub: Awaited<ReturnType<typeof startMockHostHub>> | undefined;
+    let hostServer: Awaited<ReturnType<typeof startHostStatusServer>> | undefined;
+    try {
+      hub = await startMockHostHub({
+        hosts: [
+          {
+            agentId: 'agt_host_99',
+            agentName: 'default',
+            envelope: {
+              hostname: 'dev-mac',
+              policy: {
+                remoteControl: true,
+                allowedCrews: ['delivery', 'qa'],
+                installedHarnesses: [],
+                allowCommandLane: false,
+                defPolicy: 'enforce',
+                artifactPolicy: 'enforce',
+                permissionModeCeiling: 'auto-safe',
+                allowedWorkdirRootsConfigured: true,
+                defApprovalMode: 'pinned',
+                approvedSignerKeyIds: [],
+                pinnedDefDigests: [],
+                allowHubAutoFetch: false,
+              },
+            },
+            shifts: [],
           },
-        },
-        shifts: [],
-      },
-    ],
-  });
+        ],
+      });
 
-  const env = makeTestEnv(dir);
-  await storeCredential(
-    { env },
-    hub.origin,
-    { principal: 'human' },
-    { kind: 'oauth-pasted', accessToken: 'human-jwt-tok' },
-  );
-  const baseStateDir = resolveStateDir(env, undefined);
-  const hostServer = await startHostStatusServer({
-    account: 'default',
-    socketPath: hostSocketPath(baseStateDir, 'default'),
-    getStatus: (): HostStatusResponse => ({
-      account: 'default',
-      origin: hub.origin,
-      pid: process.pid,
-      startedAt: Date.now(),
-      policyPath: join(dir, 'host-policy.json'),
-      revision: 1,
-      shifts: [],
-      agentId: 'agt_host_99',
-    }),
-  });
-
-  try {
-    let standaloneCalls = 0;
-    const fakeStandalone = async (): Promise<number> => {
-      standaloneCalls += 1;
-      return 0;
-    };
-
-    // 1. First shift start creates shift via POST /api/hosts/<agentId>/shifts
-    const out1: string[] = [];
-    const err1: string[] = [];
-    const code1 = await runStart(
-      [
-        'delivery',
-        '--name',
-        'primary',
-        '--scope',
-        'repo-a',
-        '--max-agents',
-        '3',
-        '--cap',
-        '6',
-        '--origin',
+      const env = makeTestEnv(dir);
+      await storeCredential(
+        { env },
         hub.origin,
-      ],
-      {
-        env,
-        out: (l) => out1.push(l),
-        err: (l) => err1.push(l),
-        hostname: () => 'dev-mac',
-        cwd: () => dir,
-        runShiftRuntime: fakeStandalone,
-      },
-    );
-    assert.equal(code1, 0, err1.join('\n'));
-    assert.equal(standaloneCalls, 0);
-    assert.equal(out1[0], `Started shift 'primary' on host 'default' (managed via ${hub.origin})`);
-    assert.equal(hub.requests.length, 2);
-    assert.equal(hub.requests[0]!.method, 'GET');
-    assert.equal(hub.requests[0]!.url, '/api/hosts');
-    assert.equal(hub.requests[0]!.auth, 'Bearer human-jwt-tok');
-    assert.equal(hub.requests[1]!.method, 'POST');
-    assert.equal(hub.requests[1]!.url, '/api/hosts/agt_host_99/shifts');
-    assert.deepEqual(hub.requests[1]!.body, {
-      name: 'primary',
-      crews: ['delivery'],
-      scopes: ['repo-a'],
-      maxConcurrentAgents: 3,
-      dispatchCap: 6,
-      desiredState: 'running',
-    });
-
-    // 2. Second shift start with same --name reuses shiftId + expectedRevision
-    const out2: string[] = [];
-    const code2 = await runStart(
-      ['delivery', 'qa', '--name', 'primary', '--origin', hub.origin],
-      {
-        env,
-        out: (l) => out2.push(l),
-        err: () => {},
-        hostname: () => 'dev-mac',
-        cwd: () => dir,
-        runShiftRuntime: fakeStandalone,
-      },
-    );
-    assert.equal(code2, 0);
-    const secondUpsert = hub.requests[3]!.body as Record<string, unknown>;
-    assert.equal(secondUpsert['shiftId'], hub.hosts[0]!.shifts![0]!.id);
-    assert.equal(secondUpsert['expectedRevision'], 1);
-    assert.deepEqual(secondUpsert['crews'], ['delivery', 'qa']);
-    assert.equal(secondUpsert['desiredState'], 'running');
-
-    // 3. All 7 recursion & compatibility guards MUST bypass delegation and invoke standalone runtime
-    const reqCountBeforeGuards = hub.requests.length;
-    const guardCases: Array<{ label: string; argv: string[]; extraEnv?: Record<string, string> }> = [
-      { label: '--standalone', argv: ['delivery', '--standalone', '--origin', hub.origin] },
-      { label: '--once', argv: ['delivery', '--once', '--origin', hub.origin] },
-      { label: '--state-dir', argv: ['delivery', '--state-dir', join(dir, 'pin'), '--origin', hub.origin] },
-      { label: '--serve-commands', argv: ['delivery', '--serve-commands', '--origin', hub.origin] },
-      {
-        label: '--workflow',
-        argv: ['delivery', '--workflow', 'wf_0123456789abcdef01234567', '--origin', hub.origin],
-      },
-      { label: '--work-root', argv: ['delivery', '--work-root', dir, '--origin', hub.origin] },
-      {
-        label: 'OWENLOOP_HOST_POLICY_SNAPSHOT',
-        argv: ['delivery', '--origin', hub.origin],
-        extraEnv: { [HOST_POLICY_SNAPSHOT_ENV]: join(dir, 'h-policy', 'abc123.json') },
-      },
-    ];
-    for (const tc of guardCases) {
-      const parsed = parseStartArgs(tc.argv);
-      assert.equal(
-        shouldBypassHostDelegation(parsed, { ...env, ...(tc.extraEnv ?? {}) }),
-        true,
-        `${tc.label} must bypass delegation`,
+        { principal: 'human' },
+        { kind: 'oauth-pasted', accessToken: 'human-jwt-tok' },
       );
-      const before: number = standaloneCalls;
-      const code = await runStart(tc.argv, {
-        env: { ...env, ...(tc.extraEnv ?? {}) },
+      const baseStateDir = resolveStateDir(env, undefined);
+      hostServer = await startHostStatusServer({
+        account: 'default',
+        socketPath: hostSocketPath(baseStateDir, 'default'),
+        getStatus: (): HostStatusResponse => ({
+          account: 'default',
+          origin: hub!.origin,
+          pid: process.pid,
+          startedAt: Date.now(),
+          policyPath: join(dir, 'host-policy.json'),
+          revision: 1,
+          shifts: [],
+          agentId: 'agt_host_99',
+        }),
+      });
+
+      let standaloneCalls = 0;
+      const fakeStandalone = async (): Promise<number> => {
+        standaloneCalls += 1;
+        return 0;
+      };
+
+      // 1. First shift start creates shift via POST /api/hosts/<agentId>/shifts
+      const out1: string[] = [];
+      const err1: string[] = [];
+      const code1 = await runStart(
+        [
+          'delivery',
+          '--name',
+          'primary',
+          '--scope',
+          'repo-a',
+          '--max-agents',
+          '3',
+          '--cap',
+          '6',
+          '--origin',
+          hub.origin,
+        ],
+        {
+          env,
+          out: (l) => out1.push(l),
+          err: (l) => err1.push(l),
+          hostname: () => 'dev-mac',
+          cwd: () => dir,
+          runShiftRuntime: fakeStandalone,
+        },
+      );
+      assert.equal(code1, 0, err1.join('\n'));
+      assert.equal(standaloneCalls, 0);
+      assert.equal(out1[0], `Started shift 'primary' on host 'default' (managed via ${hub.origin})`);
+      assert.equal(hub.requests.length, 2);
+      assert.equal(hub.requests[0]!.method, 'GET');
+      assert.equal(hub.requests[0]!.url, '/api/hosts');
+      assert.equal(hub.requests[0]!.auth, 'Bearer human-jwt-tok');
+      assert.equal(hub.requests[1]!.method, 'POST');
+      assert.equal(hub.requests[1]!.url, '/api/hosts/agt_host_99/shifts');
+      assert.deepEqual(hub.requests[1]!.body, {
+        name: 'primary',
+        crews: ['delivery'],
+        scopes: ['repo-a'],
+        maxConcurrentAgents: 3,
+        dispatchCap: 6,
+        desiredState: 'running',
+      });
+
+      // 2. Second shift start with same --name reuses shiftId + expectedRevision
+      const out2: string[] = [];
+      const code2 = await runStart(
+        ['delivery', 'qa', '--name', 'primary', '--origin', hub.origin],
+        {
+          env,
+          out: (l) => out2.push(l),
+          err: () => {},
+          hostname: () => 'dev-mac',
+          cwd: () => dir,
+          runShiftRuntime: fakeStandalone,
+        },
+      );
+      assert.equal(code2, 0);
+      const secondUpsert = hub.requests[3]!.body as Record<string, unknown>;
+      assert.equal(secondUpsert['shiftId'], hub.hosts[0]!.shifts![0]!.id);
+      assert.equal(secondUpsert['expectedRevision'], 1);
+      assert.deepEqual(secondUpsert['crews'], ['delivery', 'qa']);
+      assert.equal(secondUpsert['desiredState'], 'running');
+
+      // 3. All 7 recursion & compatibility guards MUST bypass delegation and invoke standalone runtime
+      const reqCountBeforeGuards = hub.requests.length;
+      const guardCases: Array<{ label: string; argv: string[]; extraEnv?: Record<string, string> }> = [
+        { label: '--standalone', argv: ['delivery', '--standalone', '--origin', hub.origin] },
+        { label: '--once', argv: ['delivery', '--once', '--origin', hub.origin] },
+        { label: '--state-dir', argv: ['delivery', '--state-dir', join(dir, 'pin'), '--origin', hub.origin] },
+        { label: '--serve-commands', argv: ['delivery', '--serve-commands', '--origin', hub.origin] },
+        {
+          label: '--workflow',
+          argv: ['delivery', '--workflow', 'wf_0123456789abcdef01234567', '--origin', hub.origin],
+        },
+        { label: '--work-root', argv: ['delivery', '--work-root', dir, '--origin', hub.origin] },
+        {
+          label: 'OWENLOOP_HOST_POLICY_SNAPSHOT',
+          argv: ['delivery', '--origin', hub.origin],
+          extraEnv: { [HOST_POLICY_SNAPSHOT_ENV]: join(dir, 'h-policy', 'abc123.json') },
+        },
+      ];
+      for (const tc of guardCases) {
+        const parsed = parseStartArgs(tc.argv);
+        assert.equal(
+          shouldBypassHostDelegation(parsed, { ...env, ...(tc.extraEnv ?? {}) }),
+          true,
+          `${tc.label} must bypass delegation`,
+        );
+        const before: number = standaloneCalls;
+        const code = await runStart(tc.argv, {
+          env: { ...env, ...(tc.extraEnv ?? {}) },
+          out: () => {},
+          err: () => {},
+          runShiftRuntime: fakeStandalone,
+        });
+        assert.equal(code, 0, `${tc.label} should fall through to standalone`);
+        assert.equal(standaloneCalls, before + 1, `${tc.label} must invoke standalone runtime`);
+      }
+      assert.equal(hub.requests.length, reqCountBeforeGuards, 'zero Hub requests during guard bypasses');
+    } finally {
+      await hostServer?.close();
+      await hub?.close();
+    }
+  });
+});
+
+test('shift start fails closed with actionable errors on missing human login or Hub 404, and falls back when no host daemon is running', async () => {
+  await withTempSocketRoot('s-er-', async (dir) => {
+    let hub404: Awaited<ReturnType<typeof startMockHostHub>> | undefined;
+    let hostServer: Awaited<ReturnType<typeof startHostStatusServer>> | undefined;
+    try {
+      hub404 = await startMockHostHub({ hosts: [], hostsStatus: 404 });
+      const env = makeTestEnv(dir);
+      const baseStateDir = resolveStateDir(env, undefined);
+
+      let standaloneCalls = 0;
+      const fakeStandalone = async (): Promise<number> => {
+        standaloneCalls += 1;
+        return 0;
+      };
+
+      // 1. No local host daemon running -> seamless fallback to standalone
+      const noHostCode = await runStart(['delivery', '--origin', hub404.origin], {
+        env,
         out: () => {},
         err: () => {},
         runShiftRuntime: fakeStandalone,
       });
-      assert.equal(code, 0, `${tc.label} should fall through to standalone`);
-      assert.equal(standaloneCalls, before + 1, `${tc.label} must invoke standalone runtime`);
-    }
-    assert.equal(hub.requests.length, reqCountBeforeGuards, 'zero Hub requests during guard bypasses');
-  } finally {
-    await hostServer.close();
-    await hub.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+      assert.equal(noHostCode, 0);
+      assert.equal(standaloneCalls, 1);
 
-test('shift start fails closed with actionable errors on missing human login or Hub 404, and falls back when no host daemon is running', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ol-shd-err-'));
-  const hub404 = await startMockHostHub({ hosts: [], hostsStatus: 404 });
-  const env = makeTestEnv(dir);
-  const baseStateDir = resolveStateDir(env, undefined);
-
-  let standaloneCalls = 0;
-  const fakeStandalone = async (): Promise<number> => {
-    standaloneCalls += 1;
-    return 0;
-  };
-
-  try {
-    // 1. No local host daemon running -> seamless fallback to standalone
-    const noHostCode = await runStart(['delivery', '--origin', hub404.origin], {
-      env,
-      out: () => {},
-      err: () => {},
-      runShiftRuntime: fakeStandalone,
-    });
-    assert.equal(noHostCode, 0);
-    assert.equal(standaloneCalls, 1);
-
-    // Start local host status server matching hub404.origin
-    const hostServer = await startHostStatusServer({
-      account: 'default',
-      socketPath: hostSocketPath(baseStateDir, 'default'),
-      getStatus: (): HostStatusResponse => ({
+      // Start local host status server matching hub404.origin
+      hostServer = await startHostStatusServer({
         account: 'default',
-        origin: hub404.origin,
-        pid: process.pid,
-        startedAt: Date.now(),
-        policyPath: join(dir, 'host-policy.json'),
-        revision: 0,
-        shifts: [],
-        agentId: 'agt_1',
-      }),
-    });
+        socketPath: hostSocketPath(baseStateDir, 'default'),
+        getStatus: (): HostStatusResponse => ({
+          account: 'default',
+          origin: hub404!.origin,
+          pid: process.pid,
+          startedAt: Date.now(),
+          policyPath: join(dir, 'host-policy.json'),
+          revision: 0,
+          shifts: [],
+          agentId: 'agt_1',
+        }),
+      });
 
-    try {
       // 2. Missing human credential -> non-zero, names `owenloop login` and `--standalone`, spawns NO standalone shift
       const missingErr: string[] = [];
       const missingCode = await runStart(['delivery', '--origin', hub404.origin], {
@@ -655,173 +676,171 @@ test('shift start fails closed with actionable errors on missing human login or 
       assert.match(err404.join('\n'), /404/);
       assert.match(err404.join('\n'), /--standalone/);
     } finally {
-      await hostServer.close();
+      await hostServer?.close();
+      await hub404?.close();
     }
-  } finally {
-    await hub404.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('shift end delegates host-managed shifts via Hub REST and preserves direct socket end for standalone and --state-dir', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ol-shd-end-'));
-  const managedShiftId = 'mshift_end_01';
-  let hub: Awaited<ReturnType<typeof startMockHostHub>> | undefined;
-  let managedDaemon: { close(): Promise<void> } | undefined;
-  let standaloneDaemon: { close(): Promise<void> } | undefined;
-  let pinnedDaemon: { close(): Promise<void> } | undefined;
-  let hostServer: Awaited<ReturnType<typeof startHostStatusServer>> | undefined;
+  await withTempSocketRoot('s-en-', async (dir) => {
+    const managedShiftId = 'mshift_end_01';
+    let hub: Awaited<ReturnType<typeof startMockHostHub>> | undefined;
+    let managedDaemon: { close(): Promise<void> } | undefined;
+    let standaloneDaemon: { close(): Promise<void> } | undefined;
+    let pinnedDaemon: { close(): Promise<void> } | undefined;
+    let hostServer: Awaited<ReturnType<typeof startHostStatusServer>> | undefined;
 
-  try {
-    hub = await startMockHostHub({
-      hosts: [
-        {
-          agentId: 'agt_end_77',
-          agentName: 'default',
-          envelope: { hostname: 'end-host' },
-          shifts: [
-            {
-              id: managedShiftId,
-              name: 'managed-one',
-              desiredState: 'running',
-              crews: ['delivery'],
-              revision: 5,
-            },
-          ],
+    try {
+      hub = await startMockHostHub({
+        hosts: [
+          {
+            agentId: 'agt_end_77',
+            agentName: 'default',
+            envelope: { hostname: 'end-host' },
+            shifts: [
+              {
+                id: managedShiftId,
+                name: 'managed-one',
+                desiredState: 'running',
+                crews: ['delivery'],
+                revision: 5,
+              },
+            ],
+          },
+        ],
+      });
+
+      const env = makeTestEnv(dir);
+      // Seed settings.json so hubOrigin is also discoverable
+      writeFileSync(join(env['OWENLOOP_CONFIG_DIR']!, 'settings.json'), JSON.stringify({ hubOrigin: hub.origin }));
+
+      const baseStateDir = resolveStateDir(env, undefined);
+      const managedDir = hostShiftDir(baseStateDir, managedShiftId);
+      assert.equal(managedDir.endsWith(deriveHostShiftId6(managedShiftId)), true);
+      const standaloneDir = managedShiftStateDir(baseStateDir, 'shf_22222222-2222-2222-2222-222222222222');
+      const pinnedDir = join(dir, 'pin');
+
+      let managedSocketEnded = false;
+      let standaloneSocketEnded = false;
+      let pinnedSocketEnded = false;
+
+      managedDaemon = await startFakeShiftSocket({
+        stateDir: managedDir,
+        name: 'managed-one',
+        crews: ['delivery'],
+        origin: hub.origin,
+        hostManaged: true,
+        onEnd: () => {
+          managedSocketEnded = true;
         },
-      ],
-    });
+      });
+      standaloneDaemon = await startFakeShiftSocket({
+        stateDir: standaloneDir,
+        name: 'standalone-one',
+        crews: ['qa'],
+        origin: hub.origin,
+        hostManaged: false,
+        onEnd: () => {
+          standaloneSocketEnded = true;
+        },
+      });
+      pinnedDaemon = await startFakeShiftSocket({
+        stateDir: pinnedDir,
+        name: 'pinned-one',
+        crews: ['ops'],
+        origin: hub.origin,
+        hostManaged: false,
+        onEnd: () => {
+          pinnedSocketEnded = true;
+        },
+      });
 
-    const env = makeTestEnv(dir);
-    // Seed settings.json so hubOrigin is also discoverable
-    writeFileSync(join(env['OWENLOOP_CONFIG_DIR']!, 'settings.json'), JSON.stringify({ hubOrigin: hub.origin }));
-
-    const baseStateDir = resolveStateDir(env, undefined);
-    const managedDir = hostShiftDir(baseStateDir, managedShiftId);
-    assert.equal(managedDir.endsWith(deriveHostShiftId6(managedShiftId)), true);
-    const standaloneDir = managedShiftStateDir(baseStateDir, 'shf_22222222-2222-2222-2222-222222222222');
-    const pinnedDir = join(dir, 'pin');
-
-    let managedSocketEnded = false;
-    let standaloneSocketEnded = false;
-    let pinnedSocketEnded = false;
-
-    managedDaemon = await startFakeShiftSocket({
-      stateDir: managedDir,
-      name: 'managed-one',
-      crews: ['delivery'],
-      origin: hub.origin,
-      hostManaged: true,
-      onEnd: () => {
-        managedSocketEnded = true;
-      },
-    });
-    standaloneDaemon = await startFakeShiftSocket({
-      stateDir: standaloneDir,
-      name: 'standalone-one',
-      crews: ['qa'],
-      origin: hub.origin,
-      hostManaged: false,
-      onEnd: () => {
-        standaloneSocketEnded = true;
-      },
-    });
-    pinnedDaemon = await startFakeShiftSocket({
-      stateDir: pinnedDir,
-      name: 'pinned-one',
-      crews: ['ops'],
-      origin: hub.origin,
-      hostManaged: false,
-      onEnd: () => {
-        pinnedSocketEnded = true;
-      },
-    });
-
-    hostServer = await startHostStatusServer({
-      account: 'default',
-      socketPath: hostSocketPath(baseStateDir, 'default'),
-      getStatus: (): HostStatusResponse => ({
+      hostServer = await startHostStatusServer({
         account: 'default',
-        origin: hub!.origin,
-        pid: process.pid,
-        startedAt: Date.now(),
-        policyPath: join(dir, 'host-policy.json'),
-        revision: 5,
-        shifts: [],
-        agentId: 'agt_end_77',
-      }),
-    });
+        socketPath: hostSocketPath(baseStateDir, 'default'),
+        getStatus: (): HostStatusResponse => ({
+          account: 'default',
+          origin: hub!.origin,
+          pid: process.pid,
+          startedAt: Date.now(),
+          policyPath: join(dir, 'host-policy.json'),
+          revision: 5,
+          shifts: [],
+          agentId: 'agt_end_77',
+        }),
+      });
 
-    // 1. Without human credential -> clear login error (never cryptic control-token error)
-    const noCredErr: string[] = [];
-    const noCredCode = await runEnd(['managed-one'], {
-      env,
-      out: () => {},
-      err: (l) => noCredErr.push(l),
-      hostname: () => 'end-host',
-    });
-    assert.notEqual(noCredCode, 0);
-    assert.match(noCredErr.join('\n'), /owenloop login/);
-    assert.equal(noCredErr.join('\n').includes('controlToken'), false);
-    assert.equal(managedSocketEnded, false);
+      // 1. Without human credential -> clear login error (never cryptic control-token error)
+      const noCredErr: string[] = [];
+      const noCredCode = await runEnd(['managed-one'], {
+        env,
+        out: () => {},
+        err: (l) => noCredErr.push(l),
+        hostname: () => 'end-host',
+      });
+      assert.notEqual(noCredCode, 0);
+      assert.match(noCredErr.join('\n'), /owenloop login/);
+      assert.equal(noCredErr.join('\n').includes('controlToken'), false);
+      assert.equal(managedSocketEnded, false);
 
-    // 2. With human credential -> POST /api/hosts/<agentId>/shifts/<shiftId>/state
-    await storeCredential(
-      { env },
-      hub.origin,
-      { principal: 'human' },
-      { kind: 'oauth-pasted', accessToken: 'human-end-tok' },
-    );
-    const endOut: string[] = [];
-    const endErr: string[] = [];
-    const endCode = await runEnd(['managed-one'], {
-      env,
-      out: (l) => endOut.push(l),
-      err: (l) => endErr.push(l),
-      hostname: () => 'end-host',
-    });
-    assert.equal(endCode, 0, endErr.join('\n'));
-    const endJson = JSON.parse(endOut[0]!) as Record<string, unknown>;
-    assert.equal(endJson['ok'], true);
-    assert.equal(endJson['ended'], true);
-    assert.equal(endJson['managed'], true);
-    assert.equal(endJson['hostAgentId'], 'agt_end_77');
-    assert.equal(endJson['shiftId'], managedShiftId);
-    assert.equal(endJson['desiredState'], 'stopped');
-    assert.equal(managedSocketEnded, false);
-    const stateReq = hub.requests.find((r) => r.url === `/api/hosts/agt_end_77/shifts/${managedShiftId}/state`);
-    assert.ok(stateReq !== undefined);
-    assert.equal(stateReq.method, 'POST');
-    assert.equal(stateReq.auth, 'Bearer human-end-tok');
-    assert.deepEqual(stateReq.body, { desiredState: 'stopped', expectedRevision: 5 });
+      // 2. With human credential -> POST /api/hosts/<agentId>/shifts/<shiftId>/state
+      await storeCredential(
+        { env },
+        hub.origin,
+        { principal: 'human' },
+        { kind: 'oauth-pasted', accessToken: 'human-end-tok' },
+      );
+      const endOut: string[] = [];
+      const endErr: string[] = [];
+      const endCode = await runEnd(['managed-one'], {
+        env,
+        out: (l) => endOut.push(l),
+        err: (l) => endErr.push(l),
+        hostname: () => 'end-host',
+      });
+      assert.equal(endCode, 0, endErr.join('\n'));
+      const endJson = JSON.parse(endOut[0]!) as Record<string, unknown>;
+      assert.equal(endJson['ok'], true);
+      assert.equal(endJson['ended'], true);
+      assert.equal(endJson['managed'], true);
+      assert.equal(endJson['hostAgentId'], 'agt_end_77');
+      assert.equal(endJson['shiftId'], managedShiftId);
+      assert.equal(endJson['desiredState'], 'stopped');
+      assert.equal(managedSocketEnded, false);
+      const stateReq = hub.requests.find((r) => r.url === `/api/hosts/agt_end_77/shifts/${managedShiftId}/state`);
+      assert.ok(stateReq !== undefined);
+      assert.equal(stateReq.method, 'POST');
+      assert.equal(stateReq.auth, 'Bearer human-end-tok');
+      assert.deepEqual(stateReq.body, { desiredState: 'stopped', expectedRevision: 5 });
 
-    // 3. Standalone shift still uses direct Unix socket `end` op
-    const stEndOut: string[] = [];
-    const stEndCode = await runEnd(['standalone-one'], {
-      env,
-      out: (l) => stEndOut.push(l),
-      err: () => {},
-    });
-    assert.equal(stEndCode, 0);
-    assert.equal(standaloneSocketEnded, true);
-    assert.equal((JSON.parse(stEndOut[0]!) as { ended: boolean }).ended, true);
+      // 3. Standalone shift still uses direct Unix socket `end` op
+      const stEndOut: string[] = [];
+      const stEndCode = await runEnd(['standalone-one'], {
+        env,
+        out: (l) => stEndOut.push(l),
+        err: () => {},
+      });
+      assert.equal(stEndCode, 0);
+      assert.equal(standaloneSocketEnded, true);
+      assert.equal((JSON.parse(stEndOut[0]!) as { ended: boolean }).ended, true);
 
-    // 4. Explicit --state-dir shift still uses direct Unix socket `end` op
-    const pinEndOut: string[] = [];
-    const pinEndCode = await runEnd(['--state-dir', pinnedDir], {
-      env,
-      out: (l) => pinEndOut.push(l),
-      err: () => {},
-    });
-    assert.equal(pinEndCode, 0);
-    assert.equal(pinnedSocketEnded, true);
-    assert.equal((JSON.parse(pinEndOut[0]!) as { ended: boolean }).ended, true);
-  } finally {
-    await hostServer?.close();
-    await managedDaemon?.close();
-    await standaloneDaemon?.close();
-    await pinnedDaemon?.close();
-    await hub?.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+      // 4. Explicit --state-dir shift still uses direct Unix socket `end` op
+      const pinEndOut: string[] = [];
+      const pinEndCode = await runEnd(['--state-dir', pinnedDir], {
+        env,
+        out: (l) => pinEndOut.push(l),
+        err: () => {},
+      });
+      assert.equal(pinEndCode, 0);
+      assert.equal(pinnedSocketEnded, true);
+      assert.equal((JSON.parse(pinEndOut[0]!) as { ended: boolean }).ended, true);
+    } finally {
+      await hostServer?.close();
+      await managedDaemon?.close();
+      await standaloneDaemon?.close();
+      await pinnedDaemon?.close();
+      await hub?.close();
+    }
+  });
 });
