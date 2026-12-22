@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.81](https://github.com/typicalday/owenloop/compare/v0.5.80...v0.5.81) (2026-12-22)
+
+
+### Features
+
+* **work,cli:** unify machine host daemon with install/uninstall, delegated shift CLI, runtime gh auth, and allowedScopes envelope ([#491](https://github.com/typicalday/owenloop/issues/491)) ([3e876e2](https://github.com/typicalday/owenloop/commit/3e876e213a012cad4d02a34275fdabded1f5bc4b))
+
 ## [0.5.80](https://github.com/typicalday/owenloop/compare/v0.5.79...v0.5.80) (2026-12-20)
 
 
