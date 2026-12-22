@@ -57,7 +57,7 @@ const DIGEST_RE = /^[0-9a-f]{64}$/;
 function usage(): void {
   process.stderr.write(
     'usage: owenloop host init [--policy <abs-path>]\n' +
-      '       owenloop host start [--policy <abs-path>] [--as <account>] [--origin <url>]\n' +
+      '       owenloop host start [--policy <abs-path>] [--as <account>] [--origin <url>] [--github-auth gh|env|none]\n' +
       '       owenloop host status [--as <account>]\n' +
       '       owenloop host install [--as <account>] [--policy <abs-path>] [--origin <url>] [--github-auth gh|env|none] [--dry-run]\n' +
       '       owenloop host uninstall [--as <account>] [--dry-run]\n' +
@@ -343,10 +343,11 @@ async function runStart(args: string[]): Promise<number> {
   let policyFlag: string | undefined;
   let asFlag: string | undefined;
   let originFlag: string | undefined;
+  let githubAuthFlag: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const raw = args[i]!;
     const name = raw.startsWith('--') && raw.includes('=') ? raw.slice(0, raw.indexOf('=')) : raw;
-    if (name === '--policy' || name === '--as' || name === '--origin') {
+    if (name === '--policy' || name === '--as' || name === '--origin' || name === '--github-auth') {
       const taken = takeFlagValue(args, i, raw);
       if ('error' in taken) {
         process.stderr.write(`owenloop host start: ${taken.error}\n`);
@@ -354,7 +355,8 @@ async function runStart(args: string[]): Promise<number> {
       }
       if (name === '--policy') policyFlag = taken.value;
       else if (name === '--as') asFlag = taken.value;
-      else originFlag = taken.value;
+      else if (name === '--origin') originFlag = taken.value;
+      else githubAuthFlag = taken.value;
       i = taken.next;
       continue;
     }
@@ -363,14 +365,27 @@ async function runStart(args: string[]): Promise<number> {
     return 2;
   }
 
+  const env = process.env;
+  const rawGithubAuth =
+    githubAuthFlag?.trim() ??
+    (env['OWENLOOP_HOST_GH_AUTH'] !== undefined && env['OWENLOOP_HOST_GH_AUTH'].trim() !== ''
+      ? env['OWENLOOP_HOST_GH_AUTH'].trim()
+      : 'env');
+  if (!isHostGithubAuthMode(rawGithubAuth)) {
+    const source = githubAuthFlag !== undefined ? '--github-auth' : 'OWENLOOP_HOST_GH_AUTH';
+    process.stderr.write(
+      `owenloop host start: invalid ${source} '${rawGithubAuth}' (expected gh, env, or none)\n`,
+    );
+    return 2;
+  }
+  const githubAuth: HostGithubAuthMode = rawGithubAuth;
+
   try {
     assertShiftDaemonPlatform();
   } catch (error) {
     process.stderr.write(`owenloop host start: ${errMsg(error)}\n`);
     return 1;
   }
-
-  const env = process.env;
 
   // 1. FAIL CLOSED: load and freeze HostPolicy BEFORE resolving credentials,
   //    binding any socket, or issuing any Hub request.
@@ -442,6 +457,7 @@ async function runStart(args: string[]): Promise<number> {
     origin,
     account,
     env,
+    githubAuth,
     ...(childPollIntervalMs !== undefined ? { pollIntervalMs: childPollIntervalMs } : {}),
     err: (line) => process.stderr.write(`${line}\n`),
   });
@@ -484,6 +500,7 @@ async function runStart(args: string[]): Promise<number> {
           policyPath,
           revision: snap.revision,
           shifts: snap.shifts,
+          ...(snap.agentId !== undefined ? { agentId: snap.agentId } : {}),
         };
       },
       err: (line) => process.stderr.write(`${line}\n`),
