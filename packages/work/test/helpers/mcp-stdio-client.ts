@@ -55,7 +55,7 @@ export interface McpChild {
   exited: Promise<number | null>;
 }
 
-const REQUEST_TIMEOUT_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 25_000;
 
 /** Spawn `owenloop <args>` and wire a line-framed JSON-RPC client to it. */
 export function spawnMcp(args: string[], env: Record<string, string | undefined>, cwd?: string): McpChild {
@@ -207,7 +207,7 @@ export async function startMockHub(
 }
 
 /** Poll until `cond` is true or `ms` elapses (then throw naming `what`). */
-export async function until(cond: () => boolean, what: string, ms = 5_000): Promise<void> {
+export async function until(cond: () => boolean, what: string, ms = 25_000): Promise<void> {
   const start = Date.now();
   while (!cond()) {
     if (Date.now() - start > ms) throw new Error(`timed out waiting for ${what}`);

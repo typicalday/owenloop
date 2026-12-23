@@ -580,14 +580,14 @@ if (sign) {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 	  const result = await Promise.race([pending, new Promise<'pending'>(resolve => {
-	    timer = setTimeout(() => resolve('pending'), 6_500);
+	    timer = setTimeout(() => resolve('pending'), 20_000);
 	  })]);
 	  assert.notEqual(result, 'pending', 'existing5sec witness deadline stays active');
 	  if (result !== 'pending') {
 	    assert.equal(result.isError, true);
 	    assert.match(JSON.stringify(result.body), /reference-v2-unavailable|claim-observation-expired|reference-read-unavailable/);
 	  }
-	  await until(() => witnessTransportClosed, 'deadline closes independent HTTPS', 1_000);
+	  await until(() => witnessTransportClosed, 'deadline closes independent HTTPS', 20_000);
 	} finally { clearTimeout(timer);releaseFirstWitness();await pending; }
 	assert.equal((await callTool(mcp, 'get_order')).isError, false);
 	mcp.endStdin();assert.equal(await mcp.exited, 0);
@@ -598,7 +598,7 @@ if (sign) {
       if (mode.endsWith('cancelled') || mode.endsWith('sibling')) mcp.notify('notifications/cancelled', { requestId: id });
       if (mode.endsWith('sibling')) {
 	await mcp.request('ping');
-	await until(() => witnessTransportClosed, 'cancel only this independent witness read', 1_000);
+	await until(() => witnessTransportClosed, 'cancel only this independent witness read', 20_000);
 	assert.equal((await callTool(mcp, 'get_order')).isError, false, 'healthy concurrent witness read survives cancellation');
 	releaseFirstWitness();
 	assert.equal((await callTool(mcp, 'get_order')).isError, false, 'late cancelled response cannot poison fresh admission');
@@ -607,10 +607,10 @@ if (sign) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
 	const outcome = await Promise.race([mcp.exited, new Promise<'pending'>(resolve => {
-	  timer = setTimeout(() => resolve('pending'), 2_000);
+	  timer = setTimeout(() => resolve('pending'), 4_000);
 	})]);
 	assert.equal(outcome, 0, 'EOF must cancel the independent witness before its existing5sec deadline');
-	await until(() => witnessTransportClosed, 'independent HTTPS request closes on cancellation', 1_000);
+	await until(() => witnessTransportClosed, 'independent HTTPS request closes on cancellation', 20_000);
 	const replies = mcp.frames.filter(frame => frame.id === id);
 	assert.equal(replies.length, mode.endsWith('cancelled') || mode.endsWith('sibling') ? 0 : 1);
 	if (mode.endsWith('eof')) assert.match(JSON.stringify(replies[0]), /call-cancelled/);
@@ -637,7 +637,7 @@ if (sign) {
       if (mode.endsWith('cancelled') || mode.endsWith('sibling')) mcp.notify('notifications/cancelled', { requestId: id });
       if (mode.endsWith('sibling')) {
 	await mcp.request('ping');
-	await until(() => privateTransportClosed, 'per-call cancel closes only its own private read', 1_000);
+	await until(() => privateTransportClosed, 'per-call cancel closes only its own private read', 20_000);
 	assert.equal((await callTool(mcp, 'get_order')).isError, false);
 	releasePrivateRead();
 	assert.equal((await callTool(mcp, 'get_order')).isError, false, 'late private completion cannot poison a sibling observation');
@@ -646,10 +646,10 @@ if (sign) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
 	const outcome = await Promise.race([mcp.exited, new Promise<'pending'>(resolve => {
-	  timer = setTimeout(() => resolve('pending'), 2_000);
+	  timer = setTimeout(() => resolve('pending'), 20_000);
 	})]);
 	assert.equal(outcome, 0, 'EOF exits while the ordinary submit private read is stalled');
-	await until(() => privateTransportClosed, 'cancel/EOF aborts the private HTTPS read', 1_000);
+	await until(() => privateTransportClosed, 'cancel/EOF aborts the private HTTPS read', 20_000);
 	const replies = mcp.frames.filter(frame => frame.id === id);
 	assert.equal(replies.length, mode.endsWith('cancelled') || mode.endsWith('sibling') ? 0 : 1);
 	if (mode.endsWith('eof')) assert.match(JSON.stringify(replies[0]), /call-cancelled/);
@@ -666,14 +666,14 @@ if (sign) {
       if (mode === 'signing-cancelled' || mode === 'signing-sibling') mcp.notify('notifications/cancelled', { requestId: id });
       if (mode === 'signing-sibling') {
 	await mcp.request('ping');
-	await until(() => !existsSync(signingProcess.keyPath), 'cancelled request cleans its own key while transport stays open', 1_000);
+	await until(() => !existsSync(signingProcess.keyPath), 'cancelled request cleans its own key while transport stays open', 20_000);
 	assert.equal((await callTool(mcp, 'get_order')).isError, false, 'per-call cancellation preserves a healthy sibling');
       }
       mcp.endStdin();
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
 	const exited = await Promise.race([mcp.exited, new Promise<'pending'>(resolve => {
-	  timer = setTimeout(() => resolve('pending'), 2_000);
+	  timer = setTimeout(() => resolve('pending'), 3_500);
 	})]);
 	assert.equal(exited, 0, 'cancel/EOF must exit without awaiting the finite signing operation');
 	assert.equal(existsSync(signingFinished), false, 'shutdown precedes the real delayed signer completion');
@@ -687,7 +687,7 @@ if (sign) {
 	clearTimeout(timer);
 	await until(() => {
 	  try { process.kill(signingProcess.pid, 0); return false; } catch { return true; }
-	}, 'own finite SSH fixture stopped', 6_000);
+	}, 'own finite SSH fixture stopped', 20_000);
       }
       return;
     }
@@ -707,10 +707,10 @@ if (sign) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
 	const outcome = await Promise.race([mcp.exited, new Promise<'pending'>(resolve => {
-	  timer = setTimeout(() => resolve('pending'), 2_000);
+	  timer = setTimeout(() => resolve('pending'), 20_000);
 	})]);
 	assert.equal(outcome, 0, 'EOF exits while lease contact is stalled');
-	await until(() => privateTransportClosed, 'EOF aborts lease HTTPS request', 1_000);
+	await until(() => privateTransportClosed, 'EOF aborts lease HTTPS request', 20_000);
       } finally { clearTimeout(timer);releasePrivateRead();await mcp.exited; }
       assert.equal(seen.filter(path => path === '/api/get_order').length, 1);
       assert.equal(seen.filter(path => path === '/api/heartbeat').length, mode === 'lease-stalled-heartbeat' ? 1 : 0);

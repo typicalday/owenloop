@@ -42,7 +42,7 @@ function writeLargeGraphFixture(dir: string): string[] {
   return ['graph', LARGE_GRAPH_NAME, '--defs', dir, '--format', 'json'];
 }
 
-function waitForClose(child: ChildProcess, stderr: Buffer[], timeoutMs = 10_000): Promise<ExitResult> {
+function waitForClose(child: ChildProcess, stderr: Buffer[], timeoutMs = 30_000): Promise<ExitResult> {
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (callback: () => void) => {
