@@ -1603,3 +1603,158 @@ test('sweepWorkDirs protects reused prior run directory while a rework run is li
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('quota-balanced preserves final-hours burn-down urgency without distorting behind-pace pools or 5h damping', () => {
+  const now = Date.parse('2026-12-23T12:00:00Z');
+  const candidates = [
+    { harness: 'codex', model: 'gpt-5.6-sol', effort: 'high' },
+    { harness: 'antigravity', model: 'claude-opus-5-5', effort: 'high' },
+    { harness: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
+  ] as const;
+  const poolForCandidate = (c: { harness: string; model: string }) =>
+    c.harness === 'antigravity' ? antigravityQuotaPoolForModel(c.model) : codexQuotaPoolForModel(c.model);
+  const config = { policy: 'quota-balanced' as const, hysteresis: 0.10, weeklyBurnDownMs: 12 * 3_600_000 };
+  const resolvedCfg = resolveCandidateSelectionConfig(config);
+
+  const makeCache = (geminiRem: number, geminiResetMs: number) => ({
+    version: 1 as const,
+    pools: {
+      [quotaPoolKey('codex', 'codex')]: {
+        harness: 'codex',
+        pool: 'codex',
+        status: 'ok' as const,
+        shortWindow: { remainingFraction: 1.0, resetsAt: now + 4 * 3_600_000 },
+        longWindow: { remainingFraction: 0.85, resetsAt: now + 4.5 * 86_400_000 },
+        observedAt: now - 5_000,
+        source: 'probe' as const,
+      },
+      [quotaPoolKey('antigravity', '3p')]: {
+        harness: 'antigravity',
+        pool: '3p',
+        status: 'ok' as const,
+        shortWindow: { remainingFraction: 1.0, resetsAt: now + 4 * 3_600_000 },
+        longWindow: { remainingFraction: 0.72, resetsAt: now + 4.5 * 86_400_000 },
+        observedAt: now - 5_000,
+        source: 'probe' as const,
+      },
+      [quotaPoolKey('antigravity', 'gemini')]: {
+        harness: 'antigravity',
+        pool: 'gemini',
+        status: 'ok' as const,
+        shortWindow: { remainingFraction: 1.0, resetsAt: now + 4 * 3_600_000 },
+        longWindow: { remainingFraction: geminiRem, resetsAt: now + geminiResetMs },
+        observedAt: now - 5_000,
+        source: 'probe' as const,
+      },
+    },
+  });
+
+  // 1) 4% remaining with 2h to reset outranks healthy multi-day pools (85%/4.5d at slot 0 with 0.10 hysteresis).
+  const pick4pct2h = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: makeCache(0.04, 2 * 3_600_000),
+    config,
+    now,
+  });
+  assert.equal(pick4pct2h.outcome.kind, 'selected');
+  assert.equal(pick4pct2h.outcome.candidate.model, 'gemini-4-neon');
+
+  // 2) 2% remaining with 90m to reset outranks healthy multi-day pools (85%/4.5d with 0.10 hysteresis).
+  const pick2pct90m = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: makeCache(0.02, 90 * 60_000),
+    config,
+    now,
+  });
+  assert.equal(pick2pct90m.outcome.kind, 'selected');
+  assert.equal(pick2pct90m.outcome.candidate.model, 'gemini-4-neon');
+
+  // 3) Monotonicity: for equal remaining fraction (4%), 2h left scores strictly higher than 6h left.
+  const score4pct2h = computeBalancedScore(
+    {
+      harness: 'antigravity',
+      pool: 'gemini',
+      status: 'ok',
+      shortWindow: { remainingFraction: 1.0, resetsAt: now + 4 * 3_600_000 },
+      longWindow: { remainingFraction: 0.04, resetsAt: now + 2 * 3_600_000 },
+      observedAt: now,
+      source: 'probe',
+    },
+    false,
+    2,
+    3,
+    now,
+    resolvedCfg,
+  );
+  const score4pct6h = computeBalancedScore(
+    {
+      harness: 'antigravity',
+      pool: 'gemini',
+      status: 'ok',
+      shortWindow: { remainingFraction: 1.0, resetsAt: now + 4 * 3_600_000 },
+      longWindow: { remainingFraction: 0.04, resetsAt: now + 6 * 3_600_000 },
+      observedAt: now,
+      source: 'probe',
+    },
+    false,
+    2,
+    3,
+    now,
+    resolvedCfg,
+  );
+  assert.ok(score4pct2h > score4pct6h + 1.0, `expected 4%/2h (${score4pct2h}) >> 4%/6h (${score4pct6h})`);
+
+  // 4) Behind-pace pool (2% with 10h remaining: pace ~= 0.336 <= 1) does NOT outrank healthy multi-day pool.
+  const pick2pct10h = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: makeCache(0.02, 10 * 3_600_000),
+    config,
+    now,
+  });
+  assert.equal(pick2pct10h.outcome.kind, 'selected');
+  assert.equal(pick2pct10h.outcome.candidate.harness, 'codex');
+
+  // 5) 5h burst damping still reduces score even inside weekly burn-down.
+  const scoreHealthy5h = computeBalancedScore(
+    {
+      harness: 'antigravity',
+      pool: 'gemini',
+      status: 'ok',
+      shortWindow: { remainingFraction: 0.95, resetsAt: now + 4 * 3_600_000 },
+      longWindow: { remainingFraction: 0.04, resetsAt: now + 2 * 3_600_000 },
+      observedAt: now,
+      source: 'probe',
+    },
+    false,
+    2,
+    3,
+    now,
+    resolvedCfg,
+  );
+  const scoreLow5h = computeBalancedScore(
+    {
+      harness: 'antigravity',
+      pool: 'gemini',
+      status: 'ok',
+      shortWindow: { remainingFraction: 0.12, resetsAt: now + 4 * 3_600_000 },
+      longWindow: { remainingFraction: 0.04, resetsAt: now + 2 * 3_600_000 },
+      observedAt: now,
+      source: 'probe',
+    },
+    false,
+    2,
+    3,
+    now,
+    resolvedCfg,
+  );
+  assert.ok(scoreHealthy5h > scoreLow5h, `expected healthy 5h (${scoreHealthy5h}) > damped 5h (${scoreLow5h})`);
+});
