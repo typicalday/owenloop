@@ -82,6 +82,7 @@ import type {
 import { HarnessStreamDisconnectedError, HarnessTurnError, isHarnessTurnError, isResumeUnavailable } from '../harness/contract.ts';
 import { preflightStepPermissions } from '../harness/permissions.ts';
 import {
+  normalizeConsumedFingerprint,
   orderId,
   type SessionRecord,
   type RecoveryCheckpoint,
@@ -116,6 +117,56 @@ import type { MergedRoster } from '../settings/roster.ts';
 
 /** Consecutive idle-timeout failures on one session token before sticky resume is broken. */
 export const MAX_SESSION_IDLE_TIMEOUTS = 2;
+
+interface ConsumedInputChange {
+  path: string;
+  previousVersion?: number;
+  currentVersion?: number;
+}
+
+/**
+ * Diff two normalized consumed-input version maps in deterministic code-point
+ * key order. Returns `[]` when either side is absent so legacy rows without
+ * `consumedFingerprint` (or fingerprint-less packets) fail safe to cold start.
+ */
+function diffConsumedFingerprints(
+  previous: Record<string, number> | undefined,
+  current: Record<string, number> | undefined,
+): ConsumedInputChange[] {
+  if (previous === undefined || current === undefined) return [];
+  const pathSet = new Set<string>([...Object.keys(previous), ...Object.keys(current)]);
+  const paths = [...pathSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const changes: ConsumedInputChange[] = [];
+  for (const path of paths) {
+    const prevVersion = Object.prototype.hasOwnProperty.call(previous, path) ? previous[path] : undefined;
+    const currVersion = Object.prototype.hasOwnProperty.call(current, path) ? current[path] : undefined;
+    if (prevVersion === currVersion) continue;
+    changes.push({
+      path,
+      ...(prevVersion !== undefined ? { previousVersion: prevVersion } : {}),
+      ...(currVersion !== undefined ? { currentVersion: currVersion } : {}),
+    });
+  }
+  return changes;
+}
+
+/** Concise structured continuation prompt naming changed upstream input paths. */
+function formatConsumedInputContinuation(changes: readonly ConsumedInputChange[]): string {
+  if (changes.length === 0) return '';
+  const items = changes.map((c) => {
+    if (c.previousVersion !== undefined && c.currentVersion !== undefined) {
+      return `${c.path} (v${c.previousVersion} -> v${c.currentVersion})`;
+    }
+    if (c.currentVersion !== undefined) {
+      return `${c.path} (added v${c.currentVersion})`;
+    }
+    return `${c.path} (removed v${c.previousVersion})`;
+  });
+  return (
+    `Upstream input(s) updated: ${items.join(', ')}. ` +
+    'Call get_order to inspect the updated inputs and continue from your existing workspace state without resetting or amending previously published commits.'
+  );
+}
 
 /** Discriminated result of one worker life; the role maps these to exit codes. */
 export type AgentRunOutcome =
@@ -641,6 +692,10 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
    *  `SessionRecord.deliveredReasonAt`. Carried forward from the prior record
    *  when this firing delivered no new reasons, so it can never regress. */
   let deliveredReasonAt: number | undefined;
+  /** Claim-time consumed input version map written on session records; advances
+   *  on cold start, resolved delivery, or confirmed submission so a failed
+   *  resume deliver never swallows an upstream input update. */
+  let recordedConsumedFingerprint: Record<string, number> | undefined;
   /** Consecutive idle-timeout failure streak on the active session token. */
   let sessionIdleTimeoutCount = 0;
   /** Recovery control is deliberately the only extra data persisted on recovery rows. */
@@ -934,6 +989,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       ...(deliveredReasonAt !== undefined ? { deliveredReasonAt } : {}),
       ...(recovery !== undefined ? { recovery } : {}),
       ...(sessionIdleTimeoutCount > 0 ? { idleTimeoutCount: sessionIdleTimeoutCount } : {}),
+      ...(recordedConsumedFingerprint !== undefined ? { consumedFingerprint: recordedConsumedFingerprint } : {}),
       updatedAt: at,
     });
   }
@@ -1281,6 +1337,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 
     stepName = packet.step;
     stepKey = packet.key;
+    const currentConsumedFingerprint = normalizeConsumedFingerprint(packet.consumedFingerprint);
     const dirExistsCheck = opts.dirExists ?? isExistingDirectory;
     const prevTaskSession = opts.latestSession?.({ workflow, step: packet.step, key: packet.key }) ?? null;
     if (
@@ -1412,10 +1469,16 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       opts.candidateSelection?.policy !== undefined && opts.candidateSelection.policy !== 'first-available'
         ? prevTaskSession
         : null;
+    const priorHasConsumedInputChange =
+      priorCandidate !== null &&
+      diffConsumedFingerprints(
+        normalizeConsumedFingerprint(priorCandidate.consumedFingerprint),
+        currentConsumedFingerprint,
+      ).length > 0;
     const priorForStickiness =
       priorCandidate !== null &&
       priorCandidate.status !== 'dead' &&
-      (hasRejectionFeedback || priorCandidate.status === 'interrupted') &&
+      (hasRejectionFeedback || priorCandidate.status === 'interrupted' || priorHasConsumedInputChange) &&
       (priorCandidate.idleTimeoutCount ?? 0) < MAX_SESSION_IDLE_TIMEOUTS &&
       priorCandidate.token !== '' &&
       priorCandidate.cwd === recordCwd
@@ -1665,6 +1728,10 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     // moves with the run id — so this declines and the firing starts cold. That
     // is the guard doing its job, not a leftover: the previous session's files
     // genuinely are in a directory this firing is not working in.
+    const prevConsumedFingerprint = normalizeConsumedFingerprint(prev?.consumedFingerprint);
+    const consumedChanges = diffConsumedFingerprints(prevConsumedFingerprint, currentConsumedFingerprint);
+    const upstreamContinuationMessage = formatConsumedInputContinuation(consumedChanges);
+    const hasConsumedInputChange = consumedChanges.length > 0;
     const hasInterruptedSession = prev !== null && prev.status === 'interrupted';
     const resumable =
       prev !== null &&
@@ -1675,35 +1742,50 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       active.resumeTier !== 'replay' &&
       prev.cwd === recordCwd &&
       dirExists(prev.cwd) &&
-      (delta.message !== '' || hasInterruptedSession);
+      (delta.message !== '' || hasInterruptedSession || hasConsumedInputChange);
     const interruptedContinuationMessage =
       'Your previous turn ended before submitting the owed artifact(s). Call get_order to confirm the current assignment and owed paths, preserve completed work without repeating it, and submit your result (or call ask if blocked).';
+    const deliverMessage =
+      delta.message !== '' && upstreamContinuationMessage !== ''
+        ? `${delta.message}\n\n${upstreamContinuationMessage}`
+        : delta.message !== ''
+          ? delta.message
+          : upstreamContinuationMessage !== '' && hasInterruptedSession
+            ? `${upstreamContinuationMessage}\n\n${interruptedContinuationMessage}`
+            : upstreamContinuationMessage !== ''
+              ? upstreamContinuationMessage
+              : interruptedContinuationMessage;
 
-    // The watermark this firing's records carry. It STARTS at the prior value —
-    // never at the delta's — and advances only once the reasons have actually
-    // reached the agent (`markDelivered`, called after `deliver`/`start`
-    // RESOLVES). Carrying the prior value forward is also what keeps a cold start
-    // with no new feedback from making already-delivered reasons look undelivered.
+    // The watermarks this firing's records carry. They START at the prior values
+    // — never at the delta's / new order's — and advance only once delivery has
+    // actually reached the agent (`markDelivered`, called after `deliver`/`start`
+    // RESOLVES), or on cold start / hub-confirmed submission. Carrying the prior
+    // values forward keeps a cold start with no new feedback from making
+    // already-delivered reasons look undelivered, and keeps a failed resume
+    // `deliver` from swallowing an upstream input update.
     deliveredReasonAt = prev?.deliveredReasonAt;
+    recordedConsumedFingerprint = prevConsumedFingerprint;
 
     /**
-     * Advance the watermark to the newest reason this firing carried.
+     * Advance the watermarks to the newest reason and consumed input fingerprint
+     * this firing carried.
      *
      * CALLED ONLY AFTER THE TURN'S DELIVERY RESOLVED. Persisting the advance
      * BEFORE the delivery is attempted permanently swallows the feedback: a
      * `deliver` that fails for a non-resume reason (transport/spawn failure), or
      * a process that dies mid-turn, would leave a record claiming the reasons
-     * were delivered by a session that never conveyed them, and the next firing
-     * would filter every one of them out (`at > watermark`) and cold-start with a
-     * BARE brief — so the agent would never learn why it was rejected and would
-     * repeat the rejected submission.
+     * or upstream input updates were delivered by a session that never conveyed
+     * them, and the next firing would filter every one of them out (`at > watermark`)
+     * or see matching fingerprints and cold-start with a BARE brief.
      *
      * The `ResumeUnavailable` → cold-replay fallback stays correct because
      * `coldArgs()` re-renders from `prev?.deliveredReasonAt`, not from this
-     * variable.
+     * variable, and `coldStart()` sets `recordedConsumedFingerprint` to
+     * `currentConsumedFingerprint`.
      */
     function markDelivered(): void {
       if (delta.deliveredReasonAt !== undefined) deliveredReasonAt = delta.deliveredReasonAt;
+      recordedConsumedFingerprint = currentConsumedFingerprint;
     }
 
     const owenloopMcp = buildOwenloopMcp(spec);
@@ -1855,6 +1937,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 				type PhaseResult = { failure?: unknown } | { outcome: AgentRunOutcome };
 					const finishLeaseOutcome = async (outcome: LeaseOutcome): Promise<AgentRunOutcome> => {
 						if (outcome === 'completed') {
+							recordedConsumedFingerprint = currentConsumedFingerprint;
 							if (!recordRecovery('submitted')) {
 								opts.err('owenloop work agent-run: could not persist the submitted recovery diagnostic (hub outcome remains authoritative)');
 							}
@@ -1874,6 +1957,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 						if (outcome === 'submitted') {
 							lease.stop('submitted', { release: false });
 							await leasePromise;
+							recordedConsumedFingerprint = currentConsumedFingerprint;
 							if (!recordRecovery('submitted')) {
 								opts.err('owenloop work agent-run: could not persist the submitted recovery diagnostic (hub outcome remains authoritative)');
 							}
@@ -2010,6 +2094,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 								try {
 									const current = await hub.getOrder({ workflow, run: runId, holder: opts.holder });
 								if (current.lease.outcome !== undefined) {
+									recordedConsumedFingerprint = currentConsumedFingerprint;
 									if (!recordRecovery('submitted')) {
 										opts.err('owenloop work agent-run: could not persist the submitted recovery diagnostic (hub outcome remains authoritative)');
 									}
@@ -2087,13 +2172,14 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 							createdAt = prev.createdAt;
 							await active.deliver(
 								sessionRef,
-								delta.message !== '' ? delta.message : interruptedContinuationMessage,
+								deliverMessage,
 								deliverArgs,
 								onEvent,
 							);
 							markDelivered();
 							return;
 						}
+						recordedConsumedFingerprint = currentConsumedFingerprint;
 						const ref = await active.start(coldArgs(), onEvent);
 						sessionRef = ref;
 						markDelivered();
@@ -2133,6 +2219,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 						createdAt = 0;
 						const cold = await dispatch('cold-restart', { wakeUsed: true, coldRestartUsed: true }, async () => {
 						activePersistenceFailure = undefined;
+						recordedConsumedFingerprint = currentConsumedFingerprint;
 						const base = renderReplayBrief(initialBrief(), {
 							packet,
 							...(prev?.deliveredReasonAt !== undefined ? { deliveredReasonAt: prev.deliveredReasonAt } : {}),
@@ -2165,6 +2252,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     async function coldStart(): Promise<TurnResult> {
       activePersistenceFailure = undefined;
       sessionIdleTimeoutCount = 0;
+      recordedConsumedFingerprint = currentConsumedFingerprint;
       try {
         const ref = await active.start(coldArgs(), onEvent);
         sessionRef = ref;
@@ -2200,11 +2288,12 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       sessionRef = { harness: prev.harness, token: prev.token };
       createdAt = prev.createdAt;
       sessionIdleTimeoutCount = prev.idleTimeoutCount ?? 0;
-      const deliverMessage = delta.message !== '' ? delta.message : interruptedContinuationMessage;
       opts.err(
         delta.count > 0
-          ? `owenloop work agent-run: resuming session ${prev.token} for ${order} with ${delta.count} new rejection reason${delta.count === 1 ? '' : 's'} (no brief re-sent)`
-          : `owenloop work agent-run: resuming interrupted session ${prev.token} for ${order} with continuation prompt (no brief re-sent)`,
+          ? `owenloop work agent-run: resuming session ${prev.token} for ${order} with ${delta.count} new rejection reason${delta.count === 1 ? '' : 's'}${hasConsumedInputChange ? ` and ${consumedChanges.length} upstream input update${consumedChanges.length === 1 ? '' : 's'}` : ''} (no brief re-sent)`
+          : hasConsumedInputChange
+            ? `owenloop work agent-run: resuming session ${prev.token} for ${order} after ${consumedChanges.length} upstream input update${consumedChanges.length === 1 ? '' : 's'} (no brief re-sent)`
+            : `owenloop work agent-run: resuming interrupted session ${prev.token} for ${order} with continuation prompt (no brief re-sent)`,
       );
       // Deliberately written with the PRIOR watermark: nothing has been delivered
       // yet, and this row is what the next firing reads if this turn never
@@ -2294,6 +2383,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	if (raced.o === 'completed') {
 	  opts.out(`owenloop work agent-run: ${order} completed mid-turn (the hub reported an outcome)`);
 	  if (!anyIdleTimeoutThisRun) sessionIdleTimeoutCount = 0;
+	  recordedConsumedFingerprint = currentConsumedFingerprint;
 	  record('submitted');
 	  return 'submitted';
 	}
@@ -2435,6 +2525,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     if (confirmed.t === 'lease') {
       if (confirmed.o === 'completed') {
         if (!anyIdleTimeoutThisRun) sessionIdleTimeoutCount = 0;
+        recordedConsumedFingerprint = currentConsumedFingerprint;
         record('submitted');
         opts.out(`owenloop work agent-run: ${order} submitted (the lease loop observed the hub outcome)`);
         return 'submitted';
@@ -2447,6 +2538,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     switch (confirmed.v) {
       case 'submitted':
         if (!anyIdleTimeoutThisRun) sessionIdleTimeoutCount = 0;
+        recordedConsumedFingerprint = currentConsumedFingerprint;
         record('submitted');
         opts.out(`owenloop work agent-run: ${order} submitted (confirmed by the hub) — stopping without release`);
         // The run has CLOSED. Releasing after a close is a confusing no-op that

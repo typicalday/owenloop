@@ -47,6 +47,7 @@ import {
 import {
   appendSession,
   latestForTask,
+  normalizeConsumedFingerprint,
   readSessions,
   sessionsPath,
   type SessionRecord,
@@ -75,6 +76,7 @@ interface OrderOpts {
   workdir?: string;
   claimed?: boolean;
   outcome?: string;
+  consumedFingerprint?: Record<string, number>;
   /** The hub mints a fresh run id on every claim. Overridable so a test can
    *  offer the SAME task twice the way the hub actually does. */
   run?: string;
@@ -93,6 +95,7 @@ function rejectedOrder(o: OrderOpts = {}): GetOrderResponse {
     ...(o.workdir !== undefined ? { workdir: o.workdir } : {}),
     defDigest: 'test-agent-digest',
     consumes: {},
+    ...(o.consumedFingerprint !== undefined ? { consumedFingerprint: o.consumedFingerprint } : {}),
     owes: [
       {
         path: 'out',
@@ -186,6 +189,7 @@ interface RunOpts {
   resumeTier?: ResumeTier;
   permissions?: StepPermissions;
   observeNativeOrder?: AgentRunLoopOptions['observeNativeOrder'];
+  leaseFactory?: AgentRunLoopOptions['leaseFactory'];
   onSessionRecord?: (record: SessionRecord) => void;
   now?: () => number;
   /** The loop's own run id. Must match the offered packet's run. */
@@ -236,6 +240,7 @@ async function runLoop(o: RunOpts = {}): Promise<Ran> {
     // the resume paths under test.
     consumedVerifier: async (order) => ({ ok: true as const, order, warnings: [] }),
     ...(o.observeNativeOrder === undefined ? {} : { observeNativeOrder: o.observeNativeOrder }),
+    ...(o.leaseFactory === undefined ? {} : { leaseFactory: o.leaseFactory }),
     appendSession: (rec) => {
       records.push(rec);
       o.onSessionRecord?.(rec);
@@ -1331,4 +1336,658 @@ test('non-transient no-submit cases (unrouted, auth failure, 2nd idle timeout, R
   });
   assert.equal(unavailRan.outcome, 'no-submit');
   assert.equal(unavailRan.records[unavailRan.records.length - 1]?.status, 'dead');
+});
+
+// ---- upstream consumed input fingerprint continuity (Wave 3) -----------------
+
+test('sessions.jsonl persists normalized consumedFingerprint, allows legacy omission, and skips malformed values', () => {
+  const normalized = normalizeConsumedFingerprint({ z: 2, a: 1, m: 0 });
+  assert.deepEqual(normalized, { a: 1, m: 0, z: 2 });
+  assert.deepEqual(Object.keys(normalized!), ['a', 'm', 'z'], 'keys are sorted in code-point order');
+
+  const zeroNormalized = normalizeConsumedFingerprint({ plan: -0 });
+  assert.ok(zeroNormalized !== undefined);
+  assert.equal(Object.is(zeroNormalized['plan'], 0), true, '-0 is normalized to +0');
+
+  const protoInput = JSON.parse('{"__proto__":1,"plan":3}') as unknown;
+  const protoNormalized = normalizeConsumedFingerprint(protoInput);
+  assert.ok(protoNormalized !== undefined);
+  assert.equal(Object.getPrototypeOf(protoNormalized), Object.prototype);
+  assert.equal(Object.prototype.hasOwnProperty.call(protoNormalized, '__proto__'), true);
+  assert.deepEqual(Object.keys(protoNormalized), ['__proto__', 'plan']);
+  assert.equal(({} as Record<string, unknown>)['polluted'], undefined);
+
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-session-fp-'));
+  try {
+    const file = sessionsPath(dir);
+    appendSession(file, priorSession({ key: 'legacy', attempt: 1, status: 'submitted' }));
+    appendSession(
+      file,
+      priorSession({
+        key: 'k',
+        attempt: 1,
+        status: 'submitted',
+        consumedFingerprint: normalized,
+      }),
+    );
+
+    const warnings: string[] = [];
+    const rows = readSessions(file, { warn: (l) => warnings.push(l) });
+    assert.deepEqual(warnings, []);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0]?.consumedFingerprint, undefined, 'legacy rows without consumedFingerprint read cleanly');
+    assert.deepEqual(rows[1]?.consumedFingerprint, { a: 1, m: 0, z: 2 });
+
+    const loaded = latestForTask(file, { workflow: 'wf1', step: 'builder', key: 'k' });
+    assert.ok(loaded !== null);
+    assert.deepEqual(loaded.consumedFingerprint, { a: 1, m: 0, z: 2 });
+
+    // Malformed consumedFingerprint rows are skipped with warnings naming the field.
+    const malformedValues: unknown[] = [null, ['plan'], 'bad', { '': 1 }, { plan: -1 }, { plan: 1.5 }, { plan: '5' }];
+    for (const bad of malformedValues) {
+      appendFileSync(
+        file,
+        `${JSON.stringify({ ...priorSession({ key: 'k', attempt: 2 }), consumedFingerprint: bad })}\n`,
+        'utf8',
+      );
+    }
+
+    const badWarnings: string[] = [];
+    const validRows = readSessions(file, { warn: (l) => badWarnings.push(l) });
+    assert.equal(validRows.length, 2);
+    assert.equal(badWarnings.length, malformedValues.length);
+    assert.ok(badWarnings.every((w) => w.includes('consumedFingerprint')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cold start persists code-point-sorted consumedFingerprint from packet onto session records', async () => {
+  const adapter = createFakeAdapter({ id: 'fake', token: 'tok-fresh-sorted' });
+  const ran = await runLoop({
+    adapter,
+    prev: null,
+    responses: [
+      rejectedOrder({ reasons: [], consumedFingerprint: { research: 2, plan: 4, docsPlan: 1 } }),
+      rejectedOrder({ reasons: [], claimed: false, outcome: 'green' }),
+    ],
+  });
+
+  assert.equal(ran.outcome, 'submitted');
+  assert.deepEqual(kinds(adapter), ['start', 'stop']);
+  assert.ok(ran.records.length > 0);
+  for (const r of ran.records) {
+    assert.deepEqual(r.consumedFingerprint, { docsPlan: 1, plan: 4, research: 2 });
+    assert.deepEqual(Object.keys(r.consumedFingerprint!), ['docsPlan', 'plan', 'research']);
+  }
+});
+
+test('live session with empty delta resumes when single upstream consumedFingerprint advances', async () => {
+  const adapter = createFakeAdapter({ id: 'fake', token: 'tok-unused' });
+  const ran = await runLoop({
+    adapter,
+    prev: priorSession({ status: 'submitted', consumedFingerprint: { plan: 4 } }),
+    responses: [
+      rejectedOrder({ reasons: [], consumedFingerprint: { plan: 5 } }),
+      rejectedOrder({ reasons: [], claimed: false, outcome: 'green' }),
+    ],
+  });
+
+  assert.equal(ran.outcome, 'submitted');
+  assert.deepEqual(kinds(adapter), ['deliver', 'stop'], 'must resume via deliver, never start');
+  const d = adapter.calls.find((c) => c.kind === 'deliver');
+  assert.ok(d !== undefined && d.kind === 'deliver');
+  assert.deepEqual(d.ref, { harness: 'fake', token: 'tok-prior' });
+  assert.equal(
+    d.message,
+    'Upstream input(s) updated: plan (v4 -> v5). Call get_order to inspect the updated inputs and continue from your existing workspace state without resetting or amending previously published commits.',
+  );
+  assert.ok(!d.message.includes('# brief'), 'resume must not re-send the brief');
+  assert.match(ran.errs.join('\n'), /resuming session tok-prior .* after 1 upstream input update \(no brief re-sent\)/);
+  assert.match(ran.outs.join('\n'), /attempt 2, resume\)/);
+  assert.deepEqual(ran.records[ran.records.length - 1]?.consumedFingerprint, { plan: 5 });
+});
+
+test('multi-path consumedFingerprint changes format deterministically with version bumps, additions, and removals', async () => {
+  const adapter = createFakeAdapter({ id: 'fake', token: 'tok-unused' });
+  const ran = await runLoop({
+    adapter,
+    prev: priorSession({
+      status: 'submitted',
+      consumedFingerprint: { research: 2, obsolete: 1, plan: 4 },
+    }),
+    responses: [
+      rejectedOrder({
+        reasons: [],
+        consumedFingerprint: { plan: 5, research: 2, docsPlan: 1 },
+      }),
+      rejectedOrder({ reasons: [], claimed: false, outcome: 'green' }),
+    ],
+  });
+
+  assert.equal(ran.outcome, 'submitted');
+  assert.deepEqual(kinds(adapter), ['deliver', 'stop']);
+  const d = adapter.calls.find((c) => c.kind === 'deliver');
+  assert.ok(d !== undefined && d.kind === 'deliver');
+  assert.equal(
+    d.message,
+    'Upstream input(s) updated: docsPlan (added v1), obsolete (removed v1), plan (v4 -> v5). Call get_order to inspect the updated inputs and continue from your existing workspace state without resetting or amending previously published commits.',
+  );
+  assert.match(ran.errs.join('\n'), /after 3 upstream input updates \(no brief re-sent\)/);
+  assert.deepEqual(ran.records[ran.records.length - 1]?.consumedFingerprint, {
+    docsPlan: 1,
+    plan: 5,
+    research: 2,
+  });
+});
+
+test('real sessions.jsonl two-firing flow resumes across fresh run ids when upstream consumedFingerprint changes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-upstream-resume-'));
+  const store = sessionsPath(dir);
+  try {
+    // Firing 1: cold start with plan v4 and research v1.
+    const first = createFakeAdapter({ id: 'fake', token: 'tok-upstream-1' });
+    const one = await runLoop({
+      adapter: first,
+      store,
+      run: 'run1',
+      responses: [
+        rejectedOrder({ run: 'run1', reasons: [], consumedFingerprint: { research: 1, plan: 4 } }),
+        rejectedOrder({ run: 'run1', reasons: [], claimed: false, outcome: 'green' }),
+      ],
+    });
+    assert.equal(one.outcome, 'submitted');
+    assert.deepEqual(kinds(first), ['start', 'stop']);
+    assert.deepEqual(
+      latestForTask(store, { workflow: 'wf1', step: 'builder', key: 'k' })?.consumedFingerprint,
+      { plan: 4, research: 1 },
+    );
+
+    // Firing 2: fresh run id, empty reasons, plan updated v4 -> v5.
+    const second = createFakeAdapter({ id: 'fake', token: 'tok-upstream-2' });
+    const two = await runLoop({
+      adapter: second,
+      store,
+      run: 'run2',
+      responses: [
+        rejectedOrder({ run: 'run2', reasons: [], consumedFingerprint: { plan: 5, research: 1 } }),
+        rejectedOrder({ run: 'run2', reasons: [], claimed: false, outcome: 'green' }),
+      ],
+    });
+    assert.equal(two.outcome, 'submitted');
+    assert.deepEqual(kinds(second), ['deliver', 'stop']);
+    const d = second.calls.find((c) => c.kind === 'deliver');
+    assert.ok(d !== undefined && d.kind === 'deliver');
+    assert.deepEqual(d.ref, { harness: 'fake', token: 'tok-upstream-1' });
+    assert.match(d.message, /Upstream input\(s\) updated: plan \(v4 -> v5\)\./);
+    assert.ok(!d.message.includes('# brief'));
+    assert.deepEqual(
+      latestForTask(store, { workflow: 'wf1', step: 'builder', key: 'k' })?.consumedFingerprint,
+      { plan: 5, research: 1 },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('quota-balanced keeps sticky harness on upstream consumedFingerprint change and re-evaluates cold when identical', async () => {
+  const now = Date.parse('2026-12-23T12:00:00Z');
+  const quotaCache = () => ({
+    version: 1 as const,
+    pools: {
+      'fake-a::default': {
+        harness: 'fake-a',
+        pool: 'default',
+        status: 'ok' as const,
+        shortWindow: { remainingFraction: 0.9, resetsAt: now + 3_600_000 },
+        longWindow: { remainingFraction: 0.4, resetsAt: now + 5 * 86_400_000 },
+        observedAt: now - 5_000,
+        source: 'probe' as const,
+      },
+      'fake-b::default': {
+        harness: 'fake-b',
+        pool: 'default',
+        status: 'ok' as const,
+        shortWindow: { remainingFraction: 0.95, resetsAt: now + 3_600_000 },
+        longWindow: { remainingFraction: 0.9, resetsAt: now + 5 * 86_400_000 },
+        observedAt: now - 5_000,
+        source: 'probe' as const,
+      },
+    },
+  });
+  const rosters = () => ({
+    ok: true as const,
+    rosters: [
+      {
+        build: {
+          source: 'crew:eng',
+          candidates: [
+            { harness: 'fake-a', model: 'm-a', effort: 'high' },
+            { harness: 'fake-b', model: 'm-b', effort: 'high' },
+          ],
+        },
+      },
+    ],
+  });
+
+  // (a) Upstream input changed -> sticky preference keeps fake-a and resumes.
+  const adapterA1 = createFakeAdapter({ id: 'fake-a', token: 'tok-unused-a1' });
+  const adapterB1 = createFakeAdapter({ id: 'fake-b', token: 'tok-unused-b1' });
+  const resolved1: string[] = [];
+  const stickyRan = await runRoutedLoop({
+    adapter: adapterA1,
+    run: 'run2',
+    prev: priorSession({
+      harness: 'fake-a',
+      token: 'tok-sticky-fp',
+      status: 'submitted',
+      run: 'run1',
+      consumedFingerprint: { plan: 4 },
+    }),
+    responses: [
+      routedOrder({ run: 'run2', consumedFingerprint: { plan: 5 } }),
+      routedOrder({ run: 'run2', claimed: false, outcome: 'green' }),
+    ],
+    candidateSelection: { policy: 'quota-balanced', hysteresis: 0.05 },
+    readQuotaCache: quotaCache,
+    resolveAdapter: (id) => {
+      const target = id === 'fake-b' ? adapterB1 : adapterA1;
+      resolved1.push(target.id);
+      return { id: target.id, adapter: target, registered: ['fake-a', 'fake-b'] };
+    },
+    resolveCrewRosters: rosters,
+    now: () => now,
+  });
+  assert.equal(stickyRan.outcome, 'submitted');
+  assert.deepEqual(resolved1, ['fake-a']);
+  assert.deepEqual(kinds(adapterA1), ['deliver', 'stop']);
+  assert.deepEqual(kinds(adapterB1), []);
+
+  // (b) Identical consumedFingerprint -> no stickiness; quota-balanced picks higher-quota fake-b cold.
+  const adapterA2 = createFakeAdapter({ id: 'fake-a', token: 'tok-unused-a2' });
+  const adapterB2 = createFakeAdapter({ id: 'fake-b', token: 'tok-fresh-b2' });
+  const resolved2: string[] = [];
+  const coldRan = await runRoutedLoop({
+    adapter: adapterA2,
+    run: 'run3',
+    prev: priorSession({
+      harness: 'fake-a',
+      token: 'tok-sticky-fp',
+      status: 'submitted',
+      run: 'run2',
+      consumedFingerprint: { plan: 5 },
+    }),
+    responses: [
+      routedOrder({ run: 'run3', consumedFingerprint: { plan: 5 } }),
+      routedOrder({ run: 'run3', claimed: false, outcome: 'green' }),
+    ],
+    candidateSelection: { policy: 'quota-balanced', hysteresis: 0.05 },
+    readQuotaCache: quotaCache,
+    resolveAdapter: (id) => {
+      const target = id === 'fake-b' ? adapterB2 : adapterA2;
+      resolved2.push(target.id);
+      return { id: target.id, adapter: target, registered: ['fake-a', 'fake-b'] };
+    },
+    resolveCrewRosters: rosters,
+    now: () => now,
+  });
+  assert.equal(coldRan.outcome, 'submitted');
+  assert.deepEqual(resolved2, ['fake-b']);
+  assert.deepEqual(kinds(adapterA2), []);
+  assert.deepEqual(kinds(adapterB2), ['start', 'stop']);
+});
+
+test('consumedFingerprint watermark stays at prior value on pre-deliver active row and advances after deliver resolves', async () => {
+  const ran = await runLoop({
+    prev: priorSession({ status: 'submitted', consumedFingerprint: { plan: 4 } }),
+    responses: [
+      rejectedOrder({ reasons: [], consumedFingerprint: { plan: 5 } }),
+      rejectedOrder({ reasons: [], claimed: false, outcome: 'green' }),
+    ],
+  });
+
+  assert.deepEqual(ran.records.map((r) => r.status), ['active', 'turn-ended', 'submitted']);
+  assert.deepEqual(ran.records[0]?.consumedFingerprint, { plan: 4 }, 'pre-deliver active row keeps prior fingerprint');
+  assert.deepEqual(ran.records[1]?.consumedFingerprint, { plan: 5 }, 'post-deliver turn-ended advances fingerprint');
+  assert.deepEqual(ran.records[2]?.consumedFingerprint, { plan: 5 }, 'submitted row carries updated fingerprint');
+});
+
+test('failed deliver without submit leaves consumedFingerprint un-advanced so next firing re-delivers upstream update', async () => {
+  // Firing 1: routed upstream-change resume fails transport delivery and does not submit.
+  const failed = await runRoutedLoop({
+    adapter: brokenDeliverAdapter(),
+    run: 'run2',
+    prev: priorSession({ status: 'submitted', run: 'run1', consumedFingerprint: { plan: 4 } }),
+    responses: [
+      routedOrder({ run: 'run2', consumedFingerprint: { plan: 5 } }),
+      routedOrder({ run: 'run2', consumedFingerprint: { plan: 5 } }),
+    ],
+  });
+  assert.equal(failed.outcome, 'no-submit');
+  assert.ok(failed.records.length > 0);
+  for (const r of failed.records) {
+    assert.deepEqual(
+      r.consumedFingerprint,
+      { plan: 4 },
+      'no row may advance consumedFingerprint when deliver failed without submit',
+    );
+  }
+  const carried = failed.records[failed.records.length - 1]!;
+  assert.equal(carried.status, 'interrupted');
+
+  // Firing 2: reads carried row from firing 1 -> re-delivers plan (v4 -> v5) and advances on submit.
+  const adapter = createFakeAdapter({ id: 'fake', token: 'tok-unused' });
+  const recovered = await runRoutedLoop({
+    adapter,
+    run: 'run3',
+    prev: carried,
+    responses: [
+      routedOrder({ run: 'run3', consumedFingerprint: { plan: 5 } }),
+      routedOrder({ run: 'run3', claimed: false, outcome: 'green' }),
+    ],
+  });
+  assert.equal(recovered.outcome, 'submitted');
+  assert.deepEqual(kinds(adapter), ['deliver', 'stop']);
+  const d = adapter.calls.find((c) => c.kind === 'deliver');
+  assert.ok(d !== undefined && d.kind === 'deliver');
+  assert.match(d.message, /Upstream input\(s\) updated: plan \(v4 -> v5\)\./);
+  assert.deepEqual(recovered.records[recovered.records.length - 1]?.consumedFingerprint, { plan: 5 });
+});
+
+test('mid-turn lease completion during in-flight deliver advances consumedFingerprint on submitted row', async () => {
+  let resolveDeliver: (() => void) | undefined;
+  let signalDeliverStarted: (() => void) | undefined;
+  let deliverResolved = false;
+  let observedSubmittedBeforeDeliver = false;
+  const deliverStarted = new Promise<void>((r) => {
+    signalDeliverStarted = r;
+  });
+  const adapter: HarnessAdapter = {
+    id: 'fake',
+    resumeTier: 'native-token',
+    preflight: () => [],
+    async start(): Promise<HarnessSessionRef> {
+      throw new Error('start must not be called on resume');
+    },
+    async deliver(): Promise<void> {
+      signalDeliverStarted?.();
+      await new Promise<void>((r) => {
+        resolveDeliver = r;
+      });
+      deliverResolved = true;
+    },
+    async stop(): Promise<void> {
+      // Intentionally leave deliver() pending so chooseTurn() cannot run markDelivered()
+      // ahead of the mid-turn record('submitted') transition.
+    },
+  };
+
+  const initialResponse = rejectedOrder({ reasons: [], consumedFingerprint: { plan: 5 } });
+  try {
+    const ran = await runLoop({
+      adapter,
+      prev: priorSession({ status: 'submitted', consumedFingerprint: { plan: 4 } }),
+      onSessionRecord: (record) => {
+        if (record.status === 'submitted') {
+          assert.equal(deliverResolved, false, 'deliver() must still be in flight when submitted is recorded');
+          assert.deepEqual(record.consumedFingerprint, { plan: 5 });
+          observedSubmittedBeforeDeliver = true;
+        }
+      },
+      leaseFactory: (leaseOpts) => ({
+        async run() {
+          leaseOpts.onOrder?.(initialResponse);
+          await deliverStarted;
+          return 'completed' as const;
+        },
+        stop() {},
+      }),
+    });
+
+    assert.equal(deliverResolved, false, 'deliver() remained pending until after runLoop settled');
+    assert.equal(observedSubmittedBeforeDeliver, true);
+    assert.equal(ran.outcome, 'submitted');
+    assert.deepEqual(ran.records.map((r) => r.status), ['active', 'submitted']);
+    assert.deepEqual(ran.records[0]?.consumedFingerprint, { plan: 4 }, 'pre-deliver active row carries prior fingerprint');
+    assert.deepEqual(
+      ran.records[1]?.consumedFingerprint,
+      { plan: 5 },
+      'mid-turn submitted row must advance consumedFingerprint even before deliver resolves',
+    );
+  } finally {
+    resolveDeliver?.();
+  }
+});
+
+test('non-resume deliver failure followed by hub-confirmed or lease-confirmed submit still advances consumedFingerprint', async () => {
+  // (a) deliver() throws (markDelivered() never runs), then confirm poll observes hub outcome 'submitted'.
+  const hubConfirmed = await runLoop({
+    adapter: brokenDeliverAdapter(),
+    prev: priorSession({ status: 'submitted', deliveredReasonAt: 100, consumedFingerprint: { plan: 4 } }),
+    responses: [
+      rejectedOrder({ reasons: [], consumedFingerprint: { plan: 5 } }),
+      rejectedOrder({ reasons: [], claimed: false, outcome: 'green' }),
+    ],
+  });
+
+  assert.equal(hubConfirmed.outcome, 'submitted');
+  assert.match(hubConfirmed.outs.join('\n'), /submitted \(confirmed by the hub\)/);
+  assert.deepEqual(hubConfirmed.records.map((r) => r.status), ['active', 'turn-ended', 'submitted']);
+  assert.deepEqual(hubConfirmed.records[0]?.consumedFingerprint, { plan: 4 }, 'pre-deliver active keeps prior fingerprint');
+  assert.deepEqual(hubConfirmed.records[1]?.consumedFingerprint, { plan: 4 }, 'turn-ended after failed deliver keeps prior fingerprint');
+  assert.deepEqual(
+    hubConfirmed.records[2]?.consumedFingerprint,
+    { plan: 5 },
+    'hub-confirmed submitted advances consumedFingerprint even though deliver threw',
+  );
+
+  // (b) deliver() throws (markDelivered() never runs), then lease reports 'completed' during confirm phase.
+  let signalTurnEnded: (() => void) | undefined;
+  const turnEndedRecorded = new Promise<void>((r) => {
+    signalTurnEnded = r;
+  });
+  const stillHeld = rejectedOrder({ reasons: [], consumedFingerprint: { plan: 5 } });
+  const leaseConfirmed = await runLoop({
+    adapter: brokenDeliverAdapter(),
+    prev: priorSession({ status: 'submitted', consumedFingerprint: { plan: 4 } }),
+    responses: [stillHeld, stillHeld],
+    onSessionRecord: (record) => {
+      if (record.status === 'turn-ended') signalTurnEnded?.();
+    },
+    leaseFactory: (leaseOpts) => ({
+      async run() {
+        leaseOpts.onOrder?.(stillHeld);
+        await turnEndedRecorded;
+        return 'completed' as const;
+      },
+      stop() {},
+    }),
+  });
+
+  assert.equal(leaseConfirmed.outcome, 'submitted');
+  assert.match(leaseConfirmed.outs.join('\n'), /submitted \(the lease loop observed the hub outcome\)/);
+  assert.deepEqual(leaseConfirmed.records.map((r) => r.status), ['active', 'turn-ended', 'submitted']);
+  assert.deepEqual(leaseConfirmed.records[0]?.consumedFingerprint, { plan: 4 });
+  assert.deepEqual(leaseConfirmed.records[1]?.consumedFingerprint, { plan: 4 });
+  assert.deepEqual(
+    leaseConfirmed.records[2]?.consumedFingerprint,
+    { plan: 5 },
+    'lease-confirmed submitted during confirm advances consumedFingerprint even though deliver threw',
+  );
+});
+
+test('combined rejection + upstream change and interrupted + upstream change deliver both messages without brief', async () => {
+  // (a) Rejection feedback + upstream input change.
+  const rejAdapter = createFakeAdapter({ id: 'fake', token: 'tok-unused-rej' });
+  const rejRan = await runLoop({
+    adapter: rejAdapter,
+    prev: priorSession({ status: 'submitted', deliveredReasonAt: 100, consumedFingerprint: { plan: 4 } }),
+    responses: [
+      rejectedOrder({
+        reasons: [reason(500, 'handle empty input')],
+        consumedFingerprint: { plan: 5 },
+      }),
+      rejectedOrder({ claimed: false, outcome: 'green' }),
+    ],
+  });
+  assert.equal(rejRan.outcome, 'submitted');
+  assert.deepEqual(kinds(rejAdapter), ['deliver', 'stop']);
+  const dRej = rejAdapter.calls.find((c) => c.kind === 'deliver');
+  assert.ok(dRej !== undefined && dRej.kind === 'deliver');
+  assert.match(dRej.message, /Your submission for `out` was rejected/);
+  assert.match(dRej.message, /handle empty input/);
+  assert.match(dRej.message, /Upstream input\(s\) updated: plan \(v4 -> v5\)\./);
+  assert.ok(!dRej.message.includes('# brief'));
+
+  // (b) Interrupted prior session + upstream input change.
+  const intAdapter = createFakeAdapter({ id: 'fake', token: 'tok-unused-int' });
+  const intRan = await runLoop({
+    adapter: intAdapter,
+    prev: priorSession({ status: 'interrupted', consumedFingerprint: { plan: 4 } }),
+    responses: [
+      rejectedOrder({ reasons: [], consumedFingerprint: { plan: 5 } }),
+      rejectedOrder({ reasons: [], claimed: false, outcome: 'green' }),
+    ],
+  });
+  assert.equal(intRan.outcome, 'submitted');
+  assert.deepEqual(kinds(intAdapter), ['deliver', 'stop']);
+  const dInt = intAdapter.calls.find((c) => c.kind === 'deliver');
+  assert.ok(dInt !== undefined && dInt.kind === 'deliver');
+  assert.match(dInt.message, /Upstream input\(s\) updated: plan \(v4 -> v5\)\./);
+  assert.match(dInt.message, /Your previous turn ended before submitting/);
+  assert.ok(!dInt.message.includes('# brief'));
+});
+
+test('identical or absent consumedFingerprint with empty delta and non-interrupted status still cold-starts', async () => {
+  const cases: Array<{ name: string; prev: SessionRecord; packetFp?: Record<string, number>; expectedFp?: Record<string, number> }> = [
+    {
+      name: 'identical fingerprint on submitted prior session',
+      prev: priorSession({ status: 'submitted', consumedFingerprint: { plan: 4 } }),
+      packetFp: { plan: 4 },
+      expectedFp: { plan: 4 },
+    },
+    {
+      name: 'identical fingerprint on turn-ended prior session',
+      prev: priorSession({ status: 'turn-ended', consumedFingerprint: { plan: 4 } }),
+      packetFp: { plan: 4 },
+      expectedFp: { plan: 4 },
+    },
+    {
+      name: 'legacy prior session without consumedFingerprint',
+      prev: priorSession({ status: 'submitted' }),
+      packetFp: { plan: 5 },
+      expectedFp: { plan: 5 },
+    },
+    {
+      name: 'packet without consumedFingerprint',
+      prev: priorSession({ status: 'submitted', consumedFingerprint: { plan: 4 } }),
+      packetFp: undefined,
+      expectedFp: undefined,
+    },
+  ];
+
+  for (const c of cases) {
+    const adapter = createFakeAdapter({ id: 'fake', token: 'tok-cold' });
+    const ran = await runLoop({
+      adapter,
+      prev: c.prev,
+      responses: [
+        rejectedOrder({
+          reasons: [],
+          ...(c.packetFp !== undefined ? { consumedFingerprint: c.packetFp } : {}),
+        }),
+        rejectedOrder({ reasons: [], claimed: false, outcome: 'green' }),
+      ],
+    });
+    assert.equal(ran.outcome, 'submitted', c.name);
+    assert.deepEqual(kinds(adapter), ['start', 'stop'], `expected cold start for: ${c.name}`);
+    assert.match(ran.outs.join('\n'), /attempt 2, cold start\)/, c.name);
+    assert.deepEqual(ran.records[ran.records.length - 1]?.consumedFingerprint, c.expectedFp, c.name);
+  }
+});
+
+test('safety preconditions still force cold start even when consumedFingerprint changed', async () => {
+  const safetyCases: Array<{ name: string; opts: RunOpts }> = [
+    {
+      name: 'prev.status === dead',
+      opts: { prev: priorSession({ status: 'dead', consumedFingerprint: { plan: 4 } }) },
+    },
+    {
+      name: 'prev.cwd !== recordCwd',
+      opts: { prev: priorSession({ status: 'submitted', cwd: '/other/workspace', consumedFingerprint: { plan: 4 } }) },
+    },
+    {
+      name: 'dirExists(prev.cwd) === false',
+      opts: {
+        prev: priorSession({ status: 'submitted', consumedFingerprint: { plan: 4 } }),
+        dirExists: () => false,
+      },
+    },
+    {
+      name: 'prev.harness !== resolution.id',
+      opts: { prev: priorSession({ status: 'submitted', harness: 'other-harness', consumedFingerprint: { plan: 4 } }) },
+    },
+    {
+      name: 'prev.token === empty',
+      opts: { prev: priorSession({ status: 'submitted', token: '', consumedFingerprint: { plan: 4 } }) },
+    },
+    {
+      name: 'resumeTier === replay',
+      opts: {
+        prev: priorSession({ status: 'submitted', consumedFingerprint: { plan: 4 } }),
+        resumeTier: 'replay',
+      },
+    },
+    {
+      name: 'prev.idleTimeoutCount >= MAX_SESSION_IDLE_TIMEOUTS',
+      opts: {
+        prev: priorSession({
+          status: 'submitted',
+          idleTimeoutCount: MAX_SESSION_IDLE_TIMEOUTS,
+          consumedFingerprint: { plan: 4 },
+        }),
+      },
+    },
+  ];
+
+  for (const sc of safetyCases) {
+    const adapter = createFakeAdapter({ id: 'fake', token: 'tok-fresh-safety' });
+    const ran = await runLoop({
+      ...sc.opts,
+      adapter,
+      responses: [
+        rejectedOrder({ reasons: [], consumedFingerprint: { plan: 5 } }),
+        rejectedOrder({ reasons: [], claimed: false, outcome: 'green' }),
+      ],
+    });
+    assert.equal(ran.outcome, 'submitted', sc.name);
+    assert.deepEqual(kinds(adapter), ['start', 'stop'], `must cold-start when ${sc.name}`);
+    assert.deepEqual(ran.records[ran.records.length - 1]?.consumedFingerprint, { plan: 5 }, sc.name);
+  }
+});
+
+test('ResumeUnavailableError during upstream-change resume falls back to same-firing cold start with updated consumedFingerprint', async () => {
+  const f = refusingAdapter();
+  const ran = await runLoop({
+    adapter: f.adapter,
+    prev: priorSession({ status: 'submitted', consumedFingerprint: { plan: 4 } }),
+    responses: [
+      rejectedOrder({ reasons: [], consumedFingerprint: { plan: 5 } }),
+      rejectedOrder({ reasons: [], claimed: false, outcome: 'green' }),
+    ],
+  });
+
+  assert.equal(ran.outcome, 'submitted');
+  assert.equal(f.delivers.length, 1, 'upstream-change resume was attempted');
+  assert.match(f.delivers[0]!, /Upstream input\(s\) updated: plan \(v4 -> v5\)\./);
+  assert.equal(f.starts.length, 1, 'same-firing cold fallback ran');
+  assert.match(f.starts[0]!, /# brief/);
+
+  const final = ran.records[ran.records.length - 1]!;
+  assert.equal(final.status, 'submitted');
+  assert.equal(final.token, 'tok-fresh');
+  assert.deepEqual(final.consumedFingerprint, { plan: 5 });
+  const freshActive = ran.records.find((r) => r.status === 'active' && r.token === 'tok-fresh');
+  assert.ok(freshActive !== undefined);
+  assert.deepEqual(freshActive.consumedFingerprint, { plan: 5 });
 });
