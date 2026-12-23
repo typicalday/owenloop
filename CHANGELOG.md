@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.86](https://github.com/typicalday/owenloop/compare/v0.5.85...v0.5.86) (2026-12-23)
+
+
+### Bug Fixes
+
+* **work:** resume live sessions on upstream consumedFingerprint changes ([#502](https://github.com/typicalday/owenloop/issues/502)) ([565da3b](https://github.com/typicalday/owenloop/commit/565da3ba28c132e71a8d6cf4274ab01efd7b46e5))
+
 ## [0.5.85](https://github.com/typicalday/owenloop/compare/v0.5.84...v0.5.85) (2026-12-23)
 
 
