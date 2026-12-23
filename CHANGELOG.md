@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.85](https://github.com/typicalday/owenloop/compare/v0.5.84...v0.5.85) (2026-12-23)
+
+
+### Bug Fixes
+
+* **work:** improve LaunchAgent scheduling, hold --mcp schema checks, session preservation, quota gating, and e2e test timeouts ([#500](https://github.com/typicalday/owenloop/issues/500)) ([798fab9](https://github.com/typicalday/owenloop/commit/798fab9f62e50e1629c982c2602008cebb31f9ca))
+
 ## [0.5.84](https://github.com/typicalday/owenloop/compare/v0.5.83...v0.5.84) (2026-12-23)
 
 
