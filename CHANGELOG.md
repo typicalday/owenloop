@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.83](https://github.com/typicalday/owenloop/compare/v0.5.82...v0.5.83) (2026-12-23)
+
+
+### Features
+
+* **mcp:** expose 13 managed host, shift, alias, access, and shift preset tools ([#495](https://github.com/typicalday/owenloop/issues/495)) ([e31fdaf](https://github.com/typicalday/owenloop/commit/e31fdaf48d7978aa8e61d50f601560d720a60e10))
+
 ## [0.5.82](https://github.com/typicalday/owenloop/compare/v0.5.81...v0.5.82) (2026-12-22)
 
 
