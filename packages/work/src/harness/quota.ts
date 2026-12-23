@@ -725,12 +725,23 @@ export function computeBalancedScore(
     const windowMs = longWin.windowMs ?? DEFAULT_LONG_WINDOW_MS;
     if (longWin.resetsAt !== undefined && longWin.resetsAt > now && windowMs > 0) {
       const timeRemainingFraction = clampFraction((longWin.resetsAt - now) / windowMs);
-      // pace > 1 means we have more spendable weekly budget left than time left
-      // before reset; pace >= 3 (e.g. >30% left with <10% of week remaining)
-      // saturates the urgency boost so expiring capacity is burned down first.
-      const pace = rem / Math.max(timeRemainingFraction, 0.05);
-      const urgency = Math.min(3.0, pace) / 1.5; // [0, 2.0]
-      longScore = 0.45 * rem + 0.55 * urgency;
+      // Use a fine time floor (0.002 ≈ 20m of a 7d week) instead of a coarse
+      // multi-hour clamp so pools in their final hours before reset keep true
+      // time-to-reset urgency rather than plateauing hours early.
+      const pace = rem / Math.max(timeRemainingFraction, 0.002);
+      const inBurnDown = isInBurnDownWindow(longWin, effectivePolicy.weeklyBurnDownMs, now);
+      if (inBurnDown && rem > 0 && pace > 1) {
+        // Continuous at pace=1 with the normal curve, then steeply prioritizes
+        // use-it-or-lose-it expiring surplus so 2–10% expiring in 1–3h cleanly
+        // outranks pools with days left until reset.
+        const excessPace = Math.min(4.0, pace) - 1;
+        longScore = 0.45 * rem + 0.55 / 1.5 + excessPace / 1.5;
+      } else {
+        // pace > 1 means we have more spendable weekly budget left than time
+        // left before reset; pace >= 3 saturates the normal urgency boost.
+        const urgency = Math.min(3.0, pace) / 1.5; // [0, 2.0]
+        longScore = 0.45 * rem + 0.55 * urgency;
+      }
     } else {
       longScore = rem;
     }

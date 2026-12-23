@@ -773,6 +773,120 @@ test('per-pool reserves, priority tiers, weights, and soft-vs-hard reserve fallb
   });
   assert.equal(shortBurnPick.outcome.kind, 'selected');
   assert.equal(shortBurnPick.outcome.candidate.model, 'gemini-3-pro');
+
+  // 9) Final-hours burn-down urgency: small remaining fractions (2%–7%) with
+  //    1–2.6h left before weekly reset must strictly scale with time remaining
+  //    and decisively outrank multi-day pools (e.g. 40–85% with 4–5d left),
+  //    while behind-pace pools inside the burn-down window (e.g. 2% with 10h
+  //    left, pace < 1) do not get falsely boosted.
+  const finalHoursCache = structuredClone(burnDownCache);
+  finalHoursCache.pools['antigravity::gemini']!.longWindow = {
+    remainingFraction: 0.04,
+    resetsAt: now + 2 * 3_600_000, // 4% left with 2h until reset (pace ~3.36x)
+  };
+  finalHoursCache.pools['antigravity::3p']!.longWindow = {
+    remainingFraction: 0.45,
+    resetsAt: now + 4.6 * 86_400_000,
+  };
+  finalHoursCache.pools['codex::codex']!.longWindow = {
+    remainingFraction: 0.85,
+    resetsAt: now + 5 * 86_400_000,
+  };
+  const finalHoursPick = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: finalHoursCache,
+    config: burnDownPoolConfig,
+    now,
+  });
+  assert.equal(finalHoursPick.outcome.kind, 'selected');
+  assert.equal(
+    finalHoursPick.outcome.candidate.model,
+    'gemini-3-pro',
+    '4% expiring in 2h must beat 45% (4.6d) and 85% (5d) pools',
+  );
+
+  // Even at 2% with 1.5h left (pace ~2.24x), expiring quota still beats multi-day pools.
+  const lateBurnCache = structuredClone(finalHoursCache);
+  lateBurnCache.pools['antigravity::gemini']!.longWindow = {
+    remainingFraction: 0.02,
+    resetsAt: now + 90 * 60_000,
+  };
+  const lateBurnPick = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: lateBurnCache,
+    config: burnDownPoolConfig,
+    now,
+  });
+  assert.equal(lateBurnPick.outcome.kind, 'selected');
+  assert.equal(
+    lateBurnPick.outcome.candidate.model,
+    'gemini-3-pro',
+    '2% expiring in 90m must still burn down before multi-day pools',
+  );
+
+  // Score strictly increases as time-to-reset shrinks inside the final 8h (no 0.05 plateau).
+  const resolvedBurnCfg = resolveCandidateSelectionConfig(burnDownPoolConfig);
+  const score6h = computeBalancedScore(
+    {
+      harness: 'antigravity',
+      pool: 'gemini',
+      status: 'ok',
+      shortWindow: { remainingFraction: 0.90, resetsAt: now + 4 * 3_600_000 },
+      longWindow: { remainingFraction: 0.05, resetsAt: now + 6 * 3_600_000 },
+      observedAt: now,
+      source: 'probe',
+    },
+    false,
+    0,
+    3,
+    now,
+    resolvedBurnCfg,
+  );
+  const score2h = computeBalancedScore(
+    {
+      harness: 'antigravity',
+      pool: 'gemini',
+      status: 'ok',
+      shortWindow: { remainingFraction: 0.90, resetsAt: now + 4 * 3_600_000 },
+      longWindow: { remainingFraction: 0.05, resetsAt: now + 2 * 3_600_000 },
+      observedAt: now,
+      source: 'probe',
+    },
+    false,
+    0,
+    3,
+    now,
+    resolvedBurnCfg,
+  );
+  assert.ok(score2h > score6h + 0.5, `expected 2h score (${score2h}) >> 6h score (${score6h})`);
+
+  // Behind-pace pool inside burn-down window (2% with 10h left -> pace ~0.34 < 1) backs off.
+  const behindPaceCache = structuredClone(finalHoursCache);
+  behindPaceCache.pools['antigravity::gemini']!.longWindow = {
+    remainingFraction: 0.02,
+    resetsAt: now + 10 * 3_600_000,
+  };
+  const behindPacePick = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: behindPaceCache,
+    config: burnDownPoolConfig,
+    now,
+  });
+  assert.equal(behindPacePick.outcome.kind, 'selected');
+  assert.notEqual(
+    behindPacePick.outcome.candidate.model,
+    'gemini-3-pro',
+    'behind-pace 2% with 10h left should yield to healthier multi-day pools',
+  );
 });
 
 test('validateSettings accepts valid candidateSelection and noSubmitNudges and rejects invalid values', () => {
