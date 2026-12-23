@@ -68,7 +68,7 @@ import type { HarnessFailureCategory } from './contract.ts';
 import { defaultIsAlive, type Liveness } from '../shift/state.ts';
 
 /** Where a step attempt is in its life. */
-export type SessionStatus = 'active' | 'turn-ended' | 'submitted' | 'dead';
+export type SessionStatus = 'active' | 'turn-ended' | 'interrupted' | 'submitted' | 'dead';
 
 export type RecoveryPhase = 'primary' | 'wake' | 'cold-restart' | 'held';
 
@@ -84,7 +84,7 @@ export interface RecoveryCheckpoint {
   lastFailure?: { category: HarnessFailureCategory; at: number };
 }
 
-const STATUSES = new Set<string>(['active', 'turn-ended', 'submitted', 'dead']);
+const STATUSES = new Set<string>(['active', 'turn-ended', 'interrupted', 'submitted', 'dead']);
 
 /** One line of `sessions.jsonl`. */
 export interface SessionRecord {

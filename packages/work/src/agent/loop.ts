@@ -1409,12 +1409,13 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     // ---- ROUTING: select a roster candidate before resolving an adapter ----
     const hasRejectionFeedback = packet.owes.some((owed) => (owed.reasons?.length ?? 0) > 0);
     const priorCandidate =
-      hasRejectionFeedback && opts.candidateSelection?.policy !== undefined && opts.candidateSelection.policy !== 'first-available'
-        ? opts.latestSession?.({ workflow, step: packet.step, key: packet.key }) ?? null
+      opts.candidateSelection?.policy !== undefined && opts.candidateSelection.policy !== 'first-available'
+        ? prevTaskSession
         : null;
     const priorForStickiness =
       priorCandidate !== null &&
       priorCandidate.status !== 'dead' &&
+      (hasRejectionFeedback || priorCandidate.status === 'interrupted') &&
       (priorCandidate.idleTimeoutCount ?? 0) < MAX_SESSION_IDLE_TIMEOUTS &&
       priorCandidate.token !== '' &&
       priorCandidate.cwd === recordCwd
@@ -1664,6 +1665,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     // moves with the run id — so this declines and the firing starts cold. That
     // is the guard doing its job, not a leftover: the previous session's files
     // genuinely are in a directory this firing is not working in.
+    const hasInterruptedSession = prev !== null && prev.status === 'interrupted';
     const resumable =
       prev !== null &&
       prev.token !== '' &&
@@ -1673,7 +1675,9 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       active.resumeTier !== 'replay' &&
       prev.cwd === recordCwd &&
       dirExists(prev.cwd) &&
-      delta.message !== '';
+      (delta.message !== '' || hasInterruptedSession);
+    const interruptedContinuationMessage =
+      'Your previous turn ended before submitting the owed artifact(s). Call get_order to confirm the current assignment and owed paths, preserve completed work without repeating it, and submit your result (or call ask if blocked).';
 
     // The watermark this firing's records carry. It STARTS at the prior value —
     // never at the delta's — and advances only once the reasons have actually
@@ -2081,7 +2085,12 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 						if (resumable && prev !== null) {
 							sessionRef = { harness: prev.harness, token: prev.token };
 							createdAt = prev.createdAt;
-							await active.deliver(sessionRef, delta.message, deliverArgs, onEvent);
+							await active.deliver(
+								sessionRef,
+								delta.message !== '' ? delta.message : interruptedContinuationMessage,
+								deliverArgs,
+								onEvent,
+							);
 							markDelivered();
 							return;
 						}
@@ -2191,8 +2200,11 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       sessionRef = { harness: prev.harness, token: prev.token };
       createdAt = prev.createdAt;
       sessionIdleTimeoutCount = prev.idleTimeoutCount ?? 0;
+      const deliverMessage = delta.message !== '' ? delta.message : interruptedContinuationMessage;
       opts.err(
-        `owenloop work agent-run: resuming session ${prev.token} for ${order} with ${delta.count} new rejection reason${delta.count === 1 ? '' : 's'} (no brief re-sent)`,
+        delta.count > 0
+          ? `owenloop work agent-run: resuming session ${prev.token} for ${order} with ${delta.count} new rejection reason${delta.count === 1 ? '' : 's'} (no brief re-sent)`
+          : `owenloop work agent-run: resuming interrupted session ${prev.token} for ${order} with continuation prompt (no brief re-sent)`,
       );
       // Deliberately written with the PRIOR watermark: nothing has been delivered
       // yet, and this row is what the next firing reads if this turn never
@@ -2206,7 +2218,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       }
 
       try {
-        await active.deliver(sessionRef, delta.message, deliverArgs, onEvent);
+        await active.deliver(sessionRef, deliverMessage, deliverArgs, onEvent);
         markDelivered();
         return { t: 'turn' };
       } catch (e: unknown) {
@@ -2269,8 +2281,12 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     let turnDone = chooseTurn();
     let disconnectDelay = 500;
     let anyIdleTimeoutThisRun = false;
+    let lastTurnFailure: unknown;
+    let lastTurnBrokenByIdleTimeout = false;
     let confirmed: Awaited<ReturnType<typeof confirmWhileHeld>>;
     for (;;) {
+      lastTurnFailure = undefined;
+      lastTurnBrokenByIdleTimeout = false;
       const raced = await raceHeld(turnDone, activeLease);
 
       if (raced.t === 'lease') {
@@ -2301,6 +2317,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 
       // TURN END — NOT task end. Log the failure shape for humans, then confirm.
       flushProgressDelta();
+      lastTurnFailure = raced.failure;
       let brokenByIdleTimeout = false;
       if (raced.failure !== undefined) {
 	const failureMessage = errMsg(raced.failure);
@@ -2329,6 +2346,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	  : failureMessage;
 	opts.err(`owenloop work agent-run: the turn failed (${why}) — confirming with the hub before deciding anything`);
       }
+      lastTurnBrokenByIdleTimeout = brokenByIdleTimeout;
       record(brokenByIdleTimeout ? 'dead' : 'turn-ended');
 
       confirmed = await confirmWhileHeld(activeLease);
@@ -2442,8 +2460,18 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
         lease.stop('lease-lost', { release: false });
         await leasePromise;
         return 'lease-lost';
-      case 'no-submit':
-        record('dead');
+      case 'no-submit': {
+        const preserveSession =
+          routing.kind !== 'unrouted' &&
+          sessionRef !== undefined &&
+          sessionRef.token !== '' &&
+          active.resumeTier !== 'replay' &&
+          !lastTurnBrokenByIdleTimeout &&
+          !isResumeUnavailable(lastTurnFailure) &&
+          !(isHarnessTurnError(lastTurnFailure) && lastTurnFailure.terminal) &&
+          !(lastTurnFailure !== undefined && isAuthError(errMsg(lastTurnFailure))) &&
+          !harnessFailures.some(isAuthError);
+        record(preserveSession ? 'interrupted' : 'dead');
 	if (routing.kind === 'unrouted') {
 	  const model = runtimeModel ?? 'model id not reported by the harness';
 	  const failure = harnessFailureTail() ?? 'no specific harness failure was reported';
@@ -2464,6 +2492,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
         // Release so the hub re-offers immediately instead of waiting out the
         // claim TTL. This is the ONLY path that releases on a turn end.
         return releaseWith(formatNoSubmitReleaseReason('no-submit'), 'no-submit');
+      }
     }
   }
 
