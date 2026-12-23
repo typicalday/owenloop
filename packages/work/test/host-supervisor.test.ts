@@ -49,6 +49,7 @@ interface SpawnedCmd {
   done: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>;
 }
 
+let prevCwd: string;
 let root: string;
 let home: string;
 let stateBase: string;
@@ -320,7 +321,9 @@ async function stopAllManagedChildShifts(execStateDir: string): Promise<void> {
 }
 
 beforeEach(() => {
+  prevCwd = process.cwd();
   root = shortTmpRoot();
+  process.chdir(root);
   home = join(root, 'h');
   stateBase = join(root, 's');
   workRoot = join(root, 'w');
@@ -347,6 +350,7 @@ afterEach(async () => {
   }
   await Promise.allSettled(children.map((c) => c.done));
   await stopAllManagedChildShifts(stateBase);
+  process.chdir(prevCwd);
   rmSync(root, { recursive: true, force: true });
 });
 
