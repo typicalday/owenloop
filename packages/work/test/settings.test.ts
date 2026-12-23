@@ -463,3 +463,29 @@ test('loadSettings: defaultAccount accepts a non-empty string and rejects non-st
     }
   }
 });
+
+test('loadSettings: acpIdleTimeoutMs accepts positive integers up to 6h and rejects invalid values', () => {
+  assert.ok(KNOWN_SETTINGS_KEYS.includes('acpIdleTimeoutMs'));
+  for (const okVal of [1, 300_000, 21_600_000]) {
+    const xdg = withSettingsFile(JSON.stringify({ acpIdleTimeoutMs: okVal }));
+    try {
+      const inspected = inspectSettings({ HOME: xdg });
+      assert.equal(inspected.settings.acpIdleTimeoutMs, okVal);
+      assert.deepEqual(inspected.unrecognized, []);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  }
+  for (const bad of [0, -1, 1.5, '300000', null, 21_600_001]) {
+    const xdg = withSettingsFile(JSON.stringify({ acpIdleTimeoutMs: bad }));
+    try {
+      assert.throws(
+        () => loadSettings({ HOME: xdg }),
+        /'acpIdleTimeoutMs' must be a positive integer between 1 and 21600000/,
+        `acpIdleTimeoutMs ${JSON.stringify(bad)} should be rejected`,
+      );
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  }
+});

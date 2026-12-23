@@ -57,7 +57,7 @@ const CLIENT_INFO = { name: 'owenloop', version: '0.1.0' } as const;
 const SETUP_TIMEOUT_MS = 30_000;
 /**
  * Default wall-clock ceiling for one ACP `session/prompt` turn (90 minutes).
- * Bounded liveness is enforced independently by the 3m/10m inactivity watchdog
+ * Bounded liveness is enforced independently by the 5m/10m inactivity watchdog
  * (`DEFAULT_ACP_IDLE_TIMEOUT_MS` / `DEFAULT_ACP_TOOL_IDLE_TIMEOUT_MS`), so
  * long, actively progressing build/test turns are not killed at 60m right
  * before submitting.
@@ -110,16 +110,67 @@ export function resolveAcpPromptTimeoutMs(
 }
 /**
  * Default inactivity ceiling during an active `session/prompt` turn when no
- * tool call is currently in progress. Catches deadlocked ACP servers (e.g. an
- * async subagent wait that never resolves) instead of letting the worker
- * heartbeat its Hub lease forever at 0% CPU.
+ * tool call is currently in progress (5 minutes). Catches deadlocked ACP
+ * servers (e.g. an async subagent wait that never resolves) without aborting
+ * legitimate multi-minute reasoning or subagent waits.
  */
-export const DEFAULT_ACP_IDLE_TIMEOUT_MS = 3 * 60_000;
+export const DEFAULT_ACP_IDLE_TIMEOUT_MS = 5 * 60_000;
 /**
  * Longer silence ceiling while at least one ACP tool call is in progress
  * (e.g. a long test suite or build command whose stdio is buffered until exit).
  */
 export const DEFAULT_ACP_TOOL_IDLE_TIMEOUT_MS = 10 * 60_000;
+export const ACP_IDLE_TIMEOUT_ENV = 'OWENLOOP_ACP_IDLE_TIMEOUT_MS';
+export const ACP_TOOL_IDLE_TIMEOUT_ENV = 'OWENLOOP_ACP_TOOL_IDLE_TIMEOUT_MS';
+export const MIN_ACP_IDLE_TIMEOUT_MS = 1;
+export const MAX_ACP_IDLE_TIMEOUT_MS = MAX_ACP_PROMPT_TIMEOUT_MS;
+
+function parseBoundedIdleTimeoutMs(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^[0-9]+$/u.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < MIN_ACP_IDLE_TIMEOUT_MS ||
+    parsed > MAX_ACP_IDLE_TIMEOUT_MS
+  ) {
+    return undefined;
+  }
+  return parsed;
+}
+
+/**
+ * Resolve the effective ACP inactivity silence ceiling (ms) when no tool call
+ * is in flight. Precedence: valid `OWENLOOP_ACP_IDLE_TIMEOUT_MS` env var →
+ * valid `settingsIdleTimeoutMs` → valid `configIdleTimeoutMs` →
+ * `DEFAULT_ACP_IDLE_TIMEOUT_MS` (5 minutes).
+ */
+export function resolveAcpIdleTimeoutMs(
+  env: Record<string, string | undefined> = process.env,
+  settingsIdleTimeoutMs?: number,
+  configIdleTimeoutMs?: number,
+): number {
+  const envIdle = parseBoundedIdleTimeoutMs(env[ACP_IDLE_TIMEOUT_ENV]);
+  if (envIdle !== undefined) return envIdle;
+  if (
+    settingsIdleTimeoutMs !== undefined &&
+    Number.isSafeInteger(settingsIdleTimeoutMs) &&
+    settingsIdleTimeoutMs >= MIN_ACP_IDLE_TIMEOUT_MS &&
+    settingsIdleTimeoutMs <= MAX_ACP_IDLE_TIMEOUT_MS
+  ) {
+    return settingsIdleTimeoutMs;
+  }
+  if (
+    configIdleTimeoutMs !== undefined &&
+    Number.isSafeInteger(configIdleTimeoutMs) &&
+    configIdleTimeoutMs >= MIN_ACP_IDLE_TIMEOUT_MS &&
+    configIdleTimeoutMs <= MAX_ACP_IDLE_TIMEOUT_MS
+  ) {
+    return configIdleTimeoutMs;
+  }
+  return DEFAULT_ACP_IDLE_TIMEOUT_MS;
+}
 const TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error', 'denied']);
 const CANCEL_SETTLE_MS = 2_000;
 const PROGRESS_TEXT_CAP = 2_000;
@@ -901,20 +952,24 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
     idleTimeoutMs: number;
     toolIdleTimeoutMs: number;
     promptTimeoutMs: number;
+    invalidIdleEnv: boolean;
+    invalidToolIdleEnv: boolean;
     invalidPromptEnv: boolean;
   } {
-    const parsePositiveMs = (raw: string | undefined): number | undefined => {
-      if (raw === undefined || raw.trim() === '') return undefined;
-      const n = Number(raw);
-      return Number.isSafeInteger(n) && n > 0 ? n : undefined;
-    };
-    const envIdle = parsePositiveMs(process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS']);
-    const envToolIdle = parsePositiveMs(process.env['OWENLOOP_ACP_TOOL_IDLE_TIMEOUT_MS']);
+    const rawIdleEnv = process.env[ACP_IDLE_TIMEOUT_ENV];
+    const invalidIdleEnv =
+      rawIdleEnv !== undefined &&
+      rawIdleEnv.trim() !== '' &&
+      parseBoundedIdleTimeoutMs(rawIdleEnv) === undefined;
+    const rawToolIdleEnv = process.env[ACP_TOOL_IDLE_TIMEOUT_ENV];
+    const envToolIdle = parseBoundedIdleTimeoutMs(rawToolIdleEnv);
+    const invalidToolIdleEnv =
+      rawToolIdleEnv !== undefined &&
+      rawToolIdleEnv.trim() !== '' &&
+      envToolIdle === undefined;
     const idleTimeoutMs =
       args.recoveryPolicy?.idleTimeoutMs ??
-      envIdle ??
-      config.idleTimeoutMs ??
-      DEFAULT_ACP_IDLE_TIMEOUT_MS;
+      resolveAcpIdleTimeoutMs(process.env, args.acpIdleTimeoutMs, config.idleTimeoutMs);
     const toolIdleTimeoutMs =
       envToolIdle ??
       config.toolIdleTimeoutMs ??
@@ -925,7 +980,14 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
       rawPromptEnv.trim() !== '' &&
       parseBoundedPromptTimeoutMs(rawPromptEnv) === undefined;
     const promptTimeoutMs = resolveAcpPromptTimeoutMs(process.env, config.promptTimeoutMs);
-    return { idleTimeoutMs, toolIdleTimeoutMs, promptTimeoutMs, invalidPromptEnv };
+    return {
+      idleTimeoutMs,
+      toolIdleTimeoutMs,
+      promptTimeoutMs,
+      invalidIdleEnv,
+      invalidToolIdleEnv,
+      invalidPromptEnv,
+    };
   }
 
   async function openClient(
@@ -1187,10 +1249,24 @@ export function createAcpAdapter(config: AcpAdapterConfig): HarnessAdapter {
       idleTimeoutMs: number;
       toolIdleTimeoutMs: number;
       promptTimeoutMs: number;
+      invalidIdleEnv: boolean;
+      invalidToolIdleEnv: boolean;
       invalidPromptEnv: boolean;
     },
     signal?: AbortSignal,
   ): Promise<void> {
+    if (timeouts.invalidIdleEnv) {
+      onEvent({
+        kind: 'progress',
+        text: `ignoring invalid ${ACP_IDLE_TIMEOUT_ENV} (must be an integer between ${MIN_ACP_IDLE_TIMEOUT_MS} and ${MAX_ACP_IDLE_TIMEOUT_MS}); using ${timeouts.idleTimeoutMs}ms`,
+      });
+    }
+    if (timeouts.invalidToolIdleEnv) {
+      onEvent({
+        kind: 'progress',
+        text: `ignoring invalid ${ACP_TOOL_IDLE_TIMEOUT_ENV} (must be an integer between ${MIN_ACP_IDLE_TIMEOUT_MS} and ${MAX_ACP_IDLE_TIMEOUT_MS}); using ${timeouts.toolIdleTimeoutMs}ms`,
+      });
+    }
     if (timeouts.invalidPromptEnv) {
       onEvent({
         kind: 'progress',

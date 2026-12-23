@@ -114,6 +114,9 @@ import {
 } from '../harness/quota.ts';
 import type { MergedRoster } from '../settings/roster.ts';
 
+/** Consecutive idle-timeout failures on one session token before sticky resume is broken. */
+export const MAX_SESSION_IDLE_TIMEOUTS = 2;
+
 /** Discriminated result of one worker life; the role maps these to exit codes. */
 export type AgentRunOutcome =
   | 'submitted' // the hub reported an outcome — the agent's submit landed (exit 0)
@@ -314,6 +317,8 @@ export interface AgentRunLoopOptions {
    * to invoke `submit` recovers in the same session instead of cold-replaying.
    */
   noSubmitNudges?: number;
+  /** Optional settings-configured ACP inactivity ceiling (ms) forwarded to adapters. */
+  acpIdleTimeoutMs?: number;
   /** Opt-in machine-local candidate selection policy (defaults to `first-available`). */
   candidateSelection?: CandidateSelectionConfig;
   /** Optional sealed host policy snapshot (enforces crews, capabilities, and harnesses fail-closed). */
@@ -636,6 +641,8 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
    *  `SessionRecord.deliveredReasonAt`. Carried forward from the prior record
    *  when this firing delivered no new reasons, so it can never regress. */
   let deliveredReasonAt: number | undefined;
+  /** Consecutive idle-timeout failure streak on the active session token. */
+  let sessionIdleTimeoutCount = 0;
   /** Recovery control is deliberately the only extra data persisted on recovery rows. */
   let recovery: RecoveryCheckpoint | undefined;
   let lastDurableActivityAt = 0;
@@ -926,6 +933,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       createdAt,
       ...(deliveredReasonAt !== undefined ? { deliveredReasonAt } : {}),
       ...(recovery !== undefined ? { recovery } : {}),
+      ...(sessionIdleTimeoutCount > 0 ? { idleTimeoutCount: sessionIdleTimeoutCount } : {}),
       updatedAt: at,
     });
   }
@@ -1279,6 +1287,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       packet.workdir === undefined &&
       prevTaskSession !== null &&
       prevTaskSession.status !== 'dead' &&
+      (prevTaskSession.idleTimeoutCount ?? 0) < MAX_SESSION_IDLE_TIMEOUTS &&
       prevTaskSession.token !== '' &&
       opts.isReusableAutoWorkdir?.(prevTaskSession.cwd) === true &&
       dirExistsCheck(prevTaskSession.cwd)
@@ -1406,6 +1415,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     const priorForStickiness =
       priorCandidate !== null &&
       priorCandidate.status !== 'dead' &&
+      (priorCandidate.idleTimeoutCount ?? 0) < MAX_SESSION_IDLE_TIMEOUTS &&
       priorCandidate.token !== '' &&
       priorCandidate.cwd === recordCwd
         ? priorCandidate
@@ -1659,6 +1669,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       prev.token !== '' &&
       prev.harness === resolution.id &&
       prev.status !== 'dead' &&
+      (prev.idleTimeoutCount ?? 0) < MAX_SESSION_IDLE_TIMEOUTS &&
       active.resumeTier !== 'replay' &&
       prev.cwd === recordCwd &&
       dirExists(prev.cwd) &&
@@ -1727,6 +1738,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       approvals,
       ...(resolvedModel ?? {}),
       ...(recoveryEnabled && recoveryPolicy !== undefined ? { recoveryPolicy } : {}),
+      ...(opts.acpIdleTimeoutMs !== undefined ? { acpIdleTimeoutMs: opts.acpIdleTimeoutMs } : {}),
       ...(witnessedInputs && prepareContinuation !== undefined && !recoveryEnabled
 	? { streamRecoverySignal: nativeAdmissionAbort.signal } : {}),
     };
@@ -1747,6 +1759,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       approvals,
       ...(resolvedModel ?? {}),
       ...(recoveryEnabled && recoveryPolicy !== undefined ? { recoveryPolicy } : {}),
+      ...(opts.acpIdleTimeoutMs !== undefined ? { acpIdleTimeoutMs: opts.acpIdleTimeoutMs } : {}),
       ...(deliverArgs.streamRecoverySignal === undefined ? {} : { streamRecoverySignal: deliverArgs.streamRecoverySignal }),
     });
 
@@ -2142,6 +2155,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     /** Cold-start this firing. Shared by the ordinary path and the fallback. */
     async function coldStart(): Promise<TurnResult> {
       activePersistenceFailure = undefined;
+      sessionIdleTimeoutCount = 0;
       try {
         const ref = await active.start(coldArgs(), onEvent);
         sessionRef = ref;
@@ -2176,6 +2190,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       // event, and `createdAt` is the SESSION's birth, not this attempt's.
       sessionRef = { harness: prev.harness, token: prev.token };
       createdAt = prev.createdAt;
+      sessionIdleTimeoutCount = prev.idleTimeoutCount ?? 0;
       opts.err(
         `owenloop work agent-run: resuming session ${prev.token} for ${order} with ${delta.count} new rejection reason${delta.count === 1 ? '' : 's'} (no brief re-sent)`,
       );
@@ -2253,6 +2268,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 
     let turnDone = chooseTurn();
     let disconnectDelay = 500;
+    let anyIdleTimeoutThisRun = false;
     let confirmed: Awaited<ReturnType<typeof confirmWhileHeld>>;
     for (;;) {
       const raced = await raceHeld(turnDone, activeLease);
@@ -2261,6 +2277,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	await teardown();
 	if (raced.o === 'completed') {
 	  opts.out(`owenloop work agent-run: ${order} completed mid-turn (the hub reported an outcome)`);
+	  if (!anyIdleTimeoutThisRun) sessionIdleTimeoutCount = 0;
 	  record('submitted');
 	  return 'submitted';
 	}
@@ -2284,9 +2301,20 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 
       // TURN END — NOT task end. Log the failure shape for humans, then confirm.
       flushProgressDelta();
+      let brokenByIdleTimeout = false;
       if (raced.failure !== undefined) {
 	const failureMessage = errMsg(raced.failure);
 	rememberHarnessFailure(failureMessage);
+	if (isHarnessTurnError(raced.failure) && raced.failure.category === 'idle-timeout') {
+	  anyIdleTimeoutThisRun = true;
+	  sessionIdleTimeoutCount += 1;
+	  if (sessionIdleTimeoutCount >= MAX_SESSION_IDLE_TIMEOUTS) {
+	    brokenByIdleTimeout = true;
+	    opts.err(
+	      `owenloop work agent-run: session ${sessionRef?.token ?? '<none>'} hit ${sessionIdleTimeoutCount} consecutive idle-timeout failure(s) — marking session dead to break sticky resume`,
+	    );
+	  }
+	}
 	if (
 	  adapterId !== '' &&
 	  ((isHarnessTurnError(raced.failure) && raced.failure.category === 'authentication') ||
@@ -2301,7 +2329,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 	  : failureMessage;
 	opts.err(`owenloop work agent-run: the turn failed (${why}) — confirming with the hub before deciding anything`);
       }
-      record('turn-ended');
+      record(brokenByIdleTimeout ? 'dead' : 'turn-ended');
 
       confirmed = await confirmWhileHeld(activeLease);
       if (
@@ -2388,6 +2416,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 
     if (confirmed.t === 'lease') {
       if (confirmed.o === 'completed') {
+        if (!anyIdleTimeoutThisRun) sessionIdleTimeoutCount = 0;
         record('submitted');
         opts.out(`owenloop work agent-run: ${order} submitted (the lease loop observed the hub outcome)`);
         return 'submitted';
@@ -2399,6 +2428,7 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
 
     switch (confirmed.v) {
       case 'submitted':
+        if (!anyIdleTimeoutThisRun) sessionIdleTimeoutCount = 0;
         record('submitted');
         opts.out(`owenloop work agent-run: ${order} submitted (confirmed by the hub) — stopping without release`);
         // The run has CLOSED. Releasing after a close is a confusing no-op that

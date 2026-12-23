@@ -5,19 +5,25 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import {
+  ACP_IDLE_TIMEOUT_ENV,
   ACP_PROMPT_TIMEOUT_ENV,
+  ACP_TOOL_IDLE_TIMEOUT_ENV,
   acpLintStep,
   acpPreflight,
   buildAcpMcpServers,
   classifyAcpPermissionRequest,
+  DEFAULT_ACP_IDLE_TIMEOUT_MS,
   DEFAULT_ACP_PROMPT_TIMEOUT_MS,
   mapAcpNotification,
+  MAX_ACP_IDLE_TIMEOUT_MS,
   MAX_ACP_PROMPT_TIMEOUT_MS,
   mergeAcpToolCall,
+  MIN_ACP_IDLE_TIMEOUT_MS,
   MIN_ACP_PROMPT_TIMEOUT_MS,
   parseAcpPermissionParams,
   pickPermissionResponse,
   readOwnMcpTools,
+  resolveAcpIdleTimeoutMs,
   resolveAcpPromptTimeoutMs,
 } from '../src/harness/acp-transport.ts';
 import { filterOwenloopEnv } from '../src/harness/child-env.ts';
@@ -1538,6 +1544,90 @@ test('OWENLOOP_PROMPT_TIMEOUT_MS bounds session/prompt wall-clock timeout indepe
       else process.env['OWENLOOP_ACP_IDLE_TIMEOUT_MS'] = prevIdle;
       if (prevPrompt === undefined) delete process.env[ACP_PROMPT_TIMEOUT_ENV];
       else process.env[ACP_PROMPT_TIMEOUT_ENV] = prevPrompt;
+    }
+  });
+});
+
+test('resolveAcpIdleTimeoutMs defaults to 5m, enforces env > settings > config > default precedence, and strips host env vars', () => {
+  assert.equal(DEFAULT_ACP_IDLE_TIMEOUT_MS, 300_000);
+  assert.equal(MIN_ACP_IDLE_TIMEOUT_MS, 1);
+  assert.equal(MAX_ACP_IDLE_TIMEOUT_MS, MAX_ACP_PROMPT_TIMEOUT_MS);
+
+  // Precedence: valid env > settings > config > default
+  assert.equal(resolveAcpIdleTimeoutMs({}), 300_000);
+  assert.equal(resolveAcpIdleTimeoutMs({}, undefined, 240_000), 240_000);
+  assert.equal(resolveAcpIdleTimeoutMs({}, 420_000, 240_000), 420_000);
+  assert.equal(
+    resolveAcpIdleTimeoutMs({ [ACP_IDLE_TIMEOUT_ENV]: '600000' }, 420_000, 240_000),
+    600_000,
+  );
+  // Small positive test values (e.g. 120ms) remain valid.
+  assert.equal(resolveAcpIdleTimeoutMs({ [ACP_IDLE_TIMEOUT_ENV]: '120' }), 120);
+  assert.equal(
+    resolveAcpIdleTimeoutMs({ [ACP_IDLE_TIMEOUT_ENV]: String(MAX_ACP_IDLE_TIMEOUT_MS) }),
+    MAX_ACP_IDLE_TIMEOUT_MS,
+  );
+
+  // Malformed or out-of-range env values fall back safely to settings -> config -> default.
+  for (const bad of ['', '   ', 'abc', '0', '-50', '1.5', '1e5', '0x100', String(MAX_ACP_IDLE_TIMEOUT_MS + 1)]) {
+    assert.equal(
+      resolveAcpIdleTimeoutMs({ [ACP_IDLE_TIMEOUT_ENV]: bad }, 420_000, 240_000),
+      420_000,
+      `invalid env ${JSON.stringify(bad)} should fall back to settings`,
+    );
+    assert.equal(
+      resolveAcpIdleTimeoutMs({ [ACP_IDLE_TIMEOUT_ENV]: bad }, undefined, 240_000),
+      240_000,
+      `invalid env ${JSON.stringify(bad)} should fall back to config`,
+    );
+    assert.equal(
+      resolveAcpIdleTimeoutMs({ [ACP_IDLE_TIMEOUT_ENV]: bad }),
+      DEFAULT_ACP_IDLE_TIMEOUT_MS,
+      `invalid env ${JSON.stringify(bad)} should fall back to default`,
+    );
+  }
+
+  // Host-side timeout controls must never leak to spawned harness children.
+  const filtered = filterOwenloopEnv({
+    [ACP_IDLE_TIMEOUT_ENV]: '450000',
+    [ACP_TOOL_IDLE_TIMEOUT_ENV]: '900000',
+    PATH: '/usr/bin',
+  });
+  assert.equal(filtered[ACP_IDLE_TIMEOUT_ENV], undefined);
+  assert.equal(filtered[ACP_TOOL_IDLE_TIMEOUT_ENV], undefined);
+  assert.equal(filtered['PATH'], '/usr/bin');
+});
+
+test('StartArgs.acpIdleTimeoutMs enforces settings idle ceiling and warns on malformed env override', async () => {
+  await withTempDir(async (dir) => {
+    const prevBin = process.env['OWENLOOP_ANTIGRAVITY_BIN'];
+    const prevIdle = process.env[ACP_IDLE_TIMEOUT_ENV];
+    try {
+      process.env['OWENLOOP_ANTIGRAVITY_BIN'] = makeFakeAcpBinary(dir, join(dir, 'settings-idle.log'), 'slow-prompt');
+      process.env[ACP_IDLE_TIMEOUT_ENV] = 'not-a-number';
+      const events: AgentEvent[] = [];
+      await assert.rejects(
+        () => antigravityAdapter.start(
+          {
+            cwd: dir,
+            brief: 'settings idle test',
+            owenloopMcp: { command: process.execPath, args: ['hold', '--mcp'] },
+            permissions: normalizeStepPermissions({ permissionMode: 'full-access' }),
+            acpIdleTimeoutMs: 140,
+          },
+          (e) => events.push(e),
+        ),
+        (err) => err instanceof HarnessIdleTimeoutError && err.message.includes('140ms'),
+      );
+      assert.ok(
+        events.some((e) => e.kind === 'progress' && e.text.includes(`ignoring invalid ${ACP_IDLE_TIMEOUT_ENV}`) && e.text.includes('140ms')),
+        'malformed env override should emit progress warning naming effective fallback timeout',
+      );
+    } finally {
+      if (prevBin === undefined) delete process.env['OWENLOOP_ANTIGRAVITY_BIN'];
+      else process.env['OWENLOOP_ANTIGRAVITY_BIN'] = prevBin;
+      if (prevIdle === undefined) delete process.env[ACP_IDLE_TIMEOUT_ENV];
+      else process.env[ACP_IDLE_TIMEOUT_ENV] = prevIdle;
     }
   });
 });

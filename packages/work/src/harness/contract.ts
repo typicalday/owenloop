@@ -350,6 +350,8 @@ export interface StartArgs {
   approvals?: ApprovalRequester;
   /** Optional, adapter-resolved provider-silence recovery policy for this firing. */
   recoveryPolicy?: HarnessRecoveryPolicy;
+  /** Optional settings-configured ACP inactivity ceiling (ms), below env override. */
+  acpIdleTimeoutMs?: number;
   /** Enable typed provider disconnects and cancel provider startup when the hold ends. */
   streamRecoverySignal?: AbortSignal;
 }
@@ -381,7 +383,10 @@ export interface StartArgs {
  * miss.
  */
 export type DeliverArgs = Pick<StartArgs, 'cwd' | 'owenloopMcp' | 'permissions'> &
-  Pick<StartArgs, 'model' | 'effort' | 'permissionModeCeiling' | 'approvals' | 'recoveryPolicy' | 'streamRecoverySignal'>;
+  Pick<
+    StartArgs,
+    'model' | 'effort' | 'permissionModeCeiling' | 'approvals' | 'recoveryPolicy' | 'acpIdleTimeoutMs' | 'streamRecoverySignal'
+  >;
 
 /** The issuing provider confirmed this turn ended after its response stream dropped. */
 export class HarnessStreamDisconnectedError extends Error {
