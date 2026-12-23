@@ -9,7 +9,7 @@
  *  - Account labels are strictly sanitized to `[A-Za-z0-9.-]+` with no
  *    path traversal or collisions.
  *  - Environment blocks use an explicit non-secret allowlist (`HOME`,
- *    `PATH`, optional `TMPDIR`) and NEVER persist `GH_TOKEN`,
+ *    `PATH`, validated `SHELL`, optional `TMPDIR`) and NEVER persist `GH_TOKEN`,
  *    `GITHUB_TOKEN`, `OWENLOOP_TOKEN`, or any credentials to disk.
  *  - Pure renderers (`renderLaunchdPlist`, `renderSystemdUnit`) and
  *    injectable runner deps allow deterministic unit testing on any OS.
@@ -122,8 +122,10 @@ export interface UninstallHostServiceResult {
 }
 
 const SAFE_ACCOUNT_RE = /^[A-Za-z0-9][A-Za-z0-9.-]*$/;
-const ALLOWED_SERVICE_ENV_KEYS = ['HOME', 'PATH', 'TMPDIR'] as const;
+const ALLOWED_SERVICE_ENV_KEYS = ['HOME', 'PATH', 'SHELL', 'TMPDIR'] as const;
 const ALLOWED_SERVICE_ENV_SET: ReadonlySet<string> = new Set(ALLOWED_SERVICE_ENV_KEYS);
+const SAFE_DARWIN_SHELLS = new Set(['/bin/zsh', '/bin/bash', '/bin/sh']);
+const DEFAULT_DARWIN_SHELL = '/bin/zsh';
 const CONTROL_CHAR_RE = /[\r\n\0]/;
 
 function assertSupportedPlatform(platform: NodeJS.Platform): HostServicePlatform {
@@ -227,12 +229,40 @@ function deriveServicePaths(
   };
 }
 
-function buildAllowedServiceEnv(env: NodeJS.ProcessEnv, home: string): Record<string, string> {
+function resolveAllowedServiceShell(
+  platform: HostServicePlatform,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  const rawShell = env['SHELL'];
+  if (rawShell !== undefined && rawShell.trim() !== '') {
+    assertNoControlChars(rawShell, 'SHELL');
+  }
+  const trimmed = rawShell?.trim();
+  if (platform === 'darwin') {
+    return trimmed !== undefined && SAFE_DARWIN_SHELLS.has(trimmed)
+      ? trimmed
+      : DEFAULT_DARWIN_SHELL;
+  }
+  if (trimmed !== undefined && trimmed !== '' && isAbsolute(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function buildAllowedServiceEnv(
+  platform: HostServicePlatform,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): Record<string, string> {
   const out: Record<string, string> = { HOME: home };
   const pathVal = env['PATH'];
   if (pathVal !== undefined && pathVal.trim() !== '') {
     assertNoControlChars(pathVal, 'PATH');
     out['PATH'] = pathVal;
+  }
+  const shellVal = resolveAllowedServiceShell(platform, env);
+  if (shellVal !== undefined) {
+    out['SHELL'] = shellVal;
   }
   const tmpdirVal = env['TMPDIR'];
   if (tmpdirVal !== undefined && tmpdirVal.trim() !== '') {
@@ -289,7 +319,7 @@ export function buildHostServiceSpec(options: BuildHostServiceSpecOptions): Host
     stdoutLogPath: derived.stdoutLogPath,
     stderrLogPath: derived.stderrLogPath,
     programArguments,
-    environment: buildAllowedServiceEnv(env, derived.home),
+    environment: buildAllowedServiceEnv(options.platform, env, derived.home),
   };
 }
 

@@ -11,6 +11,7 @@ import {
   chmodSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   unlinkSync,
   type Stats,
 } from 'node:fs';
@@ -480,4 +481,59 @@ export function requestHostStatus(
       }
     });
   });
+}
+
+export interface DiscoveredHostStatus {
+  socketPath: string;
+  status: HostStatusResponse;
+}
+
+const HOST_SOCKET_FILE_RE = /^host-[0-9a-f]{6}\.sock$/;
+
+/**
+ * Non-destructively scan `baseStateDir` for live host supervisor Unix sockets
+ * (`host-<acct6>.sock`). Stale or unresponsive sockets and unrelated files are
+ * silently ignored and never unlinked. Results are sorted deterministically by
+ * `status.account`, then `socketPath`.
+ */
+export async function discoverLiveHostSockets(
+  baseStateDir: string,
+  timeoutMs = 1_000,
+): Promise<DiscoveredHostStatus[]> {
+  const dir = resolve(baseStateDir);
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const candidates: string[] = [];
+  for (const name of names) {
+    if (!HOST_SOCKET_FILE_RE.test(name)) continue;
+    const fullPath = join(dir, name);
+    try {
+      if (lstatSync(fullPath).isSocket()) {
+        candidates.push(fullPath);
+      }
+    } catch {
+      // Entry disappeared or is unreadable; ignore non-destructively.
+    }
+  }
+  const probed = await Promise.all(
+    candidates.map(async (socketPath): Promise<DiscoveredHostStatus | undefined> => {
+      try {
+        const status = await requestHostStatus(socketPath, timeoutMs);
+        return { socketPath, status };
+      } catch {
+        return undefined;
+      }
+    }),
+  );
+  const live = probed.filter((entry): entry is DiscoveredHostStatus => entry !== undefined);
+  live.sort(
+    (a, b) =>
+      a.status.account.localeCompare(b.status.account) ||
+      a.socketPath.localeCompare(b.socketPath),
+  );
+  return live;
 }

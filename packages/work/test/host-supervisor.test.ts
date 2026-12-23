@@ -860,3 +860,81 @@ test('host-e2e: supervisor restart applies revoked digest and tightened policy a
     await hub.close();
   }
 });
+
+test('owenloop host status auto-discovers unique live non-default host, ignores stale sockets, lists multi-host ambiguity, and never falls back on explicit --as', async () => {
+  const hub = await startMockHostHub();
+  try {
+    const policyPath = join(root, 'host-policy.json');
+    writeValidPolicy(policyPath);
+
+    // Seed non-socket and stale-looking files in baseStateDir to confirm they are ignored non-destructively.
+    const staleRegularPath = join(stateBase, 'host-deadbe.sock');
+    const unrelatedPath = join(stateBase, 'host-nothex.sock');
+    writeFileSync(staleRegularPath, 'stale', 'utf8');
+    writeFileSync(unrelatedPath, 'other', 'utf8');
+
+    // Start a real supervisor under non-default account `work-mac` and SIGKILL a second
+    // supervisor under `stale-kill` so a real stale Unix socket file remains on disk.
+    const staleSup = spawnCli(['host', 'start', '--as', 'stale-kill', '--policy', policyPath, '--origin', hub.origin]);
+    await waitFor(
+      async () => {
+        const res = await runCli(['host', 'status', '--as', 'stale-kill']);
+        return res.code === 0 ? res : undefined;
+      },
+      10_000,
+      'stale-kill supervisor running',
+    );
+    staleSup.child.kill('SIGKILL');
+    await staleSup.done;
+
+    const supA = spawnCli(['host', 'start', '--as', 'work-mac', '--policy', policyPath, '--origin', hub.origin]);
+    await waitFor(
+      async () => {
+        const res = await runCli(['host', 'status', '--as', 'work-mac']);
+        return res.code === 0 ? res : undefined;
+      },
+      10_000,
+      'work-mac supervisor running',
+    );
+
+    // 1. Omitting --as when default socket is absent auto-discovers the single live host (exit 0 JSON).
+    const autoRes = await runCli(['host', 'status']);
+    assert.equal(autoRes.code, 0, autoRes.stderr);
+    const autoStatus = JSON.parse(autoRes.stdout) as HostStatusResponse;
+    assert.equal(autoStatus.account, 'work-mac');
+    assert.equal(autoStatus.origin, hub.origin);
+    assert.equal(existsSync(staleRegularPath), true, 'auto-discovery must be non-destructive');
+
+    // 2. Explicit --as for a missing account NEVER falls back to work-mac.
+    const explicitMiss = await runCli(['host', 'status', '--as', 'missing-acct']);
+    assert.equal(explicitMiss.code, 1);
+    assert.match(explicitMiss.stderr, /no host supervisor running/i);
+    assert.equal(explicitMiss.stdout.trim(), '');
+
+    // 3. Starting a second live supervisor (`acct-b`) makes omitted --as ambiguous: exit 1 listing both accounts.
+    const supB = spawnCli(['host', 'start', '--as', 'acct-b', '--policy', policyPath, '--origin', hub.origin]);
+    await waitFor(
+      async () => {
+        const res = await runCli(['host', 'status', '--as', 'acct-b']);
+        return res.code === 0 ? res : undefined;
+      },
+      10_000,
+      'acct-b supervisor running',
+    );
+
+    const multiRes = await runCli(['host', 'status']);
+    assert.equal(multiRes.code, 1);
+    assert.equal(multiRes.stdout.trim(), '');
+    assert.match(multiRes.stderr, /multiple host supervisors/i);
+    assert.match(multiRes.stderr, /--as acct-b/);
+    assert.match(multiRes.stderr, /--as work-mac/);
+
+    supA.child.kill('SIGTERM');
+    supB.child.kill('SIGTERM');
+    assert.equal((await supA.done).code, 0, supA.stderr());
+    assert.equal((await supB.done).code, 0, supB.stderr());
+  } finally {
+    await stopAllManagedChildShifts(stateBase);
+    await hub.close();
+  }
+});

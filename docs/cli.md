@@ -901,16 +901,24 @@ owenloop host revoke <defDigest> [--policy <abs-path>]
 - **`host status [--as <account>]`** — queries the read-only
   `<baseStateDir>/host-<acct6>.sock` socket
   and prints `{ account, origin, pid, startedAt, policyPath, revision, shifts, agentId? }`
-  as JSON (`agentId` is included once learned from Hub responses). Exits `1` if
-  no supervisor is running for the account.
+  as JSON (`agentId` is included once learned from Hub responses). When `--as`
+  is omitted and the default account socket is absent, non-destructively scans
+  live `<baseStateDir>/host-*.sock` sockets: prints the running supervisor's
+  JSON (exit `0`) when a single live host is found, lists all live accounts with
+  `--as <account>` guidance on stderr (exit `1`) when multiple are running, or
+  exits `1` if none are running. Explicit `--as <account>` never falls back to
+  another account.
 - **`host install [--as <account>] [--policy <abs-path>] [--origin <url>] [--github-auth gh|env|none] [--dry-run]`** —
   validates `host-policy.json` fail-closed via `loadHostPolicy` **before**
   creating any directories, writing any unit file, or invoking the platform
   service manager (including under `--dry-run`). Derives a sanitized account
   label (`[A-Za-z0-9.-]+`) and installs a user background service with an
-  explicit non-secret environment allowlist (`HOME`, `PATH`, and optional
-  `TMPDIR` — never writing `GH_TOKEN`, `GITHUB_TOKEN`, or `OWENLOOP_TOKEN` to
-  disk):
+  explicit non-secret environment allowlist (`HOME`, `PATH`, validated `SHELL`,
+  and optional `TMPDIR` — never writing `GH_TOKEN`, `GITHUB_TOKEN`, or
+  `OWENLOOP_TOKEN` to disk; on macOS, `SHELL` is validated against
+  `/bin/{zsh,bash,sh}` with `/bin/zsh` fallback so non-system shells do not
+  break sandboxed workers, and on Linux an explicit absolute `SHELL` is
+  preserved):
   - **macOS (`darwin`)**: writes
     `~/Library/LaunchAgents/com.owenloop.host.<sanitized>.plist` atomically
     (`0644`, `LimitLoadToSessionType: Aqua`, `RunAtLoad: true`,
