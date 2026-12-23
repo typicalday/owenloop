@@ -179,6 +179,12 @@ export interface Settings {
    * `submit`. Non-negative integer; defaults to 1 in `agent-run` (`0` disables).
    */
   noSubmitNudges?: number;
+  /**
+   * Default ACP inactivity silence ceiling in milliseconds when no tool call is
+   * in flight. Positive integer in `[1, 21_600_000]` (up to 6 hours); fallback
+   * below `OWENLOOP_ACP_IDLE_TIMEOUT_MS`, above the built-in 5-minute default.
+   */
+  acpIdleTimeoutMs?: number;
 }
 
 /** The known settings keys, in the order `owenloop work settings` prints them. */
@@ -203,6 +209,7 @@ export const KNOWN_SETTINGS_KEYS = [
   'roster',
   'candidateSelection',
   'noSubmitNudges',
+  'acpIdleTimeoutMs',
 ] as const;
 
 /**
@@ -371,6 +378,12 @@ export function validateSettings(raw: unknown, path: string): ValidatedSettings 
     const v = obj['noSubmitNudges'];
     if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
       throw bad('noSubmitNudges', 'a non-negative integer', v);
+    }
+  }
+  if ('acpIdleTimeoutMs' in obj) {
+    const v = obj['acpIdleTimeoutMs'];
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 21_600_000) {
+      throw bad('acpIdleTimeoutMs', 'a positive integer between 1 and 21600000', v);
     }
   }
   if ('candidateSelection' in obj) {

@@ -33,6 +33,8 @@ import {
   reconcileDesiredShifts,
 } from '../host/reconciler.ts';
 import {
+  discoverLiveHostSockets,
+  HostClientError,
   hostSocketPath,
   requestHostStatus,
   startHostStatusServer,
@@ -334,6 +336,24 @@ async function runStatus(args: string[]): Promise<number> {
     printJson(status);
     return 0;
   } catch (error) {
+    if (asFlag === undefined && error instanceof HostClientError && error.absent) {
+      const live = await discoverLiveHostSockets(baseStateDir);
+      if (live.length === 1) {
+        printJson(live[0]!.status);
+        return 0;
+      }
+      if (live.length > 1) {
+        process.stderr.write(
+          `owenloop host status: multiple host supervisors are running in ${baseStateDir}; specify --as <account>:\n`,
+        );
+        for (const entry of live) {
+          process.stderr.write(
+            `  --as ${entry.status.account} (pid ${entry.status.pid}, origin ${entry.status.origin}, socket ${entry.socketPath})\n`,
+          );
+        }
+        return 1;
+      }
+    }
     process.stderr.write(`owenloop host status: ${errMsg(error)}\n`);
     return 1;
   }

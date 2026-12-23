@@ -114,7 +114,8 @@ test('renderLaunchdPlist and renderSystemdUnit: deterministic, escaped, and stri
       macSpec.unitPath,
       join(homeDir, 'Library', 'LaunchAgents', 'com.owenloop.host.work-mac.1.plist'),
     );
-    assert.deepEqual(Object.keys(macSpec.environment).sort(), ['HOME', 'PATH', 'TMPDIR']);
+    assert.deepEqual(Object.keys(macSpec.environment).sort(), ['HOME', 'PATH', 'SHELL', 'TMPDIR']);
+    assert.equal(macSpec.environment['SHELL'], '/bin/zsh');
     assert.ok(macSpec.programArguments.includes('--github-auth'));
     assert.ok(macSpec.programArguments.includes('gh'));
 
@@ -135,6 +136,7 @@ test('renderLaunchdPlist and renderSystemdUnit: deterministic, escaped, and stri
     assert.match(plist, /<key>ProcessType<\/key>\s*<string>Background<\/string>/);
     assert.match(plist, /<key>StandardOutPath<\/key>/);
     assert.match(plist, /<key>StandardErrorPath<\/key>/);
+    assert.match(plist, /<key>SHELL<\/key>\s*<string>\/bin\/zsh<\/string>/);
     assert.ok(plist.includes(`<string>${fakeNode}</string>`));
     assert.ok(plist.includes(`<string>${fakeCli}</string>`));
     assert.ok(plist.includes('<string>--github-auth</string>'));
@@ -486,6 +488,83 @@ test('CLI round-trip: bin/owenloop.mjs host install --dry-run and invalid --gith
     );
     assert.equal(badRes.status, 2);
     assert.match(badRes.stderr, /invalid --github-auth/i);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('host service SHELL allowlist normalizes darwin non-system shells to /bin/zsh, preserves safe shells, and rejects control chars', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ol-hs-shell-'));
+  try {
+    const homeDir = join(dir, 'home');
+    const policyPath = writeValidPolicy(dir);
+    const fakeNode = join(dir, 'bin', 'node');
+    const fakeCli = join(dir, 'bin', 'owenloop.mjs');
+    const base = {
+      account: 'default',
+      policyPath,
+      origin: 'https://hub.example.test',
+      execPath: fakeNode,
+      cliEntrypoint: fakeCli,
+    };
+
+    // macOS: Nix / Homebrew / unset SHELL all normalize to /bin/zsh.
+    for (const rawShell of [undefined, '/run/current-system/sw/bin/zsh', '/opt/homebrew/bin/zsh', 'relative/zsh']) {
+      const env: NodeJS.ProcessEnv = {
+        HOME: homeDir,
+        PATH: '/usr/bin:/bin',
+        GH_TOKEN: 'ghp_SECRET_NEVER_LEAK',
+        ...(rawShell !== undefined ? { SHELL: rawShell } : {}),
+      };
+      const spec = buildHostServiceSpec({ ...base, platform: 'darwin', env });
+      assert.equal(spec.environment['SHELL'], '/bin/zsh', `expected /bin/zsh for darwin SHELL=${String(rawShell)}`);
+      const plist = renderLaunchdPlist(spec);
+      assert.match(plist, /<key>SHELL<\/key>\s*<string>\/bin\/zsh<\/string>/);
+      assert.equal(plist.includes('ghp_SECRET_NEVER_LEAK'), false);
+    }
+
+    // macOS: safe Apple system shells (/bin/bash, /bin/sh, /bin/zsh) are preserved.
+    for (const safeShell of ['/bin/bash', '/bin/sh', '/bin/zsh']) {
+      const spec = buildHostServiceSpec({
+        ...base,
+        platform: 'darwin',
+        env: { HOME: homeDir, PATH: '/usr/bin:/bin', SHELL: safeShell },
+      });
+      assert.equal(spec.environment['SHELL'], safeShell);
+      const plist = renderLaunchdPlist(spec);
+      assert.ok(plist.includes(`<string>${safeShell}</string>`));
+    }
+
+    // Control characters in SHELL fail closed on both darwin and linux.
+    for (const platform of ['darwin', 'linux'] as const) {
+      assert.throws(
+        () =>
+          buildHostServiceSpec({
+            ...base,
+            platform,
+            env: { HOME: homeDir, PATH: '/usr/bin:/bin', SHELL: '/bin/zsh\nEVIL=1' },
+          }),
+        /SHELL must not contain newline or NUL/,
+      );
+    }
+
+    // Linux: explicit absolute SHELL is preserved; unset or relative SHELL is omitted.
+    const linuxWithShell = buildHostServiceSpec({
+      ...base,
+      platform: 'linux',
+      env: { HOME: homeDir, PATH: '/usr/bin:/bin', SHELL: '/bin/bash', OWENLOOP_TOKEN: 'ow_SECRET' },
+    });
+    assert.equal(linuxWithShell.environment['SHELL'], '/bin/bash');
+    const linuxUnit = renderSystemdUnit(linuxWithShell);
+    assert.ok(linuxUnit.includes('Environment="SHELL=/bin/bash"'));
+    assert.equal(linuxUnit.includes('ow_SECRET'), false);
+
+    const linuxWithoutShell = buildHostServiceSpec({
+      ...base,
+      platform: 'linux',
+      env: { HOME: homeDir, PATH: '/usr/bin:/bin', SHELL: 'relative/sh' },
+    });
+    assert.equal(linuxWithoutShell.environment['SHELL'], undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -20,12 +20,13 @@
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   createAgentRunLoop,
+  MAX_SESSION_IDLE_TIMEOUTS,
   type AdapterResolution,
   type AgentRunLoopOptions,
   type AgentRunOutcome,
@@ -33,6 +34,7 @@ import {
 import type { NormalizedStepSpec } from '../src/bundle/types.ts';
 import { createFakeAdapter, type FakeAdapter } from '../src/harness/fake.ts';
 import {
+  HarnessIdleTimeoutError,
   HarnessStreamDisconnectedError,
   ResumeUnavailableError,
   type AgentEvent,
@@ -44,6 +46,7 @@ import {
 import {
   appendSession,
   latestForTask,
+  readSessions,
   sessionsPath,
   type SessionRecord,
 } from '../src/harness/session-store.ts';
@@ -798,4 +801,193 @@ test('a hub-supplied workdir is the resolved cwd, and it is what the resume is m
   const d = adapter.calls.find((c) => c.kind === 'deliver');
   assert.ok(d !== undefined && d.kind === 'deliver');
   assert.equal(d.args.cwd, '/hub/given');
+});
+
+test('repeated idle-timeout failures mark the session dead, break sticky resume, and let quota-balanced re-evaluate cold', async () => {
+  assert.equal(MAX_SESSION_IDLE_TIMEOUTS, 2);
+  const timeoutDeliverAdapter: HarnessAdapter = {
+    id: 'fake-a',
+    resumeTier: 'native-token',
+    preflight: () => [],
+    async start(): Promise<HarnessSessionRef> {
+      throw new Error('start should not be called on resume firing');
+    },
+    async deliver(): Promise<void> {
+      throw new HarnessIdleTimeoutError(300_000);
+    },
+    async stop(): Promise<void> {
+      /* no-op */
+    },
+  };
+
+  // Firing with prior idleTimeoutCount=1 hits a 2nd idle-timeout failure -> reaches MAX_SESSION_IDLE_TIMEOUTS (2).
+  // Even if confirm later observes 'submitted', the pre-confirm row is 'dead' and idleTimeoutCount stays 2.
+  const firstBreak = await runLoop({
+    adapter: timeoutDeliverAdapter,
+    prev: priorSession({ harness: 'fake', idleTimeoutCount: 1 }),
+    responses: [
+      rejectedOrder({ reasons: [reason(500, 'try again')] }),
+      rejectedOrder({ claimed: false, outcome: 'green' }),
+    ],
+  });
+  assert.ok(
+    firstBreak.errs.some((line) => line.includes('hit 2 consecutive idle-timeout failure(s) — marking session dead to break sticky resume')),
+    `expected sticky-resume break log; got ${JSON.stringify(firstBreak.errs)}`,
+  );
+  assert.ok(
+    firstBreak.records.some((r) => r.status === 'dead' && r.idleTimeoutCount === 2),
+    'second idle-timeout must record status=dead with idleTimeoutCount=2 before confirm',
+  );
+  const carriedRow = firstBreak.records[firstBreak.records.length - 1]!;
+  assert.equal(carriedRow.idleTimeoutCount, 2, 'idle-timeout turn must preserve idleTimeoutCount on final row');
+
+  // Next firing with quota-balanced: sticky preferredHarness MUST be ignored and
+  // the session MUST cold-start on the higher-scoring candidate ('fake-b'), not resume 'fake-a'.
+  const adapterA = createFakeAdapter({ id: 'fake-a', token: 'tok-new-a' });
+  const adapterB = createFakeAdapter({ id: 'fake-b', token: 'tok-new-b' });
+  const records: SessionRecord[] = [];
+  const resolvedHarnesses: string[] = [];
+  const now = Date.parse('2026-12-23T12:00:00Z');
+  const wedgedRow = priorSession({
+    harness: 'fake-a',
+    token: 'tok-wedged',
+    status: 'submitted',
+    idleTimeoutCount: MAX_SESSION_IDLE_TIMEOUTS,
+    deliveredReasonAt: 100,
+  });
+  const baseOrder = rejectedOrder({
+    run: 'run2',
+    reasons: [reason(500, 'still wedged')],
+  });
+  baseOrder.order!.capabilities = ['build'];
+  baseOrder.order!.crews = ['eng'];
+  const doneOrder = rejectedOrder({ run: 'run2', claimed: false, outcome: 'green' });
+  doneOrder.order!.capabilities = ['build'];
+  doneOrder.order!.crews = ['eng'];
+
+  const loop = createAgentRunLoop({
+    hub: mockHub([baseOrder, doneOrder]),
+    workflow: 'wf1',
+    run: 'run2',
+    holder: HOLDER,
+    origin: 'https://hub.example',
+    account: 'acct-1',
+    cwd: CWD,
+    loadStep: async (): Promise<NormalizedStepSpec | null> => ({
+      step: 'builder',
+      brief: TEMPLATE,
+      permissions: { extensions: {} },
+    }),
+    resolveAdapter: (id) => {
+      const target = id === 'fake-b' ? adapterB : adapterA;
+      resolvedHarnesses.push(target.id);
+      return { id: target.id, adapter: target, registered: ['fake-a', 'fake-b'] };
+    },
+    resolveCrewRosters: () => ({
+      ok: true,
+      rosters: [
+        {
+          build: {
+            source: 'crew:eng',
+            candidates: [
+              { harness: 'fake-a', model: 'm-a', effort: 'high' },
+              { harness: 'fake-b', model: 'm-b', effort: 'high' },
+            ],
+          },
+        },
+      ],
+    }),
+    harnessAvailable: () => true,
+    candidateSelection: { policy: 'quota-balanced', hysteresis: 0.05 },
+    readQuotaCache: () => ({
+      version: 1,
+      pools: {
+        'fake-a::default': {
+          harness: 'fake-a',
+          pool: 'default',
+          status: 'ok',
+          shortWindow: { remainingFraction: 0.9, resetsAt: now + 3_600_000 },
+          longWindow: { remainingFraction: 0.30, resetsAt: now + 5 * 86_400_000 },
+          observedAt: now - 5_000,
+          source: 'probe',
+        },
+        'fake-b::default': {
+          harness: 'fake-b',
+          pool: 'default',
+          status: 'ok',
+          shortWindow: { remainingFraction: 0.95, resetsAt: now + 3_600_000 },
+          longWindow: { remainingFraction: 0.90, resetsAt: now + 5 * 86_400_000 },
+          observedAt: now - 5_000,
+          source: 'probe',
+        },
+      },
+    }),
+    appendSession: (rec) => records.push(rec),
+    nextAttempt: () => 2,
+    latestSession: () => wedgedRow,
+    dirExists: () => true,
+    sleep: macrotaskSleep,
+    now: () => now,
+    out: () => {},
+    err: () => {},
+  });
+
+  const outcome = await loop.run();
+  assert.equal(outcome, 'submitted');
+  assert.deepEqual(resolvedHarnesses, ['fake-b'], 'quota-balanced must re-evaluate cold and pick fake-b instead of sticking to wedged fake-a');
+  assert.deepEqual(kinds(adapterA), [], 'wedged fake-a must not be resumed or started');
+  assert.deepEqual(kinds(adapterB), ['start', 'stop'], 'fresh cold start on fake-b');
+  assert.equal(records[records.length - 1]?.idleTimeoutCount, undefined, 'cold start resets idleTimeoutCount');
+});
+
+test('a clean resumed turn resets prior idleTimeoutCount back to 0 on submit', async () => {
+  const adapter = createFakeAdapter({ id: 'fake', token: 'tok-prior' });
+  const ran = await runLoop({
+    adapter,
+    prev: priorSession({ idleTimeoutCount: 1, status: 'submitted', deliveredReasonAt: 100 }),
+    responses: [
+      rejectedOrder({ reasons: [reason(500, 'minor fix')] }),
+      rejectedOrder({ claimed: false, outcome: 'green' }),
+    ],
+  });
+  assert.equal(ran.outcome, 'submitted');
+  assert.deepEqual(kinds(adapter), ['deliver', 'stop'], 'idleTimeoutCount=1 is still resumable (< 2)');
+  assert.equal(ran.records[0]?.idleTimeoutCount, 1, 'active resume record carries prior streak before turn completes');
+  assert.equal(ran.records[ran.records.length - 1]?.status, 'submitted');
+  assert.equal(ran.records[ran.records.length - 1]?.idleTimeoutCount, undefined, 'clean submit resets idleTimeoutCount');
+});
+
+test('sessions.jsonl persists valid idleTimeoutCount and skips malformed negative/non-integer values', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-session-idle-'));
+  try {
+    const file = sessionsPath(dir);
+    appendSession(file, priorSession({ key: 'k', attempt: 1, idleTimeoutCount: 2, status: 'dead' }));
+    const warnings: string[] = [];
+    const rows = readSessions(file, { warn: (l) => warnings.push(l) });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.idleTimeoutCount, 2);
+    assert.deepEqual(warnings, []);
+
+    const loaded = latestForTask(file, { workflow: 'wf1', step: 'builder', key: 'k' });
+    assert.ok(loaded !== null);
+    assert.equal(loaded.idleTimeoutCount, 2);
+
+    // Malformed idleTimeoutCount rows (negative, float, string) are skipped without corrupting valid history.
+    for (const bad of [-1, 1.5, '2']) {
+      appendFileSync(
+        file,
+        `${JSON.stringify({ ...priorSession({ key: 'k', attempt: 2 }), idleTimeoutCount: bad })}\n`,
+        'utf8',
+      );
+    }
+    const readWarnings: string[] = [];
+    const validRows = readSessions(file, { warn: (l) => readWarnings.push(l) });
+    assert.equal(validRows.length, 1);
+    assert.equal(validRows[0]?.attempt, 1);
+    assert.equal(validRows[0]?.idleTimeoutCount, 2);
+    assert.equal(readWarnings.length, 3);
+    assert.ok(readWarnings.every((w) => w.includes('idleTimeoutCount')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

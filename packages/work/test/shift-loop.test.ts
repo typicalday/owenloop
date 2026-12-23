@@ -5757,3 +5757,275 @@ test('reapWorkDirs preserves open agent workdirs during a worker_kinds: [command
   await loop.iterate();
   assert.equal(reaperCalls, 0, 'work-dir reaper must NOT run on a worker_kinds-filtered sweep');
 });
+
+test('circuit-broken workflow suppresses targeted whats_next calls until cooldown expiry and wakes cleanly on unchanged wake', async () => {
+  let monotonic = 0;
+  let cursor = 1;
+  const runs = Array.from({ length: STEP_BRAKE_BREAKER_THRESHOLD + 2 }, (_, i) => `run_suppress_${i + 1}`);
+  const events: Array<{ type: string; workflow?: string; circuitBreaker?: boolean }> = [];
+  cacheCommandBundle();
+  let runIdx = 0;
+  let targetedCalls = 0;
+  const hub: HubClient = {
+    async wake() {
+      return { text: 'ok', changed: true, cursor };
+    },
+    async whatsNext(req) {
+      if (req.workflow === undefined) {
+        return {
+          text: 'ok',
+          instances: [{ workflow: 'wf1', def: 'demo', done: false, eligible: 1, blocked: 0, owedSeededInputs: [] }],
+        };
+      }
+      targetedCalls += 1;
+      return { text: 'ok', workflow: 'wf1', def: 'demo', orders: [wo(runs[runIdx]!, 'cmd')] };
+    },
+    async getOrder() { throw new Error('unused'); },
+    async heartbeat() { throw new Error('unused'); },
+    async release() { return { text: 'ok', released: true }; },
+    async submit() { throw new Error('unused'); },
+    async reject() { throw new Error('unused'); },
+    async ask() { throw new Error('unused'); },
+    async requestApproval() { throw new Error('unused'); },
+    async answerApproval() { throw new Error('unused'); },
+    async listPendingApprovals() { throw new Error('unused'); },
+    async reportResolution() { throw new Error('unused'); },
+    async whoami() { throw new Error('unused'); },
+    async presencePing() { return { text: 'ok', ok: true, name: 'shift', lastSeen: 0 }; },
+    async putFileArtifact() { throw new Error('unused'); },
+  };
+  const { spawner, spawns } = fakeSpawner();
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    cap: 4,
+    monotonicNow: () => monotonic,
+    isAlive: () => false,
+    onEvent: (e) => events.push(e as { type: string; workflow?: string; circuitBreaker?: boolean }),
+  }));
+
+  for (let i = 0; i < STEP_BRAKE_BREAKER_THRESHOLD; i++) {
+    if (i > 0) {
+      monotonic += STEP_BRAKE_DELAYS_MS[Math.min(i, STEP_BRAKE_DELAYS_MS.length) - 1]!;
+      runIdx = i;
+      cursor += 1;
+    }
+    await loop.iterate();
+    loop.noteWorkerFailure({
+      workflow: 'wf1',
+      run: runs[i]!,
+      step: 'cmd',
+      kind: 'exec',
+      executable: '/usr/bin/node',
+      exitStatus: 1,
+      signal: null,
+      message: 'exited 1',
+    });
+  }
+
+  const callsAtTrip = targetedCalls;
+  const brakedEventsAtTrip = events.filter((e) => e.type === 'step-braked').length;
+  assert.equal(brakedEventsAtTrip, 1, 'circuit breaker trip emits exactly one step-braked event');
+
+  // Repeated changed wakes during the 30-minute circuit-breaker pause must make
+  // ZERO targeted whats_next calls and emit ZERO additional step-braked events.
+  runIdx = STEP_BRAKE_BREAKER_THRESHOLD;
+  for (let tick = 1; tick <= 5; tick++) {
+    monotonic += 125_000;
+    cursor += 1;
+    await loop.iterate();
+  }
+  assert.equal(targetedCalls, callsAtTrip, 'circuit-broken workflow must not be re-claimed during cooldown');
+  assert.equal(events.filter((e) => e.type === 'step-braked').length, brakedEventsAtTrip);
+  assert.equal(spawns.length, STEP_BRAKE_BREAKER_THRESHOLD);
+
+  // Once cooldown expires, even an unchanged wake dispatches cleanly.
+  hub.wake = async () => ({ text: 'ok', changed: false, cursor });
+  monotonic += STEP_BRAKE_BREAKER_COOLDOWN_MS;
+  await loop.iterate();
+  assert.equal(targetedCalls, callsAtTrip + 1, 'due circuit breaker wakes cleanly on unchanged wake');
+  assert.equal(spawns.length, STEP_BRAKE_BREAKER_THRESHOLD + 1);
+});
+
+test('all-braked workflow lifts suppression immediately when inbox.eligible increases or clearStepBrakes is called', async () => {
+  cacheCommandBundle();
+  let monotonic = 0;
+  let eligible = 1;
+  let orders: WorkOrder[] = [wo('run_a1', 'cmd')];
+  let targetedCalls = 0;
+  const hub: HubClient = {
+    async wake() { return { text: 'ok', changed: true, cursor: monotonic + 1 }; },
+    async whatsNext(req) {
+      if (req.workflow === undefined) {
+        return {
+          text: 'ok',
+          instances: [{ workflow: 'wf1', def: 'demo', done: false, eligible, blocked: 0, owedSeededInputs: [] }],
+        };
+      }
+      targetedCalls += 1;
+      return { text: 'ok', workflow: 'wf1', def: 'demo', orders };
+    },
+    async getOrder() { throw new Error('unused'); },
+    async heartbeat() { throw new Error('unused'); },
+    async release() { return { text: 'ok', released: true }; },
+    async submit() { throw new Error('unused'); },
+    async reject() { throw new Error('unused'); },
+    async ask() { throw new Error('unused'); },
+    async requestApproval() { throw new Error('unused'); },
+    async answerApproval() { throw new Error('unused'); },
+    async listPendingApprovals() { throw new Error('unused'); },
+    async reportResolution() { throw new Error('unused'); },
+    async whoami() { throw new Error('unused'); },
+    async presencePing() { return { text: 'ok', ok: true, name: 'shift', lastSeen: 0 }; },
+    async putFileArtifact() { throw new Error('unused'); },
+  };
+  const { spawner, spawns } = fakeSpawner();
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    cap: 4,
+    monotonicNow: () => monotonic,
+    isAlive: () => false,
+  }));
+
+  // Failure 1 arms the 2s brake; next sweep observes it braked and suppresses wf1.
+  await loop.iterate();
+  loop.noteWorkerFailure({
+    workflow: 'wf1',
+    run: 'run_a1',
+    step: 'cmd',
+    kind: 'exec',
+    executable: '/usr/bin/node',
+    exitStatus: 1,
+    signal: null,
+    message: 'exited 1',
+  });
+  orders = [wo('run_a2', 'cmd')];
+  monotonic = 100;
+  await loop.iterate(); // observes braked -> arms workflowBrakeCooldown
+  assert.equal(targetedCalls, 2);
+
+  // Subsequent changed wake with eligible === 1 is suppressed (0 targeted whats_next).
+  monotonic = 500;
+  await loop.iterate();
+  assert.equal(targetedCalls, 2, 'all-braked workflow must stay suppressed while eligible <= brakedCount');
+
+  // When a new eligible step appears (eligible increases from 1 to 2), suppression lifts immediately.
+  eligible = 2;
+  orders = [wo('run_a2', 'cmd'), { ...wo('run_b1', 'cmd'), key: 'beta' }];
+  monotonic = 700;
+  await loop.iterate();
+  assert.equal(targetedCalls, 3, 'increased inbox.eligible must lift workflow brake suppression');
+  assert.deepEqual(spawns.map((s) => s.run), ['run_a1', 'run_b1']);
+
+  // Drop back to only the braked order so suppression re-arms, then prove clearStepBrakes clears it.
+  eligible = 1;
+  orders = [wo('run_a3', 'cmd')];
+  monotonic = 900;
+  await loop.iterate(); // braked again -> suppresses wf1
+  assert.equal(targetedCalls, 4);
+  monotonic = 1_100;
+  await loop.iterate(); // suppressed
+  assert.equal(targetedCalls, 4);
+
+  loop.clearStepBrakes!();
+  monotonic = 1_200;
+  await loop.iterate();
+  assert.equal(targetedCalls, 5, 'clearStepBrakes must clear workflow brake suppression');
+  assert.deepEqual(spawns.map((s) => s.run), ['run_a1', 'run_b1', 'run_a3']);
+});
+
+test('expiring one workflow brake preserves another workflow pending brake wakeup across unchanged wakes', async () => {
+  cacheCommandBundle();
+  let monotonic = 0;
+  let wakeChanged = true;
+  let cursor = 1;
+  const targetedByWf: Record<string, number> = { wfA: 0, wfB: 0 };
+  const ordersByWf: Record<string, WorkOrder[]> = {
+    wfA: [wo('run_a1', 'cmd')],
+    wfB: [wo('run_b1', 'cmd')],
+  };
+  const hub: HubClient = {
+    async wake() { return { text: 'ok', changed: wakeChanged, cursor }; },
+    async whatsNext(req) {
+      if (req.workflow === undefined) {
+        return {
+          text: 'ok',
+          instances: [
+            { workflow: 'wfA', def: 'demo', done: false, eligible: 1, blocked: 0, owedSeededInputs: [] },
+            { workflow: 'wfB', def: 'demo', done: false, eligible: 1, blocked: 0, owedSeededInputs: [] },
+          ],
+        };
+      }
+      targetedByWf[req.workflow] = (targetedByWf[req.workflow] ?? 0) + 1;
+      return { text: 'ok', workflow: req.workflow, def: 'demo', orders: ordersByWf[req.workflow] ?? [] };
+    },
+    async getOrder() { throw new Error('unused'); },
+    async heartbeat() { throw new Error('unused'); },
+    async release() { return { text: 'ok', released: true }; },
+    async submit() { throw new Error('unused'); },
+    async reject() { throw new Error('unused'); },
+    async ask() { throw new Error('unused'); },
+    async requestApproval() { throw new Error('unused'); },
+    async answerApproval() { throw new Error('unused'); },
+    async listPendingApprovals() { throw new Error('unused'); },
+    async reportResolution() { throw new Error('unused'); },
+    async whoami() { throw new Error('unused'); },
+    async presencePing() { return { text: 'ok', ok: true, name: 'shift', lastSeen: 0 }; },
+    async putFileArtifact() { throw new Error('unused'); },
+  };
+  const { spawner, spawns } = fakeSpawner();
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    cap: 4,
+    monotonicNow: () => monotonic,
+    isAlive: () => false,
+  }));
+
+  // Initial dispatch for both wfA and wfB.
+  await loop.iterate();
+  assert.deepEqual(spawns.map((s) => s.run).sort(), ['run_a1', 'run_b1']);
+
+  // wfA fails at t=0 (2s brake -> nextAllowedAt=2000).
+  loop.noteWorkerFailure({
+    workflow: 'wfA',
+    run: 'run_a1',
+    step: 'cmd',
+    kind: 'exec',
+    executable: '/usr/bin/node',
+    exitStatus: 1,
+    signal: null,
+    message: 'exited 1',
+  });
+  // wfB fails at t=500 (2s brake -> nextAllowedAt=2500).
+  monotonic = 500;
+  loop.noteWorkerFailure({
+    workflow: 'wfB',
+    run: 'run_b1',
+    step: 'cmd',
+    kind: 'exec',
+    executable: '/usr/bin/node',
+    exitStatus: 1,
+    signal: null,
+    message: 'exited 1',
+  });
+
+  // Sweep at t=600 observes both braked and arms workflowBrakeCooldown for both (2000 and 2500).
+  monotonic = 600;
+  ordersByWf['wfA'] = [wo('run_a2', 'cmd')];
+  ordersByWf['wfB'] = [wo('run_b2', 'cmd')];
+  cursor = 2;
+  await loop.iterate();
+  assert.equal(targetedByWf['wfA'], 2);
+  assert.equal(targetedByWf['wfB'], 2);
+
+  // At t=2000 with unchanged wake: wfA brake expires and dispatches, while wfB stays suppressed.
+  monotonic = 2_000;
+  wakeChanged = false;
+  await loop.iterate();
+  assert.equal(targetedByWf['wfA'], 3, 'wfA should wake and dispatch at t=2000');
+  assert.equal(targetedByWf['wfB'], 2, 'wfB must remain suppressed until t=2500');
+  assert.ok(spawns.some((s) => s.run === 'run_a2'));
+  assert.equal(spawns.some((s) => s.run === 'run_b2'), false);
+
+  // At t=2500 with unchanged wake: wfB brake wakeup must have been preserved and dispatch run_b2!
+  monotonic = 2_500;
+  await loop.iterate();
+  assert.equal(targetedByWf['wfB'], 3, 'wfB brake wakeup must survive wfA expiry');
+  assert.ok(spawns.some((s) => s.run === 'run_b2'));
+});

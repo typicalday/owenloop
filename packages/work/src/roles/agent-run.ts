@@ -790,6 +790,7 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
       : {}),
     ...(prepareAutoWorkdir !== undefined ? { prepareAutoWorkdir } : {}),
     noSubmitNudges: settings.noSubmitNudges ?? 1,
+    ...(settings.acpIdleTimeoutMs !== undefined ? { acpIdleTimeoutMs: settings.acpIdleTimeoutMs } : {}),
     consumedVerifier,
     ...(observeNativeOrder !== undefined ? { observeNativeOrder } : {}),
     appendSession: writeSession,

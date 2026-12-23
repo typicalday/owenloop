@@ -149,6 +149,8 @@ export interface SessionRecord {
   deliveredReasonAt?: number;
   /** Present only for opt-in recovery; never contains a prompt, token, or SDK payload. */
   recovery?: RecoveryCheckpoint;
+  /** Consecutive idle-timeout failures recorded on this session token. */
+  idleTimeoutCount?: number;
   updatedAt: number;
 }
 
@@ -285,6 +287,12 @@ function firstInvalidSessionRecordField(v: unknown): string | null {
   if (typeof r['token'] !== 'string') return 'token';
   if (r['key'] !== undefined && typeof r['key'] !== 'string') return 'key';
   if (typeof r['status'] !== 'string' || !STATUSES.has(r['status'])) return 'status';
+  if (
+    r['idleTimeoutCount'] !== undefined &&
+    (typeof r['idleTimeoutCount'] !== 'number' || !Number.isInteger(r['idleTimeoutCount']) || r['idleTimeoutCount'] < 0)
+  ) {
+    return 'idleTimeoutCount';
+  }
   if (r['recovery'] !== undefined) {
     if (typeof r['recovery'] !== 'object' || r['recovery'] === null || Array.isArray(r['recovery'])) return 'recovery';
     const recovery = r['recovery'] as Record<string, unknown>;
