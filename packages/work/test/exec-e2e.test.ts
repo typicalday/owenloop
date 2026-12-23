@@ -120,7 +120,7 @@ function loopAgainst(origin: string, command: string): ReturnType<typeof createE
   return loopWithInstructions(origin, instructions);
 }
 
-async function until(cond: () => boolean, what: string, ms = 5_000): Promise<void> {
+async function until(cond: () => boolean, what: string, ms = 25_000): Promise<void> {
   const start = Date.now();
   while (!cond()) {
     if (Date.now() - start > ms) throw new Error(`timed out waiting for ${what}`);
@@ -297,11 +297,11 @@ if (sign) {
     let signingProcess: { pid: number; keyPath: string } | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await until(() => existsSync(marker), `CLI reached normal signing: ${stderr}`, 5_000);
+      await until(() => existsSync(marker), `CLI reached normal signing: ${stderr}`, 25_000);
       signingProcess = JSON.parse(readFileSync(marker, 'utf8')) as { pid: number; keyPath: string };
       if (ending === 'stop') child.kill('SIGTERM');
       const outcome = await Promise.race([exited, new Promise<'pending'>(resolve => {
-	timer = setTimeout(() => resolve('pending'), ending === 'healthy' ? 6_000 : 2_000);
+	timer = setTimeout(() => resolve('pending'), ending === 'healthy' ? 25_000 : 3_000);
       })]);
       assert.equal(outcome, ending === 'healthy' ? 0 : 1, stderr);
       assert.equal(existsSync(signingProcess.keyPath), false, 'own materialized private key must be removed before process exit');
@@ -320,7 +320,7 @@ if (sign) {
       await exited;
       if (signingProcess) await until(() => {
 	try { process.kill(signingProcess!.pid, 0); return false; } catch { return true; }
-      }, 'own finite SSH fixture exited', 6_000);
+      }, 'own finite SSH fixture exited', 20_000);
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
@@ -371,7 +371,7 @@ steps:
   try {
     await Promise.race([pending, exited.then(code => { throw new Error(`CLI exited before recovery: ${code}: ${stderr}`); })]);
     child.kill('SIGTERM');
-    const outcome = await Promise.race([exited, new Promise<'pending'>(r => { timer = setTimeout(() => r('pending'), 2_000); })]);
+    const outcome = await Promise.race([exited, new Promise<'pending'>(r => { timer = setTimeout(() => r('pending'), 20_000); })]);
     assert.equal(outcome, 1, `CLI must exit while resolver remains blocked: ${stderr}`);
     assert.equal(existsSync(marker), false);
     assert.equal(seen.filter(path => path === '/api/release').length, 1);

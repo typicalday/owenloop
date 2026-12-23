@@ -133,7 +133,8 @@ test('renderLaunchdPlist and renderSystemdUnit: deterministic, escaped, and stri
     assert.match(plist, /<key>LimitLoadToSessionType<\/key>\s*<string>Aqua<\/string>/);
     assert.match(plist, /<key>RunAtLoad<\/key>\s*<true\/>/);
     assert.match(plist, /<key>KeepAlive<\/key>\s*<true\/>/);
-    assert.match(plist, /<key>ProcessType<\/key>\s*<string>Background<\/string>/);
+    assert.match(plist, /<key>ProcessType<\/key>\s*<string>Standard<\/string>/);
+    assert.equal(plist.includes('<string>Background</string>'), false);
     assert.match(plist, /<key>StandardOutPath<\/key>/);
     assert.match(plist, /<key>StandardErrorPath<\/key>/);
     assert.match(plist, /<key>SHELL<\/key>\s*<string>\/bin\/zsh<\/string>/);

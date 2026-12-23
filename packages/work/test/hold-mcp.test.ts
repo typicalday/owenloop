@@ -2190,3 +2190,179 @@ test('hold --mcp allows retrying submit after a same-claim schema rejection whil
   assert.match(parse(wdRefused).error, /claim input observation changed/);
   assert.equal(wdHolder.calls.some((c) => c.verb === 'submit'), false);
 });
+
+test('submit validates normalized values against locally verified StepDef schema before signing or calling hub.submit', async () => {
+  const localStep = buildDef({
+    name: 'local-step-schema',
+    steps: [
+      {
+        name: 'producer',
+        produces: [
+          {
+            name: 'result',
+            schema: {
+              type: 'object',
+              required: ['plan'],
+              properties: {
+                plan: {
+                  type: 'object',
+                  required: ['steps'],
+                  properties: {
+                    steps: { type: 'array', minItems: 1, items: { type: 'string' } },
+                  },
+                },
+              },
+              additionalProperties: false,
+            },
+          },
+        ],
+      },
+    ],
+  }).steps[0]!;
+
+  let sshRuns = 0;
+  const countedSsh: SshProcessAdapter = {
+    probe: () => ({ status: 255, stderr: Buffer.from('No principal matched\n') }),
+    async run(cmd, args, opts) {
+      sshRuns += 1;
+      return fakeSshProcess().run(cmd, args, opts);
+    },
+  };
+
+  const { hub, calls } = mockHub({
+    getOrder: producerOrderResponse(),
+    submit: { outcome: 'green', closed: true },
+  });
+  const mount = createHoldMcp(deps(hub, {
+    origin: 'https://hub.example.test',
+    principalKeys: signingKeys(),
+    sshProcess: countedSsh,
+    modelOrderVerifier: async () => ({ ok: true, step: localStep }),
+  }));
+
+  const submit = tool(mount.tools, 'submit');
+  const bad = await submit.handler({ path: 'result', value: { plan: { steps: [] } } }, ctx);
+  assert.equal(bad.isError, true);
+  const badBody = parse(bad);
+  assert.equal(badBody.path, 'result');
+  assert.match(badBody.error, /submit schema validation failed for "result"/);
+  assert.ok(Array.isArray(badBody.issues));
+  assert.ok(badBody.issues.some((i: { path: string }) => i.path === '#/plan/steps'));
+  assert.equal(sshRuns, 0, 'invalid payload must never invoke ssh-keygen signing');
+  assert.equal(calls.filter((c) => c.verb === 'submit').length, 0, 'invalid payload must never call hub.submit');
+
+  const ok = await submit.handler({ path: 'result', value: { plan: { steps: ['a'] } } }, ctx);
+  assert.equal(ok.isError, undefined);
+  assert.equal(parse(ok).closed, true);
+  assert.ok(sshRuns > 0, 'valid retry proceeds to submit-proof signing');
+  assert.equal(calls.filter((c) => c.verb === 'submit').length, 1);
+});
+
+test('submit trusts locally verified StepDef with no schema over forged hub owes[].schema', async () => {
+  const localStep = buildDef({
+    name: 'local-schemaless',
+    steps: [{ name: 'producer', produces: ['result'] }],
+  }).steps[0]!;
+
+  const response = producerOrderResponse();
+  response.order!.owes[0]!.schema = {
+    type: 'object',
+    required: ['forged'],
+    properties: { forged: { type: 'string' } },
+  };
+  response.order!.owes[0]!.schemaAppliesTo = 'value';
+
+  const { hub, calls } = mockHub({
+    getOrder: response,
+    submit: { outcome: 'green', closed: true },
+  });
+  const mount = createHoldMcp(deps(hub, {
+    modelOrderVerifier: async () => ({ ok: true, step: localStep }),
+  }));
+
+  const ok = await tool(mount.tools, 'submit').handler({ path: 'result', value: { anything: 123 } }, ctx);
+  assert.equal(ok.isError, undefined);
+  assert.equal(calls.filter((c) => c.verb === 'submit').length, 1);
+});
+
+test('submit falls back to order.expected_outputs schema when no local StepDef was supplied', async () => {
+  const response = producerOrderResponse();
+  (response.order as unknown as Record<string, unknown>)['expected_outputs'] = [
+    {
+      path: 'result',
+      schema: {
+        type: 'object',
+        required: ['status'],
+        properties: { status: { const: 'ok' } },
+      },
+    },
+  ];
+
+  const { hub, calls } = mockHub({
+    getOrder: response,
+    submit: { outcome: 'green', closed: true },
+  });
+  const mount = createHoldMcp(deps(hub));
+
+  const submit = tool(mount.tools, 'submit');
+  const bad = await submit.handler({ path: 'result', value: { status: 'bad' } }, ctx);
+  assert.equal(bad.isError, true);
+  assert.ok(parse(bad).issues.some((i: { path: string }) => i.path === '#/status'));
+  assert.equal(calls.filter((c) => c.verb === 'submit').length, 0);
+
+  const ok = await submit.handler({ path: 'result', value: { status: 'ok' } }, ctx);
+  assert.equal(ok.isError, undefined);
+  assert.equal(calls.filter((c) => c.verb === 'submit').length, 1);
+});
+
+test('submit skips local schema validation for judge orders and collection member seals', async () => {
+  // Judge order: value is a verdict envelope, not the judged artifact's schema.
+  const judgeResponse = producerOrderResponse();
+  judgeResponse.order!.judge = 'result';
+  judgeResponse.order!.owes[0]!.schema = {
+    type: 'object',
+    required: ['neverPresentOnVerdict'],
+  };
+  judgeResponse.order!.owes[0]!.schemaAppliesTo = 'value';
+  const judgeHub = mockHub({ getOrder: judgeResponse, submit: { outcome: 'green', closed: true } });
+  const judgeMount = createHoldMcp(deps(judgeHub.hub));
+  const judgeRes = await tool(judgeMount.tools, 'submit').handler(
+    { path: 'result', value: { verdict: 'approve', reason: 'looks good' } },
+    ctx,
+  );
+  assert.equal(judgeRes.isError, undefined);
+  assert.equal(judgeHub.calls.filter((c) => c.verb === 'submit').length, 1);
+
+  // Collection seal: owed path is `items.sealed` and schema appliesTo is 'member'.
+  const collectionStep = buildDef({
+    name: 'collection-seal',
+    steps: [
+      {
+        name: 'producer',
+        produces: [
+          {
+            name: 'items[]',
+            schema: {
+              type: 'object',
+              required: ['memberId'],
+              properties: { memberId: { type: 'string' } },
+            },
+          },
+        ],
+      },
+    ],
+  }).steps[0]!;
+  const sealResponse = producerOrderResponse();
+  sealResponse.order!.outputs = ['items.sealed'];
+  sealResponse.order!.owes[0]!.path = 'items.sealed';
+  const sealHub = mockHub({ getOrder: sealResponse, submit: { outcome: 'green', closed: true } });
+  const sealMount = createHoldMcp(deps(sealHub.hub, {
+    modelOrderVerifier: async () => ({ ok: true, step: collectionStep }),
+  }));
+  const sealRes = await tool(sealMount.tools, 'submit').handler(
+    { path: 'items.sealed', value: { sealed: true } },
+    ctx,
+  );
+  assert.equal(sealRes.isError, undefined);
+  assert.equal(sealHub.calls.filter((c) => c.verb === 'submit').length, 1);
+});

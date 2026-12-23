@@ -391,7 +391,7 @@ export function renderLaunchdPlist(spec: HostServiceSpec): string {
     '  <key>KeepAlive</key>',
     '  <true/>',
     '  <key>ProcessType</key>',
-    '  <string>Background</string>',
+    '  <string>Standard</string>',
     '  <key>StandardOutPath</key>',
     `  <string>${escapeXml(spec.stdoutLogPath)}</string>`,
     '  <key>StandardErrorPath</key>',

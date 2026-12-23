@@ -922,7 +922,7 @@ owenloop host revoke <defDigest> [--policy <abs-path>]
   - **macOS (`darwin`)**: writes
     `~/Library/LaunchAgents/com.owenloop.host.<sanitized>.plist` atomically
     (`0644`, `LimitLoadToSessionType: Aqua`, `RunAtLoad: true`,
-    `KeepAlive: true`, `ProcessType: Background`, logs under
+    `KeepAlive: true`, `ProcessType: Standard`, logs under
     `~/.local/state/owenloop/host-<sanitized>.{out,err}.log` with mode `0700`)
     and loads it via `launchctl bootout` + `launchctl bootstrap`.
   - **Linux (`linux`)**: writes

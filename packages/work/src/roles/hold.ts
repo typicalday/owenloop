@@ -473,9 +473,9 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
 	}
 	if (resolved.step.workdirFrom !== undefined
 	  && parseWorkdirFrom(resolved.step.workdirFrom, resolved.step.consumes, resolved.inputNames ?? [])?.source === 'input') {
-	  return { ok: true, requiresInputWitness: true };
+	  return { ok: true, requiresInputWitness: true, step: resolved.step };
 	}
-	return { ok: true };
+	return { ok: true, step: resolved.step };
       } catch {
 	return { ok: false, reason: 'model order refusal: local definition binding failed' };
       }

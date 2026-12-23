@@ -36,6 +36,7 @@ import { createFakeAdapter, type FakeAdapter } from '../src/harness/fake.ts';
 import {
   HarnessIdleTimeoutError,
   HarnessStreamDisconnectedError,
+  HarnessTurnError,
   ResumeUnavailableError,
   type AgentEvent,
   type HarnessAdapter,
@@ -990,4 +991,344 @@ test('sessions.jsonl persists valid idleTimeoutCount and skips malformed negativ
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- transient no-submit preservation & interrupted continuation resume -----
+
+function routedOrder(o: OrderOpts = {}): GetOrderResponse {
+  const res = rejectedOrder({ reasons: [], workdir: CWD, ...o });
+  res.order!.capabilities = ['build'];
+  res.order!.crews = ['eng'];
+  return res;
+}
+
+function runRoutedLoop(args: {
+  adapter: HarnessAdapter;
+  responses: GetOrderResponse[];
+  run: string;
+  store?: string;
+  prev?: SessionRecord | null;
+  candidateSelection?: AgentRunLoopOptions['candidateSelection'];
+  readQuotaCache?: AgentRunLoopOptions['readQuotaCache'];
+  resolveAdapter?: AgentRunLoopOptions['resolveAdapter'];
+  resolveCrewRosters?: AgentRunLoopOptions['resolveCrewRosters'];
+  now?: () => number;
+}): Promise<Ran> {
+  const records: SessionRecord[] = [];
+  const errs: string[] = [];
+  const outs: string[] = [];
+  const loop = createAgentRunLoop({
+    hub: mockHub(args.responses),
+    workflow: 'wf1',
+    run: args.run,
+    holder: HOLDER,
+    origin: 'https://hub.example',
+    account: 'acct-1',
+    cwd: CWD,
+    loadStep: async (): Promise<NormalizedStepSpec | null> => ({
+      step: 'builder',
+      brief: TEMPLATE,
+      permissions: { extensions: {} },
+    }),
+    resolveAdapter:
+      args.resolveAdapter ??
+      (() => ({ id: args.adapter.id, adapter: args.adapter, registered: [args.adapter.id] })),
+    resolveCrewRosters:
+      args.resolveCrewRosters ??
+      (() => ({
+        ok: true,
+        rosters: [
+          {
+            build: {
+              source: 'crew:eng',
+              candidates: [{ harness: args.adapter.id, model: 'm-1', effort: 'high' }],
+            },
+          },
+        ],
+      })),
+    harnessAvailable: () => true,
+    ...(args.candidateSelection !== undefined ? { candidateSelection: args.candidateSelection } : {}),
+    ...(args.readQuotaCache !== undefined ? { readQuotaCache: args.readQuotaCache } : {}),
+    consumedVerifier: async (order) => ({ ok: true as const, order, warnings: [] }),
+    appendSession: (rec) => {
+      records.push(rec);
+      if (args.store !== undefined) appendSession(args.store, rec);
+    },
+    nextAttempt: (task) => {
+      if (args.store === undefined) return 2;
+      const prev = latestForTask(args.store, task);
+      return prev === null ? 1 : prev.attempt + 1;
+    },
+    latestSession: (task) =>
+      args.store !== undefined
+        ? latestForTask(args.store, task)
+        : args.prev === undefined
+          ? null
+          : args.prev,
+    dirExists: () => true,
+    sleep: macrotaskSleep,
+    now: args.now ?? (() => 1_000),
+    out: (l) => outs.push(l),
+    err: (l) => errs.push(l),
+    heartbeatIntervalMs: 60_000,
+    confirmIntervalMs: 1,
+    submitGraceMs: 0,
+  });
+  return loop.run().then((outcome) => ({ outcome, records, errs, outs }));
+}
+
+test('transient routed no-submit preserves live session as interrupted and next empty-delta firing resumes with continuation prompt', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-interrupted-resume-'));
+  try {
+    const file = sessionsPath(dir);
+    // Firing 1: routed turn mints a token and ends with no-submit (clean end).
+    const firstAdapter = createFakeAdapter({ id: 'fake', token: 'tok-live-1' });
+    const first = await runRoutedLoop({
+      adapter: firstAdapter,
+      run: 'run1',
+      store: file,
+      responses: [routedOrder({ run: 'run1' }), routedOrder({ run: 'run1' })],
+    });
+    assert.equal(first.outcome, 'no-submit');
+    assert.equal(first.records[first.records.length - 1]?.status, 'interrupted');
+    assert.equal(first.records[first.records.length - 1]?.token, 'tok-live-1');
+
+    // Firing 2: fresh run id, empty reasons (delta.message === ''), resumes tok-live-1 via continuation prompt.
+    const secondAdapter = createFakeAdapter({ id: 'fake', token: 'tok-unused' });
+    const second = await runRoutedLoop({
+      adapter: secondAdapter,
+      run: 'run2',
+      store: file,
+      responses: [
+        routedOrder({ run: 'run2' }),
+        routedOrder({ run: 'run2', claimed: false, outcome: 'green' }),
+      ],
+    });
+    assert.equal(second.outcome, 'submitted');
+    assert.deepEqual(kinds(secondAdapter), ['deliver', 'stop']);
+    const d = secondAdapter.calls.find((c) => c.kind === 'deliver');
+    assert.ok(d !== undefined && d.kind === 'deliver');
+    assert.equal(d.ref.token, 'tok-live-1');
+    assert.match(d.message, /get_order/);
+    assert.match(d.message, /submit/);
+    assert.ok(!d.message.includes('# brief'), 'continuation resume must not re-send the brief');
+    assert.ok(
+      second.errs.some((line) => line.includes('resuming interrupted session tok-live-1')),
+      `expected interrupted resume log; got ${JSON.stringify(second.errs)}`,
+    );
+    assert.equal(second.records[second.records.length - 1]?.status, 'submitted');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('first HarnessIdleTimeoutError on a routed turn preserves interrupted session with idleTimeoutCount=1 and resumes cleanly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-interrupted-idle-'));
+  try {
+    const file = sessionsPath(dir);
+    const idleOnceAdapter: HarnessAdapter = {
+      id: 'fake',
+      resumeTier: 'native-token',
+      preflight: () => [],
+      async start(_args, onEvent): Promise<HarnessSessionRef> {
+        const ref = { harness: 'fake', token: 'tok-idle-1' };
+        onEvent({ kind: 'started', ref });
+        throw new HarnessIdleTimeoutError(300_000);
+      },
+      async deliver(): Promise<void> {
+        /* no-op */
+      },
+      async stop(): Promise<void> {
+        /* no-op */
+      },
+    };
+    const first = await runRoutedLoop({
+      adapter: idleOnceAdapter,
+      run: 'run1',
+      store: file,
+      responses: [routedOrder({ run: 'run1' }), routedOrder({ run: 'run1' })],
+    });
+    assert.equal(first.outcome, 'no-submit');
+    const finalRow = first.records[first.records.length - 1]!;
+    assert.equal(finalRow.status, 'interrupted');
+    assert.equal(finalRow.token, 'tok-idle-1');
+    assert.equal(finalRow.idleTimeoutCount, 1);
+
+    const secondAdapter = createFakeAdapter({ id: 'fake', token: 'tok-unused' });
+    const second = await runRoutedLoop({
+      adapter: secondAdapter,
+      run: 'run2',
+      store: file,
+      responses: [
+        routedOrder({ run: 'run2' }),
+        routedOrder({ run: 'run2', claimed: false, outcome: 'green' }),
+      ],
+    });
+    assert.equal(second.outcome, 'submitted');
+    assert.deepEqual(kinds(secondAdapter), ['deliver', 'stop']);
+    assert.equal(second.records[second.records.length - 1]?.idleTimeoutCount, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preserved interrupted session falls back to cold start in the same firing when deliver throws ResumeUnavailableError', async () => {
+  const f = refusingAdapter();
+  const ran = await runRoutedLoop({
+    adapter: f.adapter,
+    run: 'run2',
+    prev: priorSession({ status: 'interrupted', token: 'tok-gone', run: 'run1' }),
+    responses: [
+      routedOrder({ run: 'run2' }),
+      routedOrder({ run: 'run2', claimed: false, outcome: 'green' }),
+    ],
+  });
+  assert.equal(ran.outcome, 'submitted');
+  assert.equal(f.delivers.length, 1);
+  assert.match(f.delivers[0]!, /get_order/);
+  assert.equal(f.starts.length, 1);
+  assert.match(f.starts[0]!, /# brief/);
+  assert.equal(ran.records[ran.records.length - 1]?.token, 'tok-fresh');
+  assert.equal(ran.records[ran.records.length - 1]?.status, 'submitted');
+});
+
+test('preserved interrupted session keeps sticky harness preference under quota-balanced even when delta.message is empty', async () => {
+  const adapterA = createFakeAdapter({ id: 'fake-a', token: 'tok-unused-a' });
+  const adapterB = createFakeAdapter({ id: 'fake-b', token: 'tok-unused-b' });
+  const resolvedHarnesses: string[] = [];
+  const now = Date.parse('2026-12-23T12:00:00Z');
+  const ran = await runRoutedLoop({
+    adapter: adapterA,
+    run: 'run2',
+    prev: priorSession({ harness: 'fake-a', token: 'tok-sticky-a', status: 'interrupted', run: 'run1' }),
+    responses: [
+      routedOrder({ run: 'run2' }),
+      routedOrder({ run: 'run2', claimed: false, outcome: 'green' }),
+    ],
+    candidateSelection: { policy: 'quota-balanced', hysteresis: 0.05 },
+    readQuotaCache: () => ({
+      version: 1,
+      pools: {
+        'fake-a::default': {
+          harness: 'fake-a',
+          pool: 'default',
+          status: 'ok',
+          shortWindow: { remainingFraction: 0.9, resetsAt: now + 3_600_000 },
+          longWindow: { remainingFraction: 0.4, resetsAt: now + 5 * 86_400_000 },
+          observedAt: now - 5_000,
+          source: 'probe',
+        },
+        'fake-b::default': {
+          harness: 'fake-b',
+          pool: 'default',
+          status: 'ok',
+          shortWindow: { remainingFraction: 0.95, resetsAt: now + 3_600_000 },
+          longWindow: { remainingFraction: 0.9, resetsAt: now + 5 * 86_400_000 },
+          observedAt: now - 5_000,
+          source: 'probe',
+        },
+      },
+    }),
+    resolveAdapter: (id) => {
+      const target = id === 'fake-b' ? adapterB : adapterA;
+      resolvedHarnesses.push(target.id);
+      return { id: target.id, adapter: target, registered: ['fake-a', 'fake-b'] };
+    },
+    resolveCrewRosters: () => ({
+      ok: true,
+      rosters: [
+        {
+          build: {
+            source: 'crew:eng',
+            candidates: [
+              { harness: 'fake-a', model: 'm-a', effort: 'high' },
+              { harness: 'fake-b', model: 'm-b', effort: 'high' },
+            ],
+          },
+        },
+      ],
+    }),
+    now: () => now,
+  });
+  assert.equal(ran.outcome, 'submitted');
+  assert.deepEqual(resolvedHarnesses, ['fake-a']);
+  assert.deepEqual(kinds(adapterA), ['deliver', 'stop']);
+  assert.deepEqual(kinds(adapterB), []);
+});
+
+test('non-transient no-submit cases (unrouted, auth failure, 2nd idle timeout, ResumeUnavailable) still mark dead', async () => {
+  // (a) Unrouted (capability-silent) no-submit marks dead.
+  const unroutedAdapter = createFakeAdapter({ id: 'fake', token: 'tok-unrouted' });
+  const unrouted = await runLoop({
+    adapter: unroutedAdapter,
+    prev: null,
+    responses: [rejectedOrder({ reasons: [] }), rejectedOrder({ reasons: [] })],
+  });
+  assert.equal(unrouted.outcome, 'no-submit');
+  assert.equal(unrouted.records[unrouted.records.length - 1]?.status, 'dead');
+
+  // (b) Terminal authentication failure on a routed turn marks dead.
+  const authFailAdapter: HarnessAdapter = {
+    id: 'fake',
+    resumeTier: 'native-token',
+    preflight: () => [],
+    async start(_args, onEvent): Promise<HarnessSessionRef> {
+      const ref = { harness: 'fake', token: 'tok-auth' };
+      onEvent({ kind: 'started', ref });
+      throw new HarnessTurnError('authentication', true, '401 Unauthorized');
+    },
+    async deliver(): Promise<void> {},
+    async stop(): Promise<void> {},
+  };
+  const authRan = await runRoutedLoop({
+    adapter: authFailAdapter,
+    run: 'run1',
+    responses: [routedOrder({ run: 'run1' }), routedOrder({ run: 'run1' })],
+  });
+  assert.equal(authRan.outcome, 'no-submit');
+  assert.equal(authRan.records[authRan.records.length - 1]?.status, 'dead');
+
+  // (c) 2nd consecutive HarnessIdleTimeoutError on a routed turn marks dead.
+  const idleBreakAdapter: HarnessAdapter = {
+    id: 'fake',
+    resumeTier: 'native-token',
+    preflight: () => [],
+    async start(): Promise<HarnessSessionRef> {
+      throw new Error('start should not be called');
+    },
+    async deliver(): Promise<void> {
+      throw new HarnessIdleTimeoutError(300_000);
+    },
+    async stop(): Promise<void> {},
+  };
+  const idleBreak = await runRoutedLoop({
+    adapter: idleBreakAdapter,
+    run: 'run2',
+    prev: priorSession({ status: 'interrupted', token: 'tok-idle-break', idleTimeoutCount: 1, run: 'run1' }),
+    responses: [routedOrder({ run: 'run2' }), routedOrder({ run: 'run2' })],
+  });
+  assert.equal(idleBreak.outcome, 'no-submit');
+  assert.equal(idleBreak.records[idleBreak.records.length - 1]?.status, 'dead');
+  assert.equal(idleBreak.records[idleBreak.records.length - 1]?.idleTimeoutCount, 2);
+
+  // (d) ResumeUnavailableError during start (no live token preserved) marks dead.
+  const unavailableAdapter: HarnessAdapter = {
+    id: 'fake',
+    resumeTier: 'native-token',
+    preflight: () => [],
+    async start(_args, onEvent): Promise<HarnessSessionRef> {
+      const ref = { harness: 'fake', token: 'tok-unavail' };
+      onEvent({ kind: 'started', ref });
+      throw new ResumeUnavailableError('session expired');
+    },
+    async deliver(): Promise<void> {},
+    async stop(): Promise<void> {},
+  };
+  const unavailRan = await runRoutedLoop({
+    adapter: unavailableAdapter,
+    run: 'run1',
+    responses: [routedOrder({ run: 'run1' }), routedOrder({ run: 'run1' })],
+  });
+  assert.equal(unavailRan.outcome, 'no-submit');
+  assert.equal(unavailRan.records[unavailRan.records.length - 1]?.status, 'dead');
 });

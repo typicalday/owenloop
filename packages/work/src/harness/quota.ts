@@ -507,6 +507,21 @@ export interface QuotaSelectionDecision {
   evaluations: readonly CandidateEvaluation[];
 }
 
+function hasActiveExhaustedWindow(snap: QuotaPoolSnapshot, now: number): boolean {
+  const shortWin = activeWindow(snap.shortWindow, now);
+  const longWin = activeWindow(snap.longWindow, now);
+  return (
+    (shortWin !== undefined &&
+      shortWin.remainingFraction <= 0 &&
+      shortWin.resetsAt !== undefined &&
+      shortWin.resetsAt > now) ||
+    (longWin !== undefined &&
+      longWin.remainingFraction <= 0 &&
+      longWin.resetsAt !== undefined &&
+      longWin.resetsAt > now)
+  );
+}
+
 function effectiveSnapshot(
   cache: QuotaCacheFile,
   harness: string,
@@ -516,11 +531,17 @@ function effectiveSnapshot(
 ): { snapshot?: QuotaPoolSnapshot; stale: boolean } {
   const { exact, shared } = lookupPoolSnapshots(cache, harness, pool);
   const freshExact =
-    exact !== undefined && (now - exact.observedAt <= staleAfterMs || (exact.cooldownUntil !== undefined && exact.cooldownUntil > now))
+    exact !== undefined &&
+    (now - exact.observedAt <= staleAfterMs ||
+      (exact.cooldownUntil !== undefined && exact.cooldownUntil > now) ||
+      hasActiveExhaustedWindow(exact, now))
       ? exact
       : undefined;
   const freshShared =
-    shared !== undefined && (now - shared.observedAt <= staleAfterMs || (shared.cooldownUntil !== undefined && shared.cooldownUntil > now))
+    shared !== undefined &&
+    (now - shared.observedAt <= staleAfterMs ||
+      (shared.cooldownUntil !== undefined && shared.cooldownUntil > now) ||
+      hasActiveExhaustedWindow(shared, now))
       ? shared
       : undefined;
 
@@ -613,22 +634,19 @@ function gateForSnapshot(
     (snap.shortWindow?.resetsAt !== undefined && snap.shortWindow.resetsAt <= now) ||
     (snap.longWindow?.resetsAt !== undefined && snap.longWindow.resetsAt <= now);
 
+  if (shortWin !== undefined && shortWin.remainingFraction <= 0) {
+    return { reason: snap.detail ?? '5h remaining 0%', kind: 'hard' };
+  }
+  if (longWin !== undefined && longWin.remainingFraction <= 0) {
+    return { reason: snap.detail ?? 'weekly remaining 0%', kind: 'hard' };
+  }
   if (snap.status === 'exhausted') {
     // If all reported exhausted windows have already reset and no active cooldown
     // remains, treat the pool as recovered until the next observation.
-    const stillZero =
-      (shortWin !== undefined && shortWin.remainingFraction <= 0) ||
-      (longWin !== undefined && longWin.remainingFraction <= 0);
     const hasNoWindows = snap.shortWindow === undefined && snap.longWindow === undefined;
-    if (stillZero || hasNoWindows || !hadExpiredReset) {
+    if (hasNoWindows || !hadExpiredReset) {
       return { reason: snap.detail ?? 'quota exhausted', kind: 'hard' };
     }
-  }
-  if (shortWin !== undefined && shortWin.remainingFraction <= 0) {
-    return { reason: '5h remaining 0%', kind: 'hard' };
-  }
-  if (longWin !== undefined && longWin.remainingFraction <= 0) {
-    return { reason: 'weekly remaining 0%', kind: 'hard' };
   }
   const effShortFloor = effectiveReserveFloor(poolPolicy.min5hRemaining, shortWin, poolPolicy.shortBurnDownMs, now);
   const effLongFloor = effectiveReserveFloor(poolPolicy.minWeeklyRemaining, longWin, poolPolicy.weeklyBurnDownMs, now);
@@ -706,6 +724,12 @@ export function computeBalancedScore(
 
   const shortWin = activeWindow(snap.shortWindow, now);
   const longWin = activeWindow(snap.longWindow, now);
+  if (
+    (shortWin !== undefined && shortWin.remainingFraction <= 0) ||
+    (longWin !== undefined && longWin.remainingFraction <= 0)
+  ) {
+    return 0;
+  }
   const effLongFloor = effectiveReserveFloor(
     effectivePolicy.minWeeklyRemaining,
     longWin,
@@ -987,10 +1011,18 @@ export function selectCandidateWithQuota(options: QuotaSelectionOptions): QuotaS
     const longWin = activeWindow(s.longWindow, now);
     const effShortFloor = effectiveReserveFloor(poolPolicy.min5hRemaining, shortWin, poolPolicy.shortBurnDownMs, now);
     const effLongFloor = effectiveReserveFloor(poolPolicy.minWeeklyRemaining, longWin, poolPolicy.weeklyBurnDownMs, now);
-    if (shortWin !== undefined && shortWin.remainingFraction < effShortFloor && shortWin.resetsAt !== undefined) {
+    if (
+      shortWin !== undefined &&
+      (shortWin.remainingFraction <= 0 || shortWin.remainingFraction < effShortFloor) &&
+      shortWin.resetsAt !== undefined
+    ) {
       blockers.push(shortWin.resetsAt);
     }
-    if (longWin !== undefined && longWin.remainingFraction < effLongFloor && longWin.resetsAt !== undefined) {
+    if (
+      longWin !== undefined &&
+      (longWin.remainingFraction <= 0 || longWin.remainingFraction < effLongFloor) &&
+      longWin.resetsAt !== undefined
+    ) {
       blockers.push(longWin.resetsAt);
     }
     if (blockers.length > 0) return Math.max(...blockers);

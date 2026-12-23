@@ -13,6 +13,10 @@ import {
   type McpServer,
   type ToolRegistration,
 } from '../src/mcp/server.ts';
+import { createHoldMcp } from '../src/hold/mcp.ts';
+import type { HubClient } from '../src/hub/client.ts';
+import type { GetOrderResponse } from '../src/hub/types.ts';
+import { buildDef } from '../../../src/defs.ts';
 
 // ---- harness ----------------------------------------------------------------
 
@@ -349,4 +353,109 @@ test('transport EOF cannot restore a response after earlier client cancellation'
   resume();
   await pending;
   assert.deepEqual(writes, []);
+});
+
+test('hold --mcp submit over JSON-RPC rejects schema mismatch locally with JSON Pointer issues and accepts immediate valid retry', async () => {
+  const localStep = buildDef({
+    name: 'local-schema',
+    steps: [
+      {
+        name: 'producer',
+        produces: [
+          {
+            name: 'result',
+            schema: {
+              type: 'object',
+              required: ['summary', 'count'],
+              properties: {
+                summary: { type: 'string', minLength: 1 },
+                count: { type: 'integer', minimum: 1 },
+              },
+              additionalProperties: false,
+            },
+          },
+        ],
+      },
+    ],
+  }).steps[0]!;
+
+  const submitCalls: unknown[] = [];
+  const orderResponse: GetOrderResponse = {
+    text: '',
+    workflow: 'wf1',
+    run: 'run1',
+    order: {
+      run: 'run1',
+      workflow: 'wf1',
+      step: 'producer',
+      key: '',
+      defDigest: 'def-digest',
+      inputs: [],
+      outputs: ['result'],
+      consumes: {},
+      consumedFingerprint: {},
+      owes: [{ path: 'result', version: 1, judgmentRejects: 0, schemaRejects: 0, reasons: [] }],
+    },
+    lease: { claimed: true },
+  };
+  const hub = {
+    async getOrder() { return orderResponse; },
+    async submit(req: unknown) {
+      submitCalls.push(req);
+      return { text: 'ok', outcome: 'green', closed: true };
+    },
+    async reject() { return { text: 'ok', ok: true }; },
+    async ask() { return { text: 'ok', ok: true }; },
+    async heartbeat() { return { text: '' }; },
+    async release() { return { text: '' }; },
+  } as unknown as HubClient;
+
+  const mount = createHoldMcp({
+    hub,
+    workflow: 'wf1',
+    run: 'run1',
+    workdir: process.cwd(),
+    sleep: async () => {},
+    now: () => 0,
+    err: () => {},
+    modelOrderVerifier: async () => ({ ok: true, step: localStep }),
+  });
+  const { server, writes } = harness(mount.tools);
+
+  // Invalid payload (wrong type at /count and missing /summary) fails locally without calling hub.submit.
+  await server.handleLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 10,
+    method: 'tools/call',
+    params: { name: 'submit', arguments: { path: 'result', value: { count: 'not-an-int' } } },
+  }));
+  const badFrame = writes[0] as Frame;
+  assert.equal(badFrame.id, 10);
+  assert.equal(badFrame.result.isError, true);
+  const badBody = JSON.parse(badFrame.result.content[0].text) as {
+    error: string;
+    path: string;
+    issues: Array<{ path: string; keyword: string; message: string }>;
+  };
+  assert.equal(badBody.path, 'result');
+  assert.match(badBody.error, /submit schema validation failed for "result"/);
+  assert.ok(badBody.issues.some((i) => i.path === '#/count'));
+  assert.equal(submitCalls.length, 0);
+
+  // Valid JSON-encoded string value normalizes to an object before validation and submits cleanly.
+  await server.handleLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 11,
+    method: 'tools/call',
+    params: {
+      name: 'submit',
+      arguments: { path: 'result', value: JSON.stringify({ summary: 'done', count: 2 }) },
+    },
+  }));
+  const okFrame = writes[1] as Frame;
+  assert.equal(okFrame.id, 11);
+  assert.equal(okFrame.result.isError, undefined);
+  assert.equal(JSON.parse(okFrame.result.content[0].text).closed, true);
+  assert.equal(submitCalls.length, 1);
+  assert.deepEqual((submitCalls[0] as { value: unknown }).value, { summary: 'done', count: 2 });
 });
