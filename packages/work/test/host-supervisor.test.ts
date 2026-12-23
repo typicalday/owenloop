@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, test } from 'node:test';
 
@@ -886,9 +886,9 @@ test('owenloop host status auto-discovers unique live non-default host, ignores 
         process.execPath,
         [
           '-e',
-          `const net = require('node:net'); const s = net.createServer(); s.listen(${JSON.stringify(staleUnixPath)}, () => process.kill(process.pid, 'SIGKILL'));`,
+          `const net = require('node:net'); const s = net.createServer(); s.listen(${JSON.stringify(basename(staleUnixPath))}, () => process.kill(process.pid, 'SIGKILL'));`,
         ],
-        { stdio: 'ignore' },
+        { cwd: stateBase, stdio: 'ignore' },
       );
       killer.once('error', rejectDone);
       killer.once('exit', () => resolveDone());
