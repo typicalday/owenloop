@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.84](https://github.com/typicalday/owenloop/compare/v0.5.83...v0.5.84) (2026-12-23)
+
+
+### Bug Fixes
+
+* **work:** harden quota burn-down, shift brake suppression, ACP idle watchdog, host discovery, and launchd SHELL ([#498](https://github.com/typicalday/owenloop/issues/498)) ([d9b6413](https://github.com/typicalday/owenloop/commit/d9b6413b830035e3dee5deb1af93061112ecb87b))
+
 ## [0.5.83](https://github.com/typicalday/owenloop/compare/v0.5.82...v0.5.83) (2026-12-23)
 
 
