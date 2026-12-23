@@ -965,6 +965,8 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
   function servingFiltersChanged(): void {
     servingGeneration++;
     clearTransientRefusalCooldowns();
+    workflowBrakeCooldown.clear();
+    refreshBrakeSweepDueAt();
     resetIdlePolling();
   }
   let idlePollMs = opts.pollIntervalMs;
@@ -1704,7 +1706,91 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
    * input to the `STEP_BRAKE_DECAY_MS` streak reset), and `nextAllowedAt` the
    * monotonic instant the next spawn of that step becomes permitted.
    */
-  const stepBrake = new Map<string, { count: number; failedAt: number; nextAllowedAt: number }>();
+  const stepBrake = new Map<string, {
+    count: number;
+    failedAt: number;
+    nextAllowedAt: number;
+    wakeOnExpiry?: boolean;
+  }>();
+  /**
+   * Workflow-level suppression for locally braked / circuit-broken steps.
+   * Prevents `sweep()` from repeatedly calling targeted `whats_next(wf)` and
+   * letting claims lapse every 120s while every actionable step in `wf` is
+   * locally braked. Lifts immediately on brake expiry, config/filter changes,
+   * `clearStepBrakes()`, or when `inbox.eligible` exceeds the active braked count.
+   */
+  const workflowBrakeCooldown = new Map<string, { retryAt: number; brakedCount: number }>();
+
+  function activeBrakedCountForWorkflow(
+    workflow: string,
+    now = monotonicNow(),
+  ): { count: number; earliestNextAllowedAt: number | undefined } {
+    const prefix = `${workflow}\u0000`;
+    let count = 0;
+    let earliestNextAllowedAt: number | undefined;
+    for (const [key, entry] of stepBrake) {
+      if (!key.startsWith(prefix)) continue;
+      if (entry.nextAllowedAt <= now) continue;
+      count += 1;
+      earliestNextAllowedAt = earliestNextAllowedAt === undefined
+        ? entry.nextAllowedAt
+        : Math.min(earliestNextAllowedAt, entry.nextAllowedAt);
+    }
+    return { count, earliestNextAllowedAt };
+  }
+
+  function refreshBrakeSweepDueAt(now = monotonicNow()): void {
+    let earliest: number | undefined;
+    for (const entry of workflowBrakeCooldown.values()) {
+      if (entry.retryAt <= now) continue;
+      earliest = earliest === undefined ? entry.retryAt : Math.min(earliest, entry.retryAt);
+    }
+    for (const entry of stepBrake.values()) {
+      if (entry.wakeOnExpiry !== true || entry.nextAllowedAt <= now) continue;
+      earliest = earliest === undefined ? entry.nextAllowedAt : Math.min(earliest, entry.nextAllowedAt);
+    }
+    brakeSweepDueAt = earliest;
+  }
+
+  function pruneExpiredWorkflowBrakeCooldown(now = monotonicNow()): void {
+    for (const [wf, entry] of workflowBrakeCooldown) {
+      if (entry.retryAt <= now) {
+        workflowBrakeCooldown.delete(wf);
+      }
+    }
+    for (const entry of stepBrake.values()) {
+      if (entry.wakeOnExpiry === true && entry.nextAllowedAt <= now) {
+        entry.wakeOnExpiry = false;
+      }
+    }
+    refreshBrakeSweepDueAt(now);
+  }
+
+  function workflowBrakeCooldownActive(
+    workflow: string,
+    inboxEligible: number | undefined,
+    now = monotonicNow(),
+  ): boolean {
+    pruneExpiredWorkflowBrakeCooldown(now);
+    const entry = workflowBrakeCooldown.get(workflow);
+    if (entry === undefined || entry.retryAt <= now) return false;
+    const active = activeBrakedCountForWorkflow(workflow, now);
+    if (active.count === 0) {
+      workflowBrakeCooldown.delete(workflow);
+      refreshBrakeSweepDueAt(now);
+      return false;
+    }
+    if (inboxEligible !== undefined && inboxEligible > Math.max(entry.brakedCount, active.count)) {
+      workflowBrakeCooldown.delete(workflow);
+      refreshBrakeSweepDueAt(now);
+      return false;
+    }
+    if (active.earliestNextAllowedAt !== undefined && active.earliestNextAllowedAt < entry.retryAt) {
+      entry.retryAt = active.earliestNextAllowedAt;
+    }
+    refreshBrakeSweepDueAt(now);
+    return true;
+  }
 
   /**
    * Charge one failure against a step's brake, extending the current streak or
@@ -1732,10 +1818,19 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     const count = priorCount + 1;
     const delayMs = stepBrakeDelayMs(count);
     const nextAllowedAt = at + delayMs;
-    stepBrake.set(brakeKey, { count, failedAt: at, nextAllowedAt });
-    if (count >= STEP_BRAKE_BREAKER_THRESHOLD) {
+    const trippedBreaker = count >= STEP_BRAKE_BREAKER_THRESHOLD;
+    stepBrake.set(brakeKey, { count, failedAt: at, nextAllowedAt, wakeOnExpiry: trippedBreaker });
+    if (trippedBreaker) {
       const [wf, st, key] = brakeKey.split('\u0000');
       const wallNextAllowedAt = opts.now() + delayMs;
+      if (wf !== undefined && wf !== '') {
+        const active = activeBrakedCountForWorkflow(wf, at);
+        workflowBrakeCooldown.set(wf, {
+          retryAt: active.earliestNextAllowedAt ?? nextAllowedAt,
+          brakedCount: Math.max(1, active.count),
+        });
+        refreshBrakeSweepDueAt(at);
+      }
       opts.err(
 	`[${wf ?? ''}] step '${st ?? ''}' tripped circuit breaker after ${count} consecutive failure(s) — ` +
 	`pausing dispatches for ${delayMs}ms`,
@@ -1849,9 +1944,8 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	waitMs,
 	nextAllowedAt: opts.now() + waitMs,
       });
-      brakeSweepDueAt = brakeSweepDueAt === undefined
-	? brake.nextAllowedAt
-	: Math.min(brakeSweepDueAt, brake.nextAllowedAt);
+      brake.wakeOnExpiry = true;
+      refreshBrakeSweepDueAt();
       return 'braked';
     }
     let reservation: ChildReservation | undefined;
@@ -2317,6 +2411,7 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       // workflows remain eligible.
       if (workflowCapacityCooldownActive(wf, remaining, agentRoom)) continue;
       if (workflowRefusalCooldownActive(wf)) continue;
+      if (workflowBrakeCooldownActive(wf, candidate.inbox?.eligible)) continue;
       // Only a numeric zero is authoritative enough to skip. Missing or
       // malformed wire data deliberately falls through to the targeted call.
       // This runs after the cooldown check so a newly ready cooldown is cleared.
@@ -2678,6 +2773,15 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     // and shedding it is what the brake is for. A FAILED one hands its claim
     // back explicitly in `dispatchCandidate`, so it is re-offered at once
     // instead of sitting INFLIGHT behind a heartbeat that will never tick.
+    const wfBrakeStats = new Map<string, { braked: number; nonBraked: number; minNextAllowedAt: number }>();
+    const noteWfBrakeStat = (wf: string): { braked: number; nonBraked: number; minNextAllowedAt: number } => {
+      let stat = wfBrakeStats.get(wf);
+      if (stat === undefined) {
+        stat = { braked: 0, nonBraked: 0, minNextAllowedAt: Number.POSITIVE_INFINITY };
+        wfBrakeStats.set(wf, stat);
+      }
+      return stat;
+    };
     for (const candidate of candidates) {
       if (candidate.narrowedGeneration !== scopeNarrowedGeneration) {
 	if (!liveRuns.has(candidate.order.run) && !workerRuns.has(candidate.order.run)) {
@@ -2706,6 +2810,16 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       }
       if (discardExpiredCandidate(candidate, false)) continue;
       const result = dispatchCandidate(candidate);
+      const wfStat = noteWfBrakeStat(candidate.workflow);
+      if (result === 'braked') {
+	wfStat.braked += 1;
+	const brake = stepBrake.get(stepBrakeKey(candidate.workflow, candidate.order.step, candidate.order.key));
+	if (brake !== undefined) {
+	  wfStat.minNextAllowedAt = Math.min(wfStat.minNextAllowedAt, brake.nextAllowedAt);
+	}
+	continue;
+      }
+      wfStat.nonBraked += 1;
       if (result === 'dispatched') {
 	dispatched++;
 	continue;
@@ -2729,6 +2843,22 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 	}
       }
     }
+    const postSweepMono = monotonicNow();
+    for (const [wf, stat] of wfBrakeStats) {
+      if (
+        stat.braked > 0 &&
+        stat.nonBraked === 0 &&
+        Number.isFinite(stat.minNextAllowedAt) &&
+        stat.minNextAllowedAt > postSweepMono
+      ) {
+        const active = activeBrakedCountForWorkflow(wf, postSweepMono);
+        workflowBrakeCooldown.set(wf, {
+          retryAt: Math.min(stat.minNextAllowedAt, active.earliestNextAllowedAt ?? stat.minNextAllowedAt),
+          brakedCount: Math.max(stat.braked, active.count),
+        });
+      }
+    }
+    refreshBrakeSweepDueAt(postSweepMono);
 
     return { dispatched, polled, openRuns, complete, unfiltered, releasedForCapacity, agentFiltered };
   }
@@ -2955,12 +3085,15 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     if (configChanged) {
       refreshServeCapabilities();
       clearTransientRefusalCooldowns();
-      if (stepBrake.size > 0) {
+      if (stepBrake.size > 0 || workflowBrakeCooldown.size > 0) {
         const cleared = stepBrake.size;
         stepBrake.clear();
-        brakeSweepDueAt = undefined;
+        workflowBrakeCooldown.clear();
+        refreshBrakeSweepDueAt();
         sweepOwed = true;
-        opts.err(`shift: cleared ${cleared} step brake(s) after local settings/roster change`);
+        if (cleared > 0) {
+          opts.err(`shift: cleared ${cleared} step brake(s) after local settings/roster change`);
+        }
         resetIdlePolling();
       }
     }
@@ -3083,10 +3216,12 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
         lowDiskReported = false;
         opts.out('disk space recovered — resuming dispatch');
       }
-      // Clear before awaiting: a new brake armed during sweep must survive.
-      if (brakeDue) brakeSweepDueAt = undefined;
+      // Prune expired brakes before awaiting so remaining active brakes keep
+      // their wakeup deadline and any new brake armed during sweep survives.
+      pruneExpiredWorkflowBrakeCooldown();
       const sweepGeneration = servingGeneration;
       swept = await sweep(k, live, reserved);
+      refreshBrakeSweepDueAt();
       sweptServingGeneration = sweepGeneration;
       if (swept.agentFiltered) {
         agentSweepOwed = true;
@@ -3304,6 +3439,11 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
       if (brakeKey !== undefined) {
 	runBrakeKey.delete(run);
 	stepBrake.delete(brakeKey);
+	const [wf] = brakeKey.split('\u0000');
+	if (wf !== undefined && wf !== '') {
+	  workflowBrakeCooldown.delete(wf);
+	}
+	refreshBrakeSweepDueAt();
       }
 	// The hub's closed-run report is authoritative but carries no record identity.
 	removeRecordUnderDispatchLock(run);
@@ -3384,7 +3524,8 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
     clearStepBrakes: (): number => {
       const n = stepBrake.size;
       stepBrake.clear();
-      brakeSweepDueAt = undefined;
+      workflowBrakeCooldown.clear();
+      refreshBrakeSweepDueAt();
       return n;
     },
     reconfigure: (next: {
