@@ -3810,7 +3810,9 @@ remembered to set `--hub` or `OWENLOOP_HUB` first.
 
 The MCP surface is not read-only. It includes `create_agent`, which mints and
 stores a new agent token, plus state-changing tools such as `create_workflow`,
-`publish_event`, `submit`, `stage_enrollment`, and the crew mutations. The
+`publish_event`, `submit`, `stage_enrollment`, the crew mutations, and the
+managed host, managed shift, host alias, host access, and shift preset
+mutations. The
 server still authenticates each tool call against the resolved origin. When no
 human credential exists at that origin, the first authenticated tool call
 returns `loginHint` with the origin and asks for `owenloop login --hub
@@ -3866,12 +3868,18 @@ incomplete run. The evaluation is quota-spending and not part of required CI.
 
 ### Tools
 
-The server exposes 23 baseline tools mirroring the hub's own MCP toolset, plus
+The server exposes 29 baseline tools mirroring the hub's own MCP toolset, plus
 `create_agent`, plus four [crew](#crews) tools (`list_crews`, `create_crew`,
-`add_crew_member`, `remove_crew_member`) that do not mirror the hub's own MCP
-toolset. Each baseline tool's result is the hub REST response unchanged as one
-text block; a non-2xx response comes back as an error result. The
-`pending-gates` CLI command likewise prints the hub response unchanged.
+`add_crew_member`, `remove_crew_member`), plus thirteen managed host, managed
+shift, host alias, host access, and shift preset tools (`list_hosts`,
+`get_host`, `upsert_managed_shift`, `set_managed_shift_state`,
+`delete_managed_shift`, `set_host_alias`, `list_host_access`,
+`grant_host_access`, `revoke_host_access`, `list_shift_presets`,
+`create_shift_preset`, `update_shift_preset`, `delete_shift_preset`) that do
+not mirror the hub's own MCP toolset. Each baseline tool's result is the hub
+REST response unchanged as one text block; a non-2xx response comes back as an
+error result. The `pending-gates` CLI command likewise prints the hub response
+unchanged.
 
 Every `tools/call` validates its arguments against the input schema advertised
 by `tools/list` before the tool handler runs. An omitted `arguments` member is
@@ -3909,6 +3917,19 @@ and makes no hub request.
 | `create_crew` | create a crew (`name`, `kind`, optional `ownerMemberId`) |
 | `add_crew_member` | add a member or agent principal to a crew |
 | `remove_crew_member` | remove a principal from a crew (tolerant: removing a non-member is a normal result, not an error) |
+| `list_hosts` | list standing Managed Hosts visible to the logged-in human (`GET /api/hosts`); local `host-policy.json` ceilings remain read-only |
+| `get_host` | inspect one Managed Host by `agentId` (`GET /api/hosts/:agentId`), including its reported policy envelope and desired/observed shifts |
+| `upsert_managed_shift` | create or update a managed shift on a Managed Host (`POST /api/hosts/:agentId/shifts`); supports `crews`, optional `shiftId`, `desiredState`, `scopes`, `rosterOverrides`, `presetId`, `maxConcurrentAgents`, `dispatchCap`, and `expectedRevision` |
+| `set_managed_shift_state` | transition a managed shift to `running`, `draining`, or `stopped` (`POST /api/hosts/:agentId/shifts/:shiftId/state`), optionally guarded by `expectedRevision` |
+| `delete_managed_shift` | delete a managed shift (`DELETE /api/hosts/:agentId/shifts/:shiftId`), with optional `expectedRevision` (`?expectedRevision=<n>` for integers, JSON body `{ expectedRevision: null }` for `null`) |
+| `set_host_alias` | set or clear (`displayName: null`) the alias for a Managed Host (`PATCH /api/hosts/:agentId/alias`) |
+| `list_host_access` | list Hub-side operator access grants for a Managed Host (`GET /api/hosts/:agentId/access`) |
+| `grant_host_access` | grant Hub-side operator access (`POST /api/hosts/:agentId/access`) for `subjectKind`, `subjectId`, and `accessRole` |
+| `revoke_host_access` | revoke Hub-side operator access (`DELETE /api/hosts/:agentId/access?subjectKind=...&subjectId=...`) |
+| `list_shift_presets` | list reusable managed shift presets (`GET /api/shift-presets`) |
+| `create_shift_preset` | create a reusable managed shift preset (`POST /api/shift-presets`) |
+| `update_shift_preset` | update an existing managed shift preset (`PATCH /api/shift-presets/:presetId`) |
+| `delete_shift_preset` | delete a managed shift preset (`DELETE /api/shift-presets/:presetId`) |
 
 `create_agent {name, crews?, scopes?}` mints a fresh Scoped Identity on the hub
 with `work` scope by default; pass `scopes` (e.g. `["work","run"]`) to choose the
@@ -3968,6 +3989,28 @@ the other three verbs, which have the self-service carve-out above), and it
 was excluded from this MCP surface by design. `owenloop crew rm` on the CLI
 remains the only way to delete a crew; removing a single **member** (above)
 is a different, reversible operation and stays in scope for MCP.
+
+**The thirteen managed host, shift, alias, access, and shift preset tools**
+(`list_hosts`, `get_host`, `upsert_managed_shift`, `set_managed_shift_state`,
+`delete_managed_shift`, `set_host_alias`, `list_host_access`,
+`grant_host_access`, `revoke_host_access`, `list_shift_presets`,
+`create_shift_preset`, `update_shift_preset`, `delete_shift_preset`) are plain
+REST passthroughs over the logged-in **human** credential slot (`HUMAN`) —
+bearer tokens ride only the `Authorization` header and are never returned to
+the model. Each host's local `host-policy.json` ceiling remains strictly
+local-only and read-only, enforced by both the Hub and the local host daemon;
+none of these tools can relax local host policy.
+
+All thirteen root schemas enforce `additionalProperties: false` (with
+`rosterOverrides` accepting capability-name keys mapped to arrays of
+`{ harness, model, effort }` candidates) and constrain `desiredState` to
+`running | draining | stopped`, while leaving Hub-governed `subjectKind` and
+`accessRole` values unconstrained so the Hub stays the enforcement of record.
+Path segments (`agentId`, `shiftId`, `presetId`) and query parameters
+(`subjectKind`, `subjectId`) are validated as non-empty strings and
+percent-encoded before request dispatch, and literal `.` / `..` path segments
+are rejected locally with zero Hub requests to prevent URL dot-segment
+traversal.
 
 One further tool, `stage_enrollment`, is **conditionally** registered — it
 appears only when the hub advertises the staging endpoint (or when

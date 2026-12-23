@@ -203,7 +203,7 @@ function loginHint(origin: string): string {
 }
 
 interface HubCall {
-  method: 'GET' | 'POST';
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   path: string;
   body?: unknown;
   /** A pre-built query string beginning with `?`, or omitted. */
@@ -495,10 +495,87 @@ const HOLDER_SCHEMA = {
   additionalProperties: false,
 } as const;
 
+/** JSON-Schema fragment requiring a non-empty, non-whitespace string. */
+const NON_EMPTY_STRING_SCHEMA = {
+  type: 'string',
+  minLength: 1,
+  pattern: '\\S',
+} as const;
+
+/** JSON-Schema fragment for managed shift desired states (`DesiredShiftState`). */
+const DESIRED_STATE_SCHEMA = {
+  type: 'string',
+  enum: ['running', 'draining', 'stopped'],
+} as const;
+
+/** JSON-Schema fragment for one roster candidate (`{ harness, model, effort }`). */
+const ROSTER_CANDIDATE_SCHEMA = {
+  type: 'object',
+  properties: {
+    harness: NON_EMPTY_STRING_SCHEMA,
+    model: NON_EMPTY_STRING_SCHEMA,
+    effort: NON_EMPTY_STRING_SCHEMA,
+  },
+  required: ['harness', 'model', 'effort'],
+  additionalProperties: false,
+} as const;
+
+/** JSON-Schema fragment mapping capability names to ordered roster candidate lists. */
+const ROSTER_OVERRIDES_SCHEMA = {
+  type: 'object',
+  additionalProperties: {
+    type: 'array',
+    items: ROSTER_CANDIDATE_SCHEMA,
+  },
+} as const;
+
+/**
+ * Thrown by a passthrough request builder when a runtime argument guard fails
+ * before `callHub` (e.g., dot-segment traversal `'.'`/`'..'` that `encodeURIComponent`
+ * leaves unencoded). Caught by `passthrough` and returned as a clean `isError` result
+ * with zero Hub requests and no uncaught exception noise on stderr.
+ */
+class InvalidToolInputError extends Error {}
+
+/**
+ * Defense-in-depth URL path segment validator and percent-encoder.
+ * Rejects empty/whitespace values and literal `.` / `..` segments before
+ * `resolveEndpoint` (`new URL`), because `encodeURIComponent('..') === '..'`
+ * would otherwise normalize upward out of the target REST resource.
+ */
+function encodePathSegment(raw: unknown, field: string): string {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new InvalidToolInputError(`invalid ${field} — expected a non-empty string`);
+  }
+  if (raw === '.' || raw === '..') {
+    throw new InvalidToolInputError(`invalid ${field} — path traversal segments '.' and '..' are not allowed`);
+  }
+  return encodeURIComponent(raw);
+}
+
+/**
+ * Defense-in-depth URL query parameter validator and percent-encoder.
+ * Rejects empty/whitespace values and percent-encodes reserved delimiters
+ * (`&`, `=`, `#`, `?`, `/`, etc.) so a single argument cannot inject parameters.
+ */
+function encodeQueryParam(raw: unknown, field: string): string {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new InvalidToolInputError(`invalid ${field} — expected a non-empty string`);
+  }
+  return encodeURIComponent(raw);
+}
+
 /** Build a baseline passthrough handler from a request-builder. */
 function passthrough(deps: McpDeps, build: (args: Record<string, unknown>) => HubCall): ToolRegistration['handler'] {
   return async (args) => {
-    const r = await callHub(deps, build(args));
+    let req: HubCall;
+    try {
+      req = build(args);
+    } catch (e) {
+      if (e instanceof InvalidToolInputError) return errorText(e.message);
+      throw e;
+    }
+    const r = await callHub(deps, req);
     if (r.authFailed) return errorText(r.authMessage ?? loginHint(deps.origin));
     return toolResultFromRest(r);
   };
@@ -619,9 +696,10 @@ function warnMcpUnsigned(deps: McpDeps, reason: string): void {
  *
  * This is not the server's whole tool list. `runMcpCommand` assembles the full
  * set: these tools, plus `createAgentTool`, plus the four crew tools from
- * `buildCrewTools` (below — deliberately NOT folded in here, since they do not
- * mirror the hub's own MCP toolset), plus the conditionally-registered
- * `stageEnrollmentTool`.
+ * `buildCrewTools`, plus the thirteen managed host / shift / alias / access /
+ * preset tools from `buildHostTools` (below — deliberately NOT folded in here,
+ * since they do not mirror the hub's own MCP toolset), plus the
+ * conditionally-registered `stageEnrollmentTool`.
  */
 function buildBaselineTools(deps: McpDeps): ToolRegistration[] {
   const commandWhatsNext = async (args: Record<string, unknown>) => {
@@ -1294,6 +1372,262 @@ function buildCrewTools(deps: McpDeps): ToolRegistration[] {
   ];
 }
 
+/**
+ * Managed Host, Managed Shift, Host Alias, Host Access, and Shift Preset tools.
+ * All 13 tools are plain `passthrough` registrations routed exclusively through
+ * `callHub` on the `HUMAN` credential slot — bearer tokens never leave the
+ * `Authorization` header and local `host-policy.json` ceilings remain read-only,
+ * enforced by the Hub and local host daemon.
+ */
+function buildHostTools(deps: McpDeps): ToolRegistration[] {
+  const POLICY_NOTE = 'Local host-policy.json ceilings are read-only and enforced by the Hub and local host daemon.';
+  return [
+    {
+      name: 'list_hosts',
+      description: `List standing Managed Hosts visible to the logged-in human, including host aliases, online status, and reported policy envelopes. ${POLICY_NOTE}`,
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      handler: passthrough(deps, () => ({ method: 'GET', path: '/api/hosts' })),
+    },
+    {
+      name: 'get_host',
+      description: `Inspect one Managed Host by agentId, including its reported capabilities, policy envelope, and desired/observed managed shifts. ${POLICY_NOTE}`,
+      inputSchema: {
+        type: 'object',
+        properties: { agentId: NON_EMPTY_STRING_SCHEMA },
+        required: ['agentId'],
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => ({
+        method: 'GET',
+        path: `/api/hosts/${encodePathSegment(a['agentId'], 'agentId')}`,
+      })),
+    },
+    {
+      name: 'upsert_managed_shift',
+      description:
+        'Create or update a managed shift on a Managed Host (with crews, optional shiftId, desiredState, scopes, rosterOverrides, presetId, concurrency caps, and optimistic expectedRevision). ' +
+        POLICY_NOTE,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentId: NON_EMPTY_STRING_SCHEMA,
+          shiftId: NON_EMPTY_STRING_SCHEMA,
+          name: NON_EMPTY_STRING_SCHEMA,
+          desiredState: DESIRED_STATE_SCHEMA,
+          crews: { type: 'array', items: NON_EMPTY_STRING_SCHEMA },
+          scopes: { type: 'array', items: NON_EMPTY_STRING_SCHEMA },
+          rosterOverrides: ROSTER_OVERRIDES_SCHEMA,
+          presetId: { type: ['string', 'null'] },
+          maxConcurrentAgents: { type: ['integer', 'null'], minimum: 1 },
+          dispatchCap: { type: ['integer', 'null'], minimum: 1 },
+          expectedRevision: { type: ['integer', 'null'], minimum: 0 },
+        },
+        required: ['agentId', 'name', 'crews'],
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => {
+        const { agentId, ...body } = a;
+        return {
+          method: 'POST',
+          path: `/api/hosts/${encodePathSegment(agentId, 'agentId')}/shifts`,
+          body,
+        };
+      }),
+    },
+    {
+      name: 'set_managed_shift_state',
+      description: `Transition a managed shift on a Managed Host to running, draining, or stopped, optionally guarded by expectedRevision. ${POLICY_NOTE}`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentId: NON_EMPTY_STRING_SCHEMA,
+          shiftId: NON_EMPTY_STRING_SCHEMA,
+          desiredState: DESIRED_STATE_SCHEMA,
+          expectedRevision: { type: ['integer', 'null'], minimum: 0 },
+        },
+        required: ['agentId', 'shiftId', 'desiredState'],
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => ({
+        method: 'POST',
+        path: `/api/hosts/${encodePathSegment(a['agentId'], 'agentId')}/shifts/${encodePathSegment(a['shiftId'], 'shiftId')}/state`,
+        body: {
+          desiredState: a['desiredState'],
+          ...(a['expectedRevision'] !== undefined ? { expectedRevision: a['expectedRevision'] } : {}),
+        },
+      })),
+    },
+    {
+      name: 'delete_managed_shift',
+      description: `Delete a managed shift from a Managed Host, optionally guarded by expectedRevision. ${POLICY_NOTE}`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentId: NON_EMPTY_STRING_SCHEMA,
+          shiftId: NON_EMPTY_STRING_SCHEMA,
+          expectedRevision: { type: ['integer', 'null'], minimum: 0 },
+        },
+        required: ['agentId', 'shiftId'],
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => {
+        const path = `/api/hosts/${encodePathSegment(a['agentId'], 'agentId')}/shifts/${encodePathSegment(a['shiftId'], 'shiftId')}`;
+        const expectedRevision = a['expectedRevision'];
+        if (expectedRevision === null) {
+          return { method: 'DELETE', path, body: { expectedRevision: null } };
+        }
+        if (typeof expectedRevision === 'number') {
+          return { method: 'DELETE', path, query: `?expectedRevision=${encodeURIComponent(String(expectedRevision))}` };
+        }
+        return { method: 'DELETE', path };
+      }),
+    },
+    {
+      name: 'set_host_alias',
+      description: `Set or clear (displayName: null) the human-friendly alias for a Managed Host. ${POLICY_NOTE}`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentId: NON_EMPTY_STRING_SCHEMA,
+          displayName: { type: ['string', 'null'] },
+        },
+        required: ['agentId', 'displayName'],
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => ({
+        method: 'PATCH',
+        path: `/api/hosts/${encodePathSegment(a['agentId'], 'agentId')}/alias`,
+        body: { displayName: a['displayName'] },
+      })),
+    },
+    {
+      name: 'list_host_access',
+      description: `List Hub-side operator access grants configured for a Managed Host. ${POLICY_NOTE}`,
+      inputSchema: {
+        type: 'object',
+        properties: { agentId: NON_EMPTY_STRING_SCHEMA },
+        required: ['agentId'],
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => ({
+        method: 'GET',
+        path: `/api/hosts/${encodePathSegment(a['agentId'], 'agentId')}/access`,
+      })),
+    },
+    {
+      name: 'grant_host_access',
+      description:
+        'Grant Hub-side operator access on a Managed Host to a subjectKind/subjectId with accessRole (the Hub is the enforcement of record for legal subjectKind and accessRole values). ' +
+        POLICY_NOTE,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentId: NON_EMPTY_STRING_SCHEMA,
+          subjectKind: NON_EMPTY_STRING_SCHEMA,
+          subjectId: NON_EMPTY_STRING_SCHEMA,
+          accessRole: NON_EMPTY_STRING_SCHEMA,
+        },
+        required: ['agentId', 'subjectKind', 'subjectId', 'accessRole'],
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => ({
+        method: 'POST',
+        path: `/api/hosts/${encodePathSegment(a['agentId'], 'agentId')}/access`,
+        body: {
+          subjectKind: a['subjectKind'],
+          subjectId: a['subjectId'],
+          accessRole: a['accessRole'],
+        },
+      })),
+    },
+    {
+      name: 'revoke_host_access',
+      description: `Revoke Hub-side operator access on a Managed Host for a subjectKind and subjectId. ${POLICY_NOTE}`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentId: NON_EMPTY_STRING_SCHEMA,
+          subjectKind: NON_EMPTY_STRING_SCHEMA,
+          subjectId: NON_EMPTY_STRING_SCHEMA,
+        },
+        required: ['agentId', 'subjectKind', 'subjectId'],
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => ({
+        method: 'DELETE',
+        path: `/api/hosts/${encodePathSegment(a['agentId'], 'agentId')}/access`,
+        query: `?subjectKind=${encodeQueryParam(a['subjectKind'], 'subjectKind')}&subjectId=${encodeQueryParam(a['subjectId'], 'subjectId')}`,
+      })),
+    },
+    {
+      name: 'list_shift_presets',
+      description: `List reusable managed shift presets configured on the Hub. Presets never override host bounds; ${POLICY_NOTE}`,
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      handler: passthrough(deps, () => ({ method: 'GET', path: '/api/shift-presets' })),
+    },
+    {
+      name: 'create_shift_preset',
+      description: `Create a reusable managed shift preset on the Hub with crews, optional description, scopes, rosterOverrides, and concurrency caps. ${POLICY_NOTE}`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: NON_EMPTY_STRING_SCHEMA,
+          description: { type: ['string', 'null'] },
+          crews: { type: 'array', items: NON_EMPTY_STRING_SCHEMA },
+          scopes: { type: 'array', items: NON_EMPTY_STRING_SCHEMA },
+          rosterOverrides: ROSTER_OVERRIDES_SCHEMA,
+          maxConcurrentAgents: { type: ['integer', 'null'], minimum: 1 },
+          dispatchCap: { type: ['integer', 'null'], minimum: 1 },
+        },
+        required: ['name', 'crews'],
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => ({ method: 'POST', path: '/api/shift-presets', body: a })),
+    },
+    {
+      name: 'update_shift_preset',
+      description: `Update an existing managed shift preset on the Hub by presetId. ${POLICY_NOTE}`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          presetId: NON_EMPTY_STRING_SCHEMA,
+          name: NON_EMPTY_STRING_SCHEMA,
+          description: { type: ['string', 'null'] },
+          crews: { type: 'array', items: NON_EMPTY_STRING_SCHEMA },
+          scopes: { type: 'array', items: NON_EMPTY_STRING_SCHEMA },
+          rosterOverrides: ROSTER_OVERRIDES_SCHEMA,
+          maxConcurrentAgents: { type: ['integer', 'null'], minimum: 1 },
+          dispatchCap: { type: ['integer', 'null'], minimum: 1 },
+        },
+        required: ['presetId', 'name', 'crews'],
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => {
+        const { presetId, ...body } = a;
+        return {
+          method: 'PATCH',
+          path: `/api/shift-presets/${encodePathSegment(presetId, 'presetId')}`,
+          body,
+        };
+      }),
+    },
+    {
+      name: 'delete_shift_preset',
+      description: `Delete a managed shift preset on the Hub by presetId. ${POLICY_NOTE}`,
+      inputSchema: {
+        type: 'object',
+        properties: { presetId: NON_EMPTY_STRING_SCHEMA },
+        required: ['presetId'],
+        additionalProperties: false,
+      },
+      handler: passthrough(deps, (a) => ({
+        method: 'DELETE',
+        path: `/api/shift-presets/${encodePathSegment(a['presetId'], 'presetId')}`,
+      })),
+    },
+  ];
+}
+
 // ---- enrollment capability gate (Decision 7) --------------------------------
 
 /** The probe deadline; `OWENLOOP_MCP_PROBE_TIMEOUT_MS` overrides the 3000ms default. */
@@ -1344,7 +1678,12 @@ export async function runMcpCommand(io: McpIo, opts: { hubFlag?: string }): Prom
   const origin = resolveMcpOrigin(io, opts.hubFlag);
   const deps: McpDeps = { io, origin, repoScope: resolveRepoScope(io) };
 
-  const tools = [...buildBaselineTools(deps), createAgentTool(deps), ...buildCrewTools(deps)];
+  const tools = [
+    ...buildBaselineTools(deps),
+    createAgentTool(deps),
+    ...buildCrewTools(deps),
+    ...buildHostTools(deps),
+  ];
   if (await shouldRegisterEnrollment(deps)) tools.push(stageEnrollmentTool(deps));
 
   const server = createMcpServer({
