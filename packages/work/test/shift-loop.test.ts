@@ -5930,3 +5930,102 @@ test('all-braked workflow lifts suppression immediately when inbox.eligible incr
   assert.equal(targetedCalls, 5, 'clearStepBrakes must clear workflow brake suppression');
   assert.deepEqual(spawns.map((s) => s.run), ['run_a1', 'run_b1', 'run_a3']);
 });
+
+test('expiring one workflow brake preserves another workflow pending brake wakeup across unchanged wakes', async () => {
+  cacheCommandBundle();
+  let monotonic = 0;
+  let wakeChanged = true;
+  let cursor = 1;
+  const targetedByWf: Record<string, number> = { wfA: 0, wfB: 0 };
+  const ordersByWf: Record<string, WorkOrder[]> = {
+    wfA: [wo('run_a1', 'cmd')],
+    wfB: [wo('run_b1', 'cmd')],
+  };
+  const hub: HubClient = {
+    async wake() { return { text: 'ok', changed: wakeChanged, cursor }; },
+    async whatsNext(req) {
+      if (req.workflow === undefined) {
+        return {
+          text: 'ok',
+          instances: [
+            { workflow: 'wfA', def: 'demo', done: false, eligible: 1, blocked: 0, owedSeededInputs: [] },
+            { workflow: 'wfB', def: 'demo', done: false, eligible: 1, blocked: 0, owedSeededInputs: [] },
+          ],
+        };
+      }
+      targetedByWf[req.workflow] = (targetedByWf[req.workflow] ?? 0) + 1;
+      return { text: 'ok', workflow: req.workflow, def: 'demo', orders: ordersByWf[req.workflow] ?? [] };
+    },
+    async getOrder() { throw new Error('unused'); },
+    async heartbeat() { throw new Error('unused'); },
+    async release() { return { text: 'ok', released: true }; },
+    async submit() { throw new Error('unused'); },
+    async reject() { throw new Error('unused'); },
+    async ask() { throw new Error('unused'); },
+    async requestApproval() { throw new Error('unused'); },
+    async answerApproval() { throw new Error('unused'); },
+    async listPendingApprovals() { throw new Error('unused'); },
+    async reportResolution() { throw new Error('unused'); },
+    async whoami() { throw new Error('unused'); },
+    async presencePing() { return { text: 'ok', ok: true, name: 'shift', lastSeen: 0 }; },
+    async putFileArtifact() { throw new Error('unused'); },
+  };
+  const { spawner, spawns } = fakeSpawner();
+  const loop = createShiftLoop(baseOpts(hub, spawner, {
+    cap: 4,
+    monotonicNow: () => monotonic,
+    isAlive: () => false,
+  }));
+
+  // Initial dispatch for both wfA and wfB.
+  await loop.iterate();
+  assert.deepEqual(spawns.map((s) => s.run).sort(), ['run_a1', 'run_b1']);
+
+  // wfA fails at t=0 (2s brake -> nextAllowedAt=2000).
+  loop.noteWorkerFailure({
+    workflow: 'wfA',
+    run: 'run_a1',
+    step: 'cmd',
+    kind: 'exec',
+    executable: '/usr/bin/node',
+    exitStatus: 1,
+    signal: null,
+    message: 'exited 1',
+  });
+  // wfB fails at t=500 (2s brake -> nextAllowedAt=2500).
+  monotonic = 500;
+  loop.noteWorkerFailure({
+    workflow: 'wfB',
+    run: 'run_b1',
+    step: 'cmd',
+    kind: 'exec',
+    executable: '/usr/bin/node',
+    exitStatus: 1,
+    signal: null,
+    message: 'exited 1',
+  });
+
+  // Sweep at t=600 observes both braked and arms workflowBrakeCooldown for both (2000 and 2500).
+  monotonic = 600;
+  ordersByWf['wfA'] = [wo('run_a2', 'cmd')];
+  ordersByWf['wfB'] = [wo('run_b2', 'cmd')];
+  cursor = 2;
+  await loop.iterate();
+  assert.equal(targetedByWf['wfA'], 2);
+  assert.equal(targetedByWf['wfB'], 2);
+
+  // At t=2000 with unchanged wake: wfA brake expires and dispatches, while wfB stays suppressed.
+  monotonic = 2_000;
+  wakeChanged = false;
+  await loop.iterate();
+  assert.equal(targetedByWf['wfA'], 3, 'wfA should wake and dispatch at t=2000');
+  assert.equal(targetedByWf['wfB'], 2, 'wfB must remain suppressed until t=2500');
+  assert.ok(spawns.some((s) => s.run === 'run_a2'));
+  assert.equal(spawns.some((s) => s.run === 'run_b2'), false);
+
+  // At t=2500 with unchanged wake: wfB brake wakeup must have been preserved and dispatch run_b2!
+  monotonic = 2_500;
+  await loop.iterate();
+  assert.equal(targetedByWf['wfB'], 3, 'wfB brake wakeup must survive wfA expiry');
+  assert.ok(spawns.some((s) => s.run === 'run_b2'));
+});

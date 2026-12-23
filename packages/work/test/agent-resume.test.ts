@@ -20,7 +20,7 @@
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -46,6 +46,7 @@ import {
 import {
   appendSession,
   latestForTask,
+  readSessions,
   sessionsPath,
   type SessionRecord,
 } from '../src/harness/session-store.ts';
@@ -954,4 +955,39 @@ test('a clean resumed turn resets prior idleTimeoutCount back to 0 on submit', a
   assert.equal(ran.records[0]?.idleTimeoutCount, 1, 'active resume record carries prior streak before turn completes');
   assert.equal(ran.records[ran.records.length - 1]?.status, 'submitted');
   assert.equal(ran.records[ran.records.length - 1]?.idleTimeoutCount, undefined, 'clean submit resets idleTimeoutCount');
+});
+
+test('sessions.jsonl persists valid idleTimeoutCount and skips malformed negative/non-integer values', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-session-idle-'));
+  try {
+    const file = sessionsPath(dir);
+    appendSession(file, priorSession({ key: 'k', attempt: 1, idleTimeoutCount: 2, status: 'dead' }));
+    const warnings: string[] = [];
+    const rows = readSessions(file, { warn: (l) => warnings.push(l) });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.idleTimeoutCount, 2);
+    assert.deepEqual(warnings, []);
+
+    const loaded = latestForTask(file, { workflow: 'wf1', step: 'builder', key: 'k' });
+    assert.ok(loaded !== null);
+    assert.equal(loaded.idleTimeoutCount, 2);
+
+    // Malformed idleTimeoutCount rows (negative, float, string) are skipped without corrupting valid history.
+    for (const bad of [-1, 1.5, '2']) {
+      appendFileSync(
+        file,
+        `${JSON.stringify({ ...priorSession({ key: 'k', attempt: 2 }), idleTimeoutCount: bad })}\n`,
+        'utf8',
+      );
+    }
+    const readWarnings: string[] = [];
+    const validRows = readSessions(file, { warn: (l) => readWarnings.push(l) });
+    assert.equal(validRows.length, 1);
+    assert.equal(validRows[0]?.attempt, 1);
+    assert.equal(validRows[0]?.idleTimeoutCount, 2);
+    assert.equal(readWarnings.length, 3);
+    assert.ok(readWarnings.every((w) => w.includes('idleTimeoutCount')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
