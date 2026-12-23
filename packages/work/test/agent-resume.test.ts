@@ -1345,6 +1345,10 @@ test('sessions.jsonl persists normalized consumedFingerprint, allows legacy omis
   assert.deepEqual(normalized, { a: 1, m: 0, z: 2 });
   assert.deepEqual(Object.keys(normalized!), ['a', 'm', 'z'], 'keys are sorted in code-point order');
 
+  const zeroNormalized = normalizeConsumedFingerprint({ plan: -0 });
+  assert.ok(zeroNormalized !== undefined);
+  assert.equal(Object.is(zeroNormalized['plan'], 0), true, '-0 is normalized to +0');
+
   const protoInput = JSON.parse('{"__proto__":1,"plan":3}') as unknown;
   const protoNormalized = normalizeConsumedFingerprint(protoInput);
   assert.ok(protoNormalized !== undefined);
@@ -1692,9 +1696,11 @@ test('failed deliver without submit leaves consumedFingerprint un-advanced so ne
 
 test('mid-turn lease completion during in-flight deliver advances consumedFingerprint on submitted row', async () => {
   let resolveDeliver: (() => void) | undefined;
-  let signalDeliveredStart: (() => void) | undefined;
+  let signalDeliverStarted: (() => void) | undefined;
+  let deliverResolved = false;
+  let observedSubmittedBeforeDeliver = false;
   const deliverStarted = new Promise<void>((r) => {
-    signalDeliveredStart = r;
+    signalDeliverStarted = r;
   });
   const adapter: HarnessAdapter = {
     id: 'fake',
@@ -1704,37 +1710,109 @@ test('mid-turn lease completion during in-flight deliver advances consumedFinger
       throw new Error('start must not be called on resume');
     },
     async deliver(): Promise<void> {
-      signalDeliveredStart?.();
+      signalDeliverStarted?.();
       await new Promise<void>((r) => {
         resolveDeliver = r;
       });
+      deliverResolved = true;
     },
     async stop(): Promise<void> {
-      resolveDeliver?.();
+      // Intentionally leave deliver() pending so chooseTurn() cannot run markDelivered()
+      // ahead of the mid-turn record('submitted') transition.
     },
   };
 
   const initialResponse = rejectedOrder({ reasons: [], consumedFingerprint: { plan: 5 } });
-  const ran = await runLoop({
-    adapter,
+  try {
+    const ran = await runLoop({
+      adapter,
+      prev: priorSession({ status: 'submitted', consumedFingerprint: { plan: 4 } }),
+      onSessionRecord: (record) => {
+        if (record.status === 'submitted') {
+          assert.equal(deliverResolved, false, 'deliver() must still be in flight when submitted is recorded');
+          assert.deepEqual(record.consumedFingerprint, { plan: 5 });
+          observedSubmittedBeforeDeliver = true;
+        }
+      },
+      leaseFactory: (leaseOpts) => ({
+        async run() {
+          leaseOpts.onOrder?.(initialResponse);
+          await deliverStarted;
+          return 'completed' as const;
+        },
+        stop() {},
+      }),
+    });
+
+    assert.equal(deliverResolved, false, 'deliver() remained pending until after runLoop settled');
+    assert.equal(observedSubmittedBeforeDeliver, true);
+    assert.equal(ran.outcome, 'submitted');
+    assert.deepEqual(ran.records.map((r) => r.status), ['active', 'submitted']);
+    assert.deepEqual(ran.records[0]?.consumedFingerprint, { plan: 4 }, 'pre-deliver active row carries prior fingerprint');
+    assert.deepEqual(
+      ran.records[1]?.consumedFingerprint,
+      { plan: 5 },
+      'mid-turn submitted row must advance consumedFingerprint even before deliver resolves',
+    );
+  } finally {
+    resolveDeliver?.();
+  }
+});
+
+test('non-resume deliver failure followed by hub-confirmed or lease-confirmed submit still advances consumedFingerprint', async () => {
+  // (a) deliver() throws (markDelivered() never runs), then confirm poll observes hub outcome 'submitted'.
+  const hubConfirmed = await runLoop({
+    adapter: brokenDeliverAdapter(),
+    prev: priorSession({ status: 'submitted', deliveredReasonAt: 100, consumedFingerprint: { plan: 4 } }),
+    responses: [
+      rejectedOrder({ reasons: [], consumedFingerprint: { plan: 5 } }),
+      rejectedOrder({ reasons: [], claimed: false, outcome: 'green' }),
+    ],
+  });
+
+  assert.equal(hubConfirmed.outcome, 'submitted');
+  assert.match(hubConfirmed.outs.join('\n'), /submitted \(confirmed by the hub\)/);
+  assert.deepEqual(hubConfirmed.records.map((r) => r.status), ['active', 'turn-ended', 'submitted']);
+  assert.deepEqual(hubConfirmed.records[0]?.consumedFingerprint, { plan: 4 }, 'pre-deliver active keeps prior fingerprint');
+  assert.deepEqual(hubConfirmed.records[1]?.consumedFingerprint, { plan: 4 }, 'turn-ended after failed deliver keeps prior fingerprint');
+  assert.deepEqual(
+    hubConfirmed.records[2]?.consumedFingerprint,
+    { plan: 5 },
+    'hub-confirmed submitted advances consumedFingerprint even though deliver threw',
+  );
+
+  // (b) deliver() throws (markDelivered() never runs), then lease reports 'completed' during confirm phase.
+  let signalTurnEnded: (() => void) | undefined;
+  const turnEndedRecorded = new Promise<void>((r) => {
+    signalTurnEnded = r;
+  });
+  const stillHeld = rejectedOrder({ reasons: [], consumedFingerprint: { plan: 5 } });
+  const leaseConfirmed = await runLoop({
+    adapter: brokenDeliverAdapter(),
     prev: priorSession({ status: 'submitted', consumedFingerprint: { plan: 4 } }),
+    responses: [stillHeld, stillHeld],
+    onSessionRecord: (record) => {
+      if (record.status === 'turn-ended') signalTurnEnded?.();
+    },
     leaseFactory: (leaseOpts) => ({
       async run() {
-        leaseOpts.onOrder?.(initialResponse);
-        await deliverStarted;
+        leaseOpts.onOrder?.(stillHeld);
+        await turnEndedRecorded;
         return 'completed' as const;
       },
       stop() {},
     }),
   });
 
-  assert.equal(ran.outcome, 'submitted');
-  assert.deepEqual(ran.records.map((r) => r.status), ['active', 'submitted']);
-  assert.deepEqual(ran.records[0]?.consumedFingerprint, { plan: 4 }, 'pre-deliver active row carries prior fingerprint');
+  assert.equal(leaseConfirmed.outcome, 'submitted');
+  assert.match(leaseConfirmed.outs.join('\n'), /submitted \(the lease loop observed the hub outcome\)/);
+  assert.deepEqual(leaseConfirmed.records.map((r) => r.status), ['active', 'turn-ended', 'submitted']);
+  assert.deepEqual(leaseConfirmed.records[0]?.consumedFingerprint, { plan: 4 });
+  assert.deepEqual(leaseConfirmed.records[1]?.consumedFingerprint, { plan: 4 });
   assert.deepEqual(
-    ran.records[1]?.consumedFingerprint,
+    leaseConfirmed.records[2]?.consumedFingerprint,
     { plan: 5 },
-    'mid-turn submitted row must advance consumedFingerprint even before deliver resolves',
+    'lease-confirmed submitted during confirm advances consumedFingerprint even though deliver threw',
   );
 });
 

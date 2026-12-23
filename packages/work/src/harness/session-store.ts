@@ -239,7 +239,7 @@ export function normalizeConsumedFingerprint(value: unknown): Record<string, num
     const entry = record[key];
     if (typeof entry !== 'number' || !Number.isSafeInteger(entry) || entry < 0) return undefined;
     Object.defineProperty(normalized, key, {
-      value: entry,
+      value: entry === 0 ? 0 : entry,
       enumerable: true,
       writable: true,
       configurable: true,
