@@ -89,7 +89,7 @@ interface Frame {
   result?: {
     content?: Array<{ type: string; text: string }>;
     isError?: boolean;
-    tools?: Array<{ name: string; description?: string }>;
+    tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
     serverInfo?: { version: string };
   };
   error?: { code: number; message: string };
@@ -131,7 +131,7 @@ function resultJson(frame: Frame): unknown {
 
 // ---- handshake + tool advertising -------------------------------------------
 
-test('mcp: handshake advertises 34 tools (29 baseline + create_agent + 4 crew tools); stage_enrollment is hidden when the probe 404s', async () => {
+test('mcp: handshake advertises 47 tools (29 baseline + create_agent + 4 crew + 13 host tools); stage_enrollment is hidden when the probe 404s', async () => {
   // Probe hits POST /api/stage_enrollment → 404 (route unregistered) → hidden.
   const routes: Record<string, RouteHandler> = { 'POST /api/stage_enrollment': () => ({ status: 404, json: { error: 'not_found' } }) };
   const { fetch } = routedFetch(routes);
@@ -143,9 +143,10 @@ test('mcp: handshake advertises 34 tools (29 baseline + create_agent + 4 crew to
   const serverInfo = frames[0]!.result!.serverInfo!;
   assert.notEqual(serverInfo.version, '0.0.1');
   assert.equal(serverInfo.version, PACKAGE_VERSION);
-  const names = frames[1]!.result!.tools!.map((x) => x.name);
+  const tools = frames[1]!.result!.tools!;
+  const names = tools.map((x) => x.name);
   assert.ok(names.includes('whats_next_commands_v1'));
-  assert.equal(names.length, 34, names.join(','));
+  assert.equal(names.length, 47, names.join(','));
   assert.ok(names.includes('create_agent'));
   assert.ok(!names.includes('stage_enrollment'));
   // Sanity: the baseline names are all present.
@@ -156,7 +157,34 @@ test('mcp: handshake advertises 34 tools (29 baseline + create_agent + 4 crew to
   for (const n of ['list_crews', 'create_crew', 'add_crew_member', 'remove_crew_member']) {
     assert.ok(names.includes(n), `missing ${n}`);
   }
-  const listWorkflows = frames[1]!.result!.tools!.find((tool) => tool.name === 'list_workflows');
+  // All 13 Managed Host / Managed Shift / Alias / Access / Shift Preset tools are registered,
+  // carry closed root schemas, and state local host-policy.json ceiling enforcement.
+  const hostTools = [
+    'list_hosts',
+    'get_host',
+    'upsert_managed_shift',
+    'set_managed_shift_state',
+    'delete_managed_shift',
+    'set_host_alias',
+    'list_host_access',
+    'grant_host_access',
+    'revoke_host_access',
+    'list_shift_presets',
+    'create_shift_preset',
+    'update_shift_preset',
+    'delete_shift_preset',
+  ];
+  for (const n of hostTools) {
+    const tool = tools.find((candidate) => candidate.name === n);
+    assert.ok(tool, `missing ${n}`);
+    assert.equal(tool.inputSchema?.['additionalProperties'], false, `${n} root schema must set additionalProperties: false`);
+    assert.match(
+      tool.description ?? '',
+      /host-policy\.json.*read-only.*enforced by the Hub and local host daemon/u,
+      `${n} description must note local host-policy.json read-only ceiling enforcement`,
+    );
+  }
+  const listWorkflows = tools.find((tool) => tool.name === 'list_workflows');
   assert.equal(listWorkflows?.description, 'Discover published workflow definitions and decide which one fits a task.');
   // Regression guard for the human's deliberate exclusion decision (see buildCrewTools).
   assert.ok(!names.includes('delete_crew'), 'delete_crew must never be advertised on this server');
@@ -169,6 +197,7 @@ test('mcp: stage_enrollment gating — env override 1 shows it, 0 hides it, and 
     const t = makeIo({ fetch, env: { OWENLOOP_MCP_ENROLLMENT: '1' } });
     seedHuman(t);
     const { frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [INIT, LIST]);
+    assert.equal(frames[1]!.result!.tools!.length, 48, '47 tools + stage_enrollment when enabled');
     assert.ok(frames[1]!.result!.tools!.some((x) => x.name === 'stage_enrollment'));
     assert.equal(calls.length, 0, 'no probe when the env override decides');
   }
@@ -1677,4 +1706,422 @@ test('mcp: get_run_routing, list_routing_alerts, and list_attention wrap read-on
     text: 'attention ok',
     items: [{ kind: 'stalled', workflow: 'wf_abc' }],
   });
+});
+
+// ---- managed host, shift, alias, access, and shift preset tools -------------
+
+test('mcp: managed host and managed shift tools dispatch exact HTTP methods, encoded paths, query strings, and bodies', async () => {
+  const routes: Record<string, RouteHandler> = {
+    'GET /api/hosts': () => ({ status: 200, json: { hosts: [{ agentId: 'agt_1', displayName: 'Studio' }] } }),
+    'GET /api/hosts/agt%2F1%3Fx%3D1': () => ({ status: 200, json: { host: { agentId: 'agt/1?x=1' } } }),
+    'POST /api/hosts/agt%2F1/shifts': (req) => ({ status: 200, json: { saved: JSON.parse(req.body ?? '{}') } }),
+    'POST /api/hosts/agt%2F1/shifts/sh%3F2%23x/state': (req) => ({ status: 200, json: { state: JSON.parse(req.body ?? '{}') } }),
+    'DELETE /api/hosts/agt%2F1/shifts/sh%3F2%23x': (req) => {
+      if (req.url.search === '?expectedRevision=4') return { status: 200, json: { deleted: true, mode: 'query-4' } };
+      if (req.url.search === '?expectedRevision=0') return { status: 200, json: { deleted: true, mode: 'query-0' } };
+      if (req.body !== undefined) return { status: 200, json: { deleted: true, body: JSON.parse(req.body) } };
+      return { status: 200, json: { deleted: true, mode: 'omitted' } };
+    },
+  };
+  const { fetch, calls } = routedFetch(routes);
+  const t = makeIo({ fetch, env: { OWENLOOP_MCP_ENROLLMENT: '0' } });
+  seedHuman(t);
+
+  const fullShift = {
+    agentId: 'agt/1',
+    shiftId: 'sh_1',
+    name: 'primary',
+    desiredState: 'running',
+    crews: ['eng'],
+    scopes: ['owenloop'],
+    rosterOverrides: {
+      'build:deep': [{ harness: 'codex', model: 'gpt-5', effort: 'high' }],
+      review: [{ harness: 'claude', model: 'sonnet', effort: 'medium' }],
+    },
+    presetId: 'pre_1',
+    maxConcurrentAgents: 3,
+    dispatchCap: 2,
+    expectedRevision: 5,
+  };
+
+  const { code, frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [
+    INIT,
+    call(3, 'list_hosts', {}),
+    call(4, 'get_host', { agentId: 'agt/1?x=1' }),
+    call(5, 'upsert_managed_shift', { agentId: 'agt/1', name: 'minimal', crews: ['eng'] }),
+    call(6, 'upsert_managed_shift', fullShift),
+    call(7, 'upsert_managed_shift', {
+      agentId: 'agt/1',
+      name: 'nullable',
+      crews: ['eng'],
+      presetId: null,
+      maxConcurrentAgents: null,
+      dispatchCap: null,
+      expectedRevision: null,
+    }),
+    call(8, 'set_managed_shift_state', { agentId: 'agt/1', shiftId: 'sh?2#x', desiredState: 'draining' }),
+    call(9, 'set_managed_shift_state', { agentId: 'agt/1', shiftId: 'sh?2#x', desiredState: 'stopped', expectedRevision: 7 }),
+    call(10, 'set_managed_shift_state', { agentId: 'agt/1', shiftId: 'sh?2#x', desiredState: 'running', expectedRevision: null }),
+    call(11, 'delete_managed_shift', { agentId: 'agt/1', shiftId: 'sh?2#x' }),
+    call(12, 'delete_managed_shift', { agentId: 'agt/1', shiftId: 'sh?2#x', expectedRevision: 4 }),
+    call(13, 'delete_managed_shift', { agentId: 'agt/1', shiftId: 'sh?2#x', expectedRevision: 0 }),
+    call(14, 'delete_managed_shift', { agentId: 'agt/1', shiftId: 'sh?2#x', expectedRevision: null }),
+  ]);
+
+  assert.equal(code, 0, t.err.join('\n'));
+  const byId = (id: number): Frame => frames.find((f) => f.id === id)!;
+
+  assert.deepEqual(resultJson(byId(3)), { hosts: [{ agentId: 'agt_1', displayName: 'Studio' }] });
+  assert.deepEqual(resultJson(byId(4)), { host: { agentId: 'agt/1?x=1' } });
+  assert.deepEqual(resultJson(byId(5)), { saved: { name: 'minimal', crews: ['eng'] } });
+  const { agentId: _omitted, ...expectedFullBody } = fullShift;
+  void _omitted;
+  assert.deepEqual(resultJson(byId(6)), { saved: expectedFullBody });
+  assert.deepEqual(resultJson(byId(7)), {
+    saved: { name: 'nullable', crews: ['eng'], presetId: null, maxConcurrentAgents: null, dispatchCap: null, expectedRevision: null },
+  });
+  assert.deepEqual(resultJson(byId(8)), { state: { desiredState: 'draining' } });
+  assert.deepEqual(resultJson(byId(9)), { state: { desiredState: 'stopped', expectedRevision: 7 } });
+  assert.deepEqual(resultJson(byId(10)), { state: { desiredState: 'running', expectedRevision: null } });
+  assert.equal(byId(11).result!.isError, undefined);
+  assert.deepEqual(resultJson(byId(11)), { deleted: true, mode: 'omitted' });
+  assert.deepEqual(resultJson(byId(12)), { deleted: true, mode: 'query-4' });
+  assert.deepEqual(resultJson(byId(13)), { deleted: true, mode: 'query-0' });
+  assert.deepEqual(resultJson(byId(14)), { deleted: true, body: { expectedRevision: null } });
+
+  // Verify wire-level HTTP methods, percent-encoded paths, query strings, and bodies.
+  assert.equal(calls.length, 12);
+  assert.equal(calls[0]!.method, 'GET');
+  assert.equal(calls[0]!.pathname, '/api/hosts');
+  assert.equal(calls[0]!.body, undefined);
+
+  assert.equal(calls[1]!.method, 'GET');
+  assert.equal(calls[1]!.pathname, '/api/hosts/agt%2F1%3Fx%3D1');
+  assert.equal(new URL(calls[1]!.url).search, '');
+  assert.equal(calls[1]!.body, undefined);
+
+  // upsert_managed_shift must never include agentId or omitted optional keys.
+  assert.equal(calls[2]!.method, 'POST');
+  assert.equal(calls[2]!.pathname, '/api/hosts/agt%2F1/shifts');
+  assert.deepEqual(JSON.parse(calls[2]!.body!), { name: 'minimal', crews: ['eng'] });
+  assert.equal('agentId' in JSON.parse(calls[3]!.body!), false);
+  assert.deepEqual(JSON.parse(calls[3]!.body!), expectedFullBody);
+
+  // set_managed_shift_state encodes both agentId and shiftId and preserves optional expectedRevision.
+  assert.equal(calls[5]!.method, 'POST');
+  assert.equal(calls[5]!.pathname, '/api/hosts/agt%2F1/shifts/sh%3F2%23x/state');
+  assert.equal(new URL(calls[5]!.url).search, '');
+  assert.deepEqual(JSON.parse(calls[5]!.body!), { desiredState: 'draining' });
+  assert.deepEqual(JSON.parse(calls[6]!.body!), { desiredState: 'stopped', expectedRevision: 7 });
+  assert.deepEqual(JSON.parse(calls[7]!.body!), { desiredState: 'running', expectedRevision: null });
+
+  // delete_managed_shift: omitted -> no query/body; numeric -> ?expectedRevision=<n>, no body; null -> JSON body, no query.
+  assert.equal(calls[8]!.method, 'DELETE');
+  assert.equal(calls[8]!.pathname, '/api/hosts/agt%2F1/shifts/sh%3F2%23x');
+  assert.equal(new URL(calls[8]!.url).search, '');
+  assert.equal(calls[8]!.body, undefined);
+
+  assert.equal(calls[9]!.method, 'DELETE');
+  assert.equal(new URL(calls[9]!.url).search, '?expectedRevision=4');
+  assert.equal(calls[9]!.body, undefined);
+
+  assert.equal(calls[10]!.method, 'DELETE');
+  assert.equal(new URL(calls[10]!.url).search, '?expectedRevision=0');
+  assert.equal(calls[10]!.body, undefined);
+
+  assert.equal(calls[11]!.method, 'DELETE');
+  assert.equal(new URL(calls[11]!.url).search, '');
+  assert.equal(calls[11]!.body, '{"expectedRevision":null}');
+});
+
+test('mcp: host alias, host access, and shift preset tools dispatch exact HTTP methods, escaping, and bodies', async () => {
+  const routes: Record<string, RouteHandler> = {
+    'PATCH /api/hosts/agt%2F1/alias': (req) => ({ status: 200, json: { alias: JSON.parse(req.body ?? '{}') } }),
+    'GET /api/hosts/agt%2F1/access': () => ({ status: 200, json: { grants: [{ subjectKind: 'member', subjectId: 'mem_1', accessRole: 'operator' }] } }),
+    'POST /api/hosts/agt%2F1/access': (req) => ({ status: 200, json: { granted: JSON.parse(req.body ?? '{}') } }),
+    'DELETE /api/hosts/agt%2F1/access': (req) => ({ status: 200, json: { revokedSearch: req.url.search } }),
+    'GET /api/shift-presets': () => ({ status: 200, json: { presets: [{ id: 'pre_1', name: 'default' }] } }),
+    'POST /api/shift-presets': (req) => ({ status: 201, json: { created: JSON.parse(req.body ?? '{}') } }),
+    'PATCH /api/shift-presets/pre%2F1%3Fv%3D2': (req) => ({ status: 200, json: { updated: JSON.parse(req.body ?? '{}') } }),
+    'DELETE /api/shift-presets/pre%2F1%23frag': () => ({ status: 200, json: { deleted: true } }),
+  };
+  const { fetch, calls } = routedFetch(routes);
+  const t = makeIo({ fetch, env: { OWENLOOP_MCP_ENROLLMENT: '0' } });
+  seedHuman(t);
+
+  const createPresetPayload = {
+    name: 'build-default',
+    description: 'Default build preset',
+    crews: ['eng'],
+    scopes: ['owenloop'],
+    rosterOverrides: { build: [{ harness: 'codex', model: 'gpt-5', effort: 'high' }] },
+    maxConcurrentAgents: 4,
+    dispatchCap: 2,
+  };
+
+  const { code, frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [
+    INIT,
+    call(3, 'set_host_alias', { agentId: 'agt/1', displayName: 'Studio Mac' }),
+    call(4, 'set_host_alias', { agentId: 'agt/1', displayName: null }),
+    call(5, 'list_host_access', { agentId: 'agt/1' }),
+    call(6, 'grant_host_access', { agentId: 'agt/1', subjectKind: 'member', subjectId: 'mem_1', accessRole: 'operator' }),
+    call(7, 'revoke_host_access', { agentId: 'agt/1', subjectKind: 'member&role=admin', subjectId: 'usr/2#frag?x=1' }),
+    call(8, 'list_shift_presets', {}),
+    call(9, 'create_shift_preset', createPresetPayload),
+    call(10, 'update_shift_preset', {
+      presetId: 'pre/1?v=2',
+      name: 'build-updated',
+      description: null,
+      crews: ['eng'],
+      maxConcurrentAgents: null,
+    }),
+    call(11, 'delete_shift_preset', { presetId: 'pre/1#frag' }),
+  ]);
+
+  assert.equal(code, 0, t.err.join('\n'));
+  const byId = (id: number): Frame => frames.find((f) => f.id === id)!;
+
+  assert.deepEqual(resultJson(byId(3)), { alias: { displayName: 'Studio Mac' } });
+  assert.deepEqual(resultJson(byId(4)), { alias: { displayName: null } });
+  assert.deepEqual(resultJson(byId(5)), { grants: [{ subjectKind: 'member', subjectId: 'mem_1', accessRole: 'operator' }] });
+  assert.deepEqual(resultJson(byId(6)), { granted: { subjectKind: 'member', subjectId: 'mem_1', accessRole: 'operator' } });
+  assert.deepEqual(resultJson(byId(7)), { revokedSearch: '?subjectKind=member%26role%3Dadmin&subjectId=usr%2F2%23frag%3Fx%3D1' });
+  assert.deepEqual(resultJson(byId(8)), { presets: [{ id: 'pre_1', name: 'default' }] });
+  assert.deepEqual(resultJson(byId(9)), { created: createPresetPayload });
+  assert.deepEqual(resultJson(byId(10)), { updated: { name: 'build-updated', description: null, crews: ['eng'], maxConcurrentAgents: null } });
+  assert.equal(byId(11).result!.isError, undefined);
+  assert.deepEqual(resultJson(byId(11)), { deleted: true });
+
+  assert.equal(calls.length, 9);
+  assert.equal(calls[0]!.method, 'PATCH');
+  assert.equal(calls[0]!.pathname, '/api/hosts/agt%2F1/alias');
+  assert.deepEqual(JSON.parse(calls[0]!.body!), { displayName: 'Studio Mac' });
+  assert.equal(calls[1]!.method, 'PATCH');
+  assert.deepEqual(JSON.parse(calls[1]!.body!), { displayName: null });
+
+  assert.equal(calls[2]!.method, 'GET');
+  assert.equal(calls[2]!.pathname, '/api/hosts/agt%2F1/access');
+  assert.equal(calls[2]!.body, undefined);
+
+  assert.equal(calls[3]!.method, 'POST');
+  assert.equal(calls[3]!.pathname, '/api/hosts/agt%2F1/access');
+  assert.deepEqual(JSON.parse(calls[3]!.body!), { subjectKind: 'member', subjectId: 'mem_1', accessRole: 'operator' });
+
+  assert.equal(calls[4]!.method, 'DELETE');
+  assert.equal(calls[4]!.pathname, '/api/hosts/agt%2F1/access');
+  assert.equal(new URL(calls[4]!.url).search, '?subjectKind=member%26role%3Dadmin&subjectId=usr%2F2%23frag%3Fx%3D1');
+  assert.equal(calls[4]!.body, undefined);
+
+  assert.equal(calls[5]!.method, 'GET');
+  assert.equal(calls[5]!.pathname, '/api/shift-presets');
+  assert.equal(calls[5]!.body, undefined);
+
+  assert.equal(calls[6]!.method, 'POST');
+  assert.equal(calls[6]!.pathname, '/api/shift-presets');
+  assert.deepEqual(JSON.parse(calls[6]!.body!), createPresetPayload);
+
+  assert.equal(calls[7]!.method, 'PATCH');
+  assert.equal(calls[7]!.pathname, '/api/shift-presets/pre%2F1%3Fv%3D2');
+  assert.equal('presetId' in JSON.parse(calls[7]!.body!), false, 'presetId must be excluded from PATCH body');
+  assert.deepEqual(JSON.parse(calls[7]!.body!), { name: 'build-updated', description: null, crews: ['eng'], maxConcurrentAgents: null });
+
+  assert.equal(calls[8]!.method, 'DELETE');
+  assert.equal(calls[8]!.pathname, '/api/shift-presets/pre%2F1%23frag');
+  assert.equal(calls[8]!.body, undefined);
+});
+
+test('mcp: DELETE host/preset tools map a real 204 No Content response to a normal empty JSON result', async () => {
+  const seen: Array<{ method: string; pathname: string }> = [];
+  const fetch204 = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input.toString());
+    seen.push({ method: (init?.method ?? 'GET').toUpperCase(), pathname: url.pathname });
+    return new Response(null, { status: 204 });
+  }) as typeof globalThis.fetch;
+  const t = makeIo({ fetch: fetch204, env: { OWENLOOP_MCP_ENROLLMENT: '0' } });
+  seedHuman(t);
+
+  const { code, frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [
+    INIT,
+    call(3, 'delete_managed_shift', { agentId: 'agt_1', shiftId: 'sh_1' }),
+    call(4, 'delete_shift_preset', { presetId: 'pre_1' }),
+  ]);
+
+  assert.equal(code, 0, t.err.join('\n'));
+  for (const id of [3, 4]) {
+    const frame = frames.find((f) => f.id === id)!;
+    assert.equal(frame.result!.isError, undefined, '204 No Content is a normal 2xx result');
+    assert.deepEqual(resultJson(frame), {});
+  }
+  assert.deepEqual(seen, [
+    { method: 'DELETE', pathname: '/api/hosts/agt_1/shifts/sh_1' },
+    { method: 'DELETE', pathname: '/api/shift-presets/pre_1' },
+  ]);
+});
+
+test('mcp: host tools reject invalid schemas, unknown keys, empty/whitespace params, bad rosterOverrides, and dot-segment traversal with zero Hub calls', async () => {
+  const { fetch, calls } = routedFetch({});
+  const t = makeIo({ fetch, env: { OWENLOOP_MCP_ENROLLMENT: '0' } });
+  seedHuman(t);
+
+  const schemaRejectCalls: Array<[number, string, Record<string, unknown>]> = [
+    [3, 'list_hosts', { unexpected: true }],
+    [4, 'get_host', { agentId: '' }],
+    [5, 'get_host', { agentId: '   ' }],
+    [6, 'get_host', { agentId: 'agt_1', extra: 1 }],
+    [7, 'upsert_managed_shift', { agentId: 'agt_1', name: 's1', crews: ['eng'], desiredState: 'paused' }],
+    [8, 'upsert_managed_shift', { agentId: 'agt_1', name: 's1', crews: ['eng'], maxConcurrentAgents: 0 }],
+    [9, 'upsert_managed_shift', { agentId: 'agt_1', name: 's1', crews: ['eng'], expectedRevision: -1 }],
+    [10, 'upsert_managed_shift', {
+      agentId: 'agt_1',
+      name: 's1',
+      crews: ['eng'],
+      rosterOverrides: { build: [{ harness: 'codex', model: 'gpt-5' }] },
+    }],
+    [11, 'upsert_managed_shift', {
+      agentId: 'agt_1',
+      name: 's1',
+      crews: ['eng'],
+      rosterOverrides: { build: [{ harness: 'codex', model: 'gpt-5', effort: 'high', unknownKey: true }] },
+    }],
+    [12, 'set_managed_shift_state', { agentId: 'agt_1', shiftId: '   ', desiredState: 'running' }],
+    [13, 'delete_managed_shift', { agentId: 'agt_1', shiftId: 'sh_1', expectedRevision: -2 }],
+    [14, 'set_host_alias', { agentId: 'agt_1' }],
+    [15, 'grant_host_access', { agentId: 'agt_1', subjectKind: ' ', subjectId: 'mem_1', accessRole: 'operator' }],
+    [16, 'revoke_host_access', { agentId: 'agt_1', subjectKind: 'member', subjectId: '' }],
+    [17, 'list_shift_presets', { extra: true }],
+    [18, 'create_shift_preset', { name: 'p1', crews: ['eng'], dispatchCap: 0 }],
+    [19, 'update_shift_preset', { presetId: '  ', name: 'p1', crews: ['eng'] }],
+    [20, 'delete_shift_preset', { presetId: '' }],
+  ];
+
+  const dotSegmentCalls: Array<[number, string, Record<string, unknown>]> = [
+    [30, 'get_host', { agentId: '.' }],
+    [31, 'get_host', { agentId: '..' }],
+    [32, 'upsert_managed_shift', { agentId: '..', name: 's1', crews: ['eng'] }],
+    [33, 'set_managed_shift_state', { agentId: 'agt_1', shiftId: '..', desiredState: 'stopped' }],
+    [34, 'delete_managed_shift', { agentId: 'agt_1', shiftId: '.' }],
+    [35, 'set_host_alias', { agentId: '..', displayName: 'x' }],
+    [36, 'list_host_access', { agentId: '.' }],
+    [37, 'grant_host_access', { agentId: '..', subjectKind: 'member', subjectId: 'mem_1', accessRole: 'operator' }],
+    [38, 'revoke_host_access', { agentId: '..', subjectKind: 'member', subjectId: 'mem_1' }],
+    [39, 'update_shift_preset', { presetId: '..', name: 'p1', crews: ['eng'] }],
+    [40, 'delete_shift_preset', { presetId: '.' }],
+  ];
+
+  const { code, frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [
+    INIT,
+    ...schemaRejectCalls.map(([id, name, args]) => call(id, name, args)),
+    ...dotSegmentCalls.map(([id, name, args]) => call(id, name, args)),
+  ]);
+
+  assert.equal(code, 0, t.err.join('\n'));
+  assert.equal(calls.length, 0, 'invalid schemas and dot-segment traversals must make zero Hub requests');
+  assert.equal(t.err.length, 0, 'validation and dot-segment rejections must not log uncaught errors to stderr');
+
+  for (const [id, name] of schemaRejectCalls) {
+    const frame = frames.find((f) => f.id === id)!;
+    assert.equal(frame.error?.code, -32602, `${name} (id=${id}) must fail locally with JSON-RPC -32602`);
+  }
+  for (const [id, name] of dotSegmentCalls) {
+    const frame = frames.find((f) => f.id === id)!;
+    assert.equal(frame.result?.isError, true, `${name} (id=${id}) must return isError: true for dot-segment traversal`);
+    assert.match(frame.result?.content?.[0]?.text ?? '', /path traversal segments/u);
+  }
+});
+
+test('mcp: all 13 host tools use HUMAN slot without leaking bearer tokens, return loginHint when unauthenticated, and forward non-2xx Hub errors', async () => {
+  const SECRET_BEARER = 'mcpat_human_host_secret_98765';
+  const routes: Record<string, RouteHandler> = {
+    'GET /api/hosts': () => ({ status: 200, json: { hosts: [] } }),
+    'GET /api/hosts/agt_1': () => ({ status: 404, json: { error: 'host_not_found', message: 'host agt_1 not found' } }),
+    'POST /api/hosts/agt_1/shifts': () => ({ status: 422, json: { error: 'policy_ceiling_exceeded', message: 'crews exceed local host-policy.json ceiling' } }),
+    'POST /api/hosts/agt_1/shifts/sh_1/state': () => ({ status: 409, json: { error: 'revision_conflict', message: 'expected revision 1, got 2' } }),
+    'DELETE /api/hosts/agt_1/shifts/sh_1': () => ({ status: 409, json: { error: 'revision_conflict', message: 'shift revision mismatch' } }),
+    'PATCH /api/hosts/agt_1/alias': () => ({ status: 403, json: { error: 'forbidden', message: 'not authorized to rename host' } }),
+    'GET /api/hosts/agt_1/access': () => ({ status: 200, json: { grants: [] } }),
+    'POST /api/hosts/agt_1/access': () => ({ status: 403, json: { error: 'forbidden', message: 'admin required to grant host access' } }),
+    'DELETE /api/hosts/agt_1/access': () => ({ status: 404, json: { error: 'grant_not_found', message: 'access grant not found' } }),
+    'GET /api/shift-presets': () => ({ status: 200, json: { presets: [] } }),
+    'POST /api/shift-presets': () => ({ status: 400, json: { error: 'invalid_preset', message: 'duplicate preset name' } }),
+    'PATCH /api/shift-presets/pre_1': () => ({ status: 404, json: { error: 'preset_not_found', message: 'preset pre_1 not found' } }),
+    'DELETE /api/shift-presets/pre_1': () => ({ status: 409, json: { error: 'preset_in_use', message: 'preset is referenced by active shifts' } }),
+  };
+
+  // Part 1: Authenticated calls across all 13 tools — verify HUMAN Authorization header, error forwarding, and zero token leakage.
+  {
+    const { fetch, calls } = routedFetch(routes);
+    const t = makeIo({ fetch, env: { OWENLOOP_MCP_ENROLLMENT: '0' } });
+    seedHuman(t, ORIGIN, { kind: 'oauth-pasted', accessToken: SECRET_BEARER });
+
+    const { code, frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [
+      INIT,
+      call(3, 'list_hosts', {}),
+      call(4, 'get_host', { agentId: 'agt_1' }),
+      call(5, 'upsert_managed_shift', { agentId: 'agt_1', name: 's1', crews: ['eng'] }),
+      call(6, 'set_managed_shift_state', { agentId: 'agt_1', shiftId: 'sh_1', desiredState: 'draining', expectedRevision: 1 }),
+      call(7, 'delete_managed_shift', { agentId: 'agt_1', shiftId: 'sh_1', expectedRevision: 1 }),
+      call(8, 'set_host_alias', { agentId: 'agt_1', displayName: 'Mac' }),
+      call(9, 'list_host_access', { agentId: 'agt_1' }),
+      call(10, 'grant_host_access', { agentId: 'agt_1', subjectKind: 'member', subjectId: 'mem_1', accessRole: 'operator' }),
+      call(11, 'revoke_host_access', { agentId: 'agt_1', subjectKind: 'member', subjectId: 'mem_1' }),
+      call(12, 'list_shift_presets', {}),
+      call(13, 'create_shift_preset', { name: 'p1', crews: ['eng'] }),
+      call(14, 'update_shift_preset', { presetId: 'pre_1', name: 'p1', crews: ['eng'] }),
+      call(15, 'delete_shift_preset', { presetId: 'pre_1' }),
+    ]);
+
+    assert.equal(code, 0, t.err.join('\n'));
+    assert.equal(calls.length, 13, 'every host tool made exactly one Hub request');
+    for (const c of calls) {
+      assert.equal(c.authorization, `Bearer ${SECRET_BEARER}`, `${c.method} ${c.pathname} must authenticate via HUMAN slot`);
+    }
+    for (const line of t.out) assert.ok(!line.includes(SECRET_BEARER), `bearer token leaked to stdout: ${line}`);
+    for (const line of t.err) assert.ok(!line.includes(SECRET_BEARER), `bearer token leaked to stderr: ${line}`);
+
+    const byId = (id: number): Frame => frames.find((f) => f.id === id)!;
+    assert.equal(byId(4).result!.isError, true);
+    assert.deepEqual(resultJson(byId(4)), { error: 'host_not_found', message: 'host agt_1 not found' });
+    assert.equal(byId(5).result!.isError, true);
+    assert.deepEqual(resultJson(byId(5)), { error: 'policy_ceiling_exceeded', message: 'crews exceed local host-policy.json ceiling' });
+    assert.equal(byId(6).result!.isError, true);
+    assert.deepEqual(resultJson(byId(6)), { error: 'revision_conflict', message: 'expected revision 1, got 2' });
+    assert.equal(byId(7).result!.isError, true);
+    assert.deepEqual(resultJson(byId(7)), { error: 'revision_conflict', message: 'shift revision mismatch' });
+    assert.equal(byId(8).result!.isError, true);
+    assert.deepEqual(resultJson(byId(8)), { error: 'forbidden', message: 'not authorized to rename host' });
+    assert.equal(byId(10).result!.isError, true);
+    assert.deepEqual(resultJson(byId(10)), { error: 'forbidden', message: 'admin required to grant host access' });
+    assert.equal(byId(11).result!.isError, true);
+    assert.deepEqual(resultJson(byId(11)), { error: 'grant_not_found', message: 'access grant not found' });
+    assert.equal(byId(13).result!.isError, true);
+    assert.deepEqual(resultJson(byId(13)), { error: 'invalid_preset', message: 'duplicate preset name' });
+    assert.equal(byId(14).result!.isError, true);
+    assert.deepEqual(resultJson(byId(14)), { error: 'preset_not_found', message: 'preset pre_1 not found' });
+    assert.equal(byId(15).result!.isError, true);
+    assert.deepEqual(resultJson(byId(15)), { error: 'preset_in_use', message: 'preset is referenced by active shifts' });
+  }
+
+  // Part 2: Missing human credential returns non-interactive loginHint with zero network requests across GET/POST/PATCH/DELETE.
+  {
+    const throwingFetch = (async () => {
+      throw new Error('network must not be touched when human credential is missing');
+    }) as typeof globalThis.fetch;
+    const t = makeIo({ fetch: throwingFetch, env: { OWENLOOP_MCP_ENROLLMENT: '0' } });
+
+    const { code, frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [
+      INIT,
+      call(3, 'list_hosts', {}),
+      call(4, 'upsert_managed_shift', { agentId: 'agt_1', name: 's1', crews: ['eng'] }),
+      call(5, 'set_host_alias', { agentId: 'agt_1', displayName: 'Mac' }),
+      call(6, 'delete_shift_preset', { presetId: 'pre_1' }),
+    ]);
+
+    assert.equal(code, 0, t.err.join('\n'));
+    assert.equal(t.openedUrls.length, 0, 'never opens a browser');
+    for (const id of [3, 4, 5, 6]) {
+      const frame = frames.find((f) => f.id === id)!;
+      assert.equal(frame.result!.isError, true);
+      assert.match(frame.result!.content![0]!.text, /owenloop login --hub http:\/\/127\.0\.0\.1:9/u);
+    }
+  }
 });
