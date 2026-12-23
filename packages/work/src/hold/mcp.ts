@@ -54,6 +54,9 @@ import { readContainedFile } from '../contained-path.ts';
 import { normalizeSubmitValue } from '../submit-value.ts';
 import { valueDigestHex } from '../../../../src/crypto/canonical.ts';
 import type { SshProcessAdapter } from '../../../../src/crypto/ssh.ts';
+import { owedSchema } from '../../../../src/model.ts';
+import { summarizeIssues, validateValue } from '../../../../src/schema.ts';
+import type { JsonSchema, StepDef } from '../../../../src/types.ts';
 import type { ConsumedVerifier } from '../consumed-verifier.ts';
 import type { NativeReviewerFeedback, VerifiedReviewerCorrection } from '../hosted/reviewer-feedback.ts';
 import type { TrustedInputAdmission } from '../hosted/trusted-input-admission.ts';
@@ -80,7 +83,7 @@ export interface HoldMcpDeps {
   consumedVerifier?: ConsumedVerifier;
   /** Local definition binding for fields that signed artifact proofs do not cover. */
   modelOrderVerifier?: (order: OrderPacket) => Promise<
-    { ok: true; requiresInputWitness?: true } | { ok: false; reason: string }>;
+    { ok: true; requiresInputWitness?: true; step?: StepDef } | { ok: false; reason: string }>;
   /** Independent Service v2 admission for held input paths, including present ones. */
   trustedInputV2?: { observe(order: OrderPacket, signal?: AbortSignal): Promise<TrustedInputAdmission> };
   reviewerFeedback?: NativeReviewerFeedback;
@@ -113,6 +116,48 @@ export interface HoldMcpMount {
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+function isJsonSchema(value: unknown): value is JsonSchema {
+  return typeof value === 'boolean' || (typeof value === 'object' && value !== null && !Array.isArray(value));
+}
+
+function resolveSubmitSchema(
+  order: OrderPacket,
+  path: string,
+  step: StepDef | undefined,
+): JsonSchema | undefined {
+  // Judge verdicts submit a verdict envelope, not the judged artifact's schema.
+  if (order.judge !== undefined || step?.judges !== undefined) return undefined;
+
+  // Priority 1: locally verified StepDef is authoritative when present.
+  if (step !== undefined && Array.isArray(step.produces)) {
+    const declared = owedSchema(step, path);
+    if (declared === undefined || declared.appliesTo === 'member') return undefined;
+    return declared.schema;
+  }
+
+  // Priority 2: fallback only when no local StepDef was supplied.
+  const owed = order.owes.find((entry) => entry.path === path);
+  if (owed !== undefined && owed.schema !== undefined) {
+    if (owed.schemaAppliesTo === 'member') return undefined;
+    return isJsonSchema(owed.schema) ? owed.schema : undefined;
+  }
+
+  const expectedOutputs = (
+    order as {
+      expected_outputs?: Array<{ path?: unknown; schema?: unknown; schemaAppliesTo?: unknown }>;
+    }
+  ).expected_outputs;
+  if (Array.isArray(expectedOutputs)) {
+    const entry = expectedOutputs.find((item) => item.path === path);
+    if (entry !== undefined && entry.schema !== undefined) {
+      if (entry.schemaAppliesTo === 'member') return undefined;
+      return isJsonSchema(entry.schema) ? entry.schema : undefined;
+    }
+  }
+
+  return undefined;
 }
 
 /**
@@ -207,6 +252,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
   let inputWitnesses: Array<{ path: string; version: number; present: boolean }> | undefined;
   let firstContact: GetOrderResponse | undefined;
   let captured: GetOrderResponse | undefined;
+  let verifiedStep: StepDef | undefined;
   let shownCorrections: { revision: number; digest: string } | undefined;
   // A newer failed observation invalidates requests already awaiting an older
   // witness. Their late completion cannot restore model data or write authority.
@@ -292,6 +338,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
     observationLifetime.abort();
     observationLifetime = new AbortController();
     captured = undefined;
+    verifiedStep = undefined;
     shownCorrections = undefined;
   }
 
@@ -364,6 +411,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
 	const superseded = supersededGuard(requestRevision);
 	if (superseded !== undefined) return superseded;
 	if (!bound.ok) return textResult({ error: bound.reason }, true);
+	verifiedStep = bound.step;
 	// An unconsumed declared input may determine cwd while inputs is empty.
 	// This decision comes only from the local definition, never the packet.
 	v2Required ||= bound.requiresInputWitness === true;
@@ -399,6 +447,7 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
 	return textResult({ error: 'trusted input v2 refusal: claim input observation changed' }, true);
       }
       v2Pin ??= { packetDigest, witnessDigest: observed.witnessDigest };
+      verifiedStep = observed.step?.step;
       inputWitnesses = observed.inputs.map(({ path, version, present }) => ({ path, version, present }));
       return undefined;
     }
@@ -569,6 +618,21 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
 	  return textResult({ error: 'submit path refusal: path is not owed by the bound order' }, true);
 	}
         captured = orderResponse;
+
+        const schema = resolveSubmitSchema(orderResponse.order, path, verifiedStep);
+        if (schema !== undefined) {
+          const check = validateValue(schema, value);
+          if (!check.valid) {
+            return textResult(
+              {
+                error: `submit schema validation failed for "${path}": ${summarizeIssues(check.issues)}`,
+                path,
+                issues: check.issues,
+              },
+              true,
+            );
+          }
+        }
 
         let proof: string | undefined;
         if (deps.origin !== undefined && orderResponse.order !== null) {
