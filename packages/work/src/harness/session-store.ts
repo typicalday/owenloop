@@ -151,6 +151,8 @@ export interface SessionRecord {
   recovery?: RecoveryCheckpoint;
   /** Consecutive idle-timeout failures recorded on this session token. */
   idleTimeoutCount?: number;
+  /** Normalized claim-time consumed input versions (`OrderPacket.consumedFingerprint`), when present. */
+  consumedFingerprint?: Record<string, number>;
   updatedAt: number;
 }
 
@@ -215,6 +217,35 @@ function keyOf(workflow: string, run: string, step: string): string {
 
 function isNonEmptyString(v: unknown): v is string {
   return typeof v === 'string' && v !== '';
+}
+
+/**
+ * Validate and normalize a consumed-input version map (`OrderPacket.consumedFingerprint`).
+ *
+ * Returns a plain object whose own keys are sorted in deterministic code-point
+ * order when `value` is a plain object mapping non-empty path strings to
+ * non-negative safe integers, or `undefined` otherwise (fail-safe: never drops
+ * malformed entries or produces a row that would fail schema validation).
+ */
+export function normalizeConsumedFingerprint(value: unknown): Record<string, number> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return undefined;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const normalized: Record<string, number> = {};
+  for (const key of keys) {
+    if (key === '') return undefined;
+    const entry = record[key];
+    if (typeof entry !== 'number' || !Number.isSafeInteger(entry) || entry < 0) return undefined;
+    Object.defineProperty(normalized, key, {
+      value: entry,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return normalized;
 }
 
 /**
@@ -292,6 +323,9 @@ function firstInvalidSessionRecordField(v: unknown): string | null {
     (typeof r['idleTimeoutCount'] !== 'number' || !Number.isInteger(r['idleTimeoutCount']) || r['idleTimeoutCount'] < 0)
   ) {
     return 'idleTimeoutCount';
+  }
+  if (r['consumedFingerprint'] !== undefined && normalizeConsumedFingerprint(r['consumedFingerprint']) === undefined) {
+    return 'consumedFingerprint';
   }
   if (r['recovery'] !== undefined) {
     if (typeof r['recovery'] !== 'object' || r['recovery'] === null || Array.isArray(r['recovery'])) return 'recovery';
