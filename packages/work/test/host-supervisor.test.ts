@@ -23,7 +23,13 @@ import {
   HOST_POLICY_SNAPSHOT_DIR_NAME,
   hostPolicySnapshotPath,
 } from '../src/host/snapshot.ts';
-import type { HostStatusResponse } from '../src/host/server.ts';
+import {
+  discoverLiveHostSockets,
+  hostSocketPath,
+  startHostStatusServer,
+  type HostStatusResponse,
+  type HostStatusServer,
+} from '../src/host/server.ts';
 import { deriveHostShiftId6 } from '../src/host/validator.ts';
 import type { DesiredShift, HostEnvelope, ObservedShiftReport } from '../src/hub/types.ts';
 import { requestShift, shiftSocketPath } from '../src/shift/client.ts';
@@ -862,48 +868,60 @@ test('host-e2e: supervisor restart applies revoked digest and tightened policy a
 });
 
 test('owenloop host status auto-discovers unique live non-default host, ignores stale sockets, lists multi-host ambiguity, and never falls back on explicit --as', async () => {
-  const hub = await startMockHostHub();
+  const servers: HostStatusServer[] = [];
   try {
     const policyPath = join(root, 'host-policy.json');
     writeValidPolicy(policyPath);
+    const origin = 'https://hub.example.test';
 
-    // Seed non-socket and stale-looking files in baseStateDir to confirm they are ignored non-destructively.
+    // Seed non-socket and unrelated files in baseStateDir plus a real stale AF_UNIX socket
+    // left behind by a SIGKILLed process to confirm discovery is non-destructive.
     const staleRegularPath = join(stateBase, 'host-deadbe.sock');
     const unrelatedPath = join(stateBase, 'host-nothex.sock');
+    const staleUnixPath = hostSocketPath(stateBase, 'stale-kill');
     writeFileSync(staleRegularPath, 'stale', 'utf8');
     writeFileSync(unrelatedPath, 'other', 'utf8');
+    await new Promise<void>((resolveDone, rejectDone) => {
+      const killer = spawn(
+        process.execPath,
+        [
+          '-e',
+          `const net = require('node:net'); const s = net.createServer(); s.listen(${JSON.stringify(staleUnixPath)}, () => process.kill(process.pid, 'SIGKILL'));`,
+        ],
+        { stdio: 'ignore' },
+      );
+      killer.once('error', rejectDone);
+      killer.once('exit', () => resolveDone());
+    });
+    assert.equal(lstatSync(staleUnixPath).isSocket(), true, 'fixture must create a real stale Unix socket');
 
-    // Start a real supervisor under non-default account `work-mac` and SIGKILL a second
-    // supervisor under `stale-kill` so a real stale Unix socket file remains on disk.
-    const staleSup = spawnCli(['host', 'start', '--as', 'stale-kill', '--policy', policyPath, '--origin', hub.origin]);
-    await waitFor(
-      async () => {
-        const res = await runCli(['host', 'status', '--as', 'stale-kill']);
-        return res.code === 0 ? res : undefined;
-      },
-      10_000,
-      'stale-kill supervisor running',
-    );
-    staleSup.child.kill('SIGKILL');
-    await staleSup.done;
+    const srvA = await startHostStatusServer({
+      account: 'work-mac',
+      socketPath: hostSocketPath(stateBase, 'work-mac'),
+      getStatus: () => ({
+        account: 'work-mac',
+        origin,
+        pid: process.pid,
+        startedAt: Date.now(),
+        policyPath,
+        revision: 1,
+        shifts: [],
+      }),
+    });
+    servers.push(srvA);
 
-    const supA = spawnCli(['host', 'start', '--as', 'work-mac', '--policy', policyPath, '--origin', hub.origin]);
-    await waitFor(
-      async () => {
-        const res = await runCli(['host', 'status', '--as', 'work-mac']);
-        return res.code === 0 ? res : undefined;
-      },
-      10_000,
-      'work-mac supervisor running',
-    );
+    // Direct helper check: returns only the live host and leaves stale entries untouched.
+    const liveOne = await discoverLiveHostSockets(stateBase);
+    assert.deepEqual(liveOne.map((d) => d.status.account), ['work-mac']);
+    assert.equal(existsSync(staleRegularPath), true, 'auto-discovery must be non-destructive');
+    assert.equal(existsSync(staleUnixPath), true, 'auto-discovery must not unlink stale Unix sockets');
 
     // 1. Omitting --as when default socket is absent auto-discovers the single live host (exit 0 JSON).
     const autoRes = await runCli(['host', 'status']);
     assert.equal(autoRes.code, 0, autoRes.stderr);
     const autoStatus = JSON.parse(autoRes.stdout) as HostStatusResponse;
     assert.equal(autoStatus.account, 'work-mac');
-    assert.equal(autoStatus.origin, hub.origin);
-    assert.equal(existsSync(staleRegularPath), true, 'auto-discovery must be non-destructive');
+    assert.equal(autoStatus.origin, origin);
 
     // 2. Explicit --as for a missing account NEVER falls back to work-mac.
     const explicitMiss = await runCli(['host', 'status', '--as', 'missing-acct']);
@@ -911,16 +929,24 @@ test('owenloop host status auto-discovers unique live non-default host, ignores 
     assert.match(explicitMiss.stderr, /no host supervisor running/i);
     assert.equal(explicitMiss.stdout.trim(), '');
 
-    // 3. Starting a second live supervisor (`acct-b`) makes omitted --as ambiguous: exit 1 listing both accounts.
-    const supB = spawnCli(['host', 'start', '--as', 'acct-b', '--policy', policyPath, '--origin', hub.origin]);
-    await waitFor(
-      async () => {
-        const res = await runCli(['host', 'status', '--as', 'acct-b']);
-        return res.code === 0 ? res : undefined;
-      },
-      10_000,
-      'acct-b supervisor running',
-    );
+    // 3. Starting a second live host (`acct-b`) makes omitted --as ambiguous: exit 1 listing both accounts.
+    const srvB = await startHostStatusServer({
+      account: 'acct-b',
+      socketPath: hostSocketPath(stateBase, 'acct-b'),
+      getStatus: () => ({
+        account: 'acct-b',
+        origin,
+        pid: process.pid,
+        startedAt: Date.now(),
+        policyPath,
+        revision: 1,
+        shifts: [],
+      }),
+    });
+    servers.push(srvB);
+
+    const liveTwo = await discoverLiveHostSockets(stateBase);
+    assert.deepEqual(liveTwo.map((d) => d.status.account), ['acct-b', 'work-mac']);
 
     const multiRes = await runCli(['host', 'status']);
     assert.equal(multiRes.code, 1);
@@ -928,13 +954,7 @@ test('owenloop host status auto-discovers unique live non-default host, ignores 
     assert.match(multiRes.stderr, /multiple host supervisors/i);
     assert.match(multiRes.stderr, /--as acct-b/);
     assert.match(multiRes.stderr, /--as work-mac/);
-
-    supA.child.kill('SIGTERM');
-    supB.child.kill('SIGTERM');
-    assert.equal((await supA.done).code, 0, supA.stderr());
-    assert.equal((await supB.done).code, 0, supB.stderr());
   } finally {
-    await stopAllManagedChildShifts(stateBase);
-    await hub.close();
+    for (const srv of servers) await srv.close();
   }
 });
