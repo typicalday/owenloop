@@ -1789,49 +1789,57 @@ test('mcp: managed host and managed shift tools dispatch exact HTTP methods, enc
   assert.deepEqual(resultJson(byId(13)), { deleted: true, mode: 'query-0' });
   assert.deepEqual(resultJson(byId(14)), { deleted: true, body: { expectedRevision: null } });
 
-  // Verify wire-level HTTP methods, percent-encoded paths, query strings, and bodies.
+  // Verify wire-level HTTP methods, percent-encoded paths, query strings, and bodies
+  // order-independently (pumpStdin dispatches concurrent JSON-RPC requests).
   assert.equal(calls.length, 12);
-  assert.equal(calls[0]!.method, 'GET');
-  assert.equal(calls[0]!.pathname, '/api/hosts');
-  assert.equal(calls[0]!.body, undefined);
+  const byRoute = (method: string, pathname: string) =>
+    calls.filter((c) => c.method === method && c.pathname === pathname);
 
-  assert.equal(calls[1]!.method, 'GET');
-  assert.equal(calls[1]!.pathname, '/api/hosts/agt%2F1%3Fx%3D1');
-  assert.equal(new URL(calls[1]!.url).search, '');
-  assert.equal(calls[1]!.body, undefined);
+  const listCalls = byRoute('GET', '/api/hosts');
+  assert.equal(listCalls.length, 1);
+  assert.equal(listCalls[0]!.body, undefined);
+
+  const getCalls = byRoute('GET', '/api/hosts/agt%2F1%3Fx%3D1');
+  assert.equal(getCalls.length, 1);
+  assert.equal(new URL(getCalls[0]!.url).search, '');
+  assert.equal(getCalls[0]!.body, undefined);
 
   // upsert_managed_shift must never include agentId or omitted optional keys.
-  assert.equal(calls[2]!.method, 'POST');
-  assert.equal(calls[2]!.pathname, '/api/hosts/agt%2F1/shifts');
-  assert.deepEqual(JSON.parse(calls[2]!.body!), { name: 'minimal', crews: ['eng'] });
-  assert.equal('agentId' in JSON.parse(calls[3]!.body!), false);
-  assert.deepEqual(JSON.parse(calls[3]!.body!), expectedFullBody);
+  const upsertCalls = byRoute('POST', '/api/hosts/agt%2F1/shifts');
+  assert.equal(upsertCalls.length, 3);
+  const upsertBodies = upsertCalls.map((c) => JSON.parse(c.body!) as Record<string, unknown>);
+  assert.ok(upsertBodies.every((b) => !('agentId' in b)), 'agentId must be excluded from upsert_managed_shift body');
+  assert.deepEqual(upsertBodies.find((b) => b['name'] === 'minimal'), { name: 'minimal', crews: ['eng'] });
+  assert.deepEqual(upsertBodies.find((b) => b['name'] === 'primary'), expectedFullBody);
+  assert.deepEqual(upsertBodies.find((b) => b['name'] === 'nullable'), {
+    name: 'nullable',
+    crews: ['eng'],
+    presetId: null,
+    maxConcurrentAgents: null,
+    dispatchCap: null,
+    expectedRevision: null,
+  });
 
   // set_managed_shift_state encodes both agentId and shiftId and preserves optional expectedRevision.
-  assert.equal(calls[5]!.method, 'POST');
-  assert.equal(calls[5]!.pathname, '/api/hosts/agt%2F1/shifts/sh%3F2%23x/state');
-  assert.equal(new URL(calls[5]!.url).search, '');
-  assert.deepEqual(JSON.parse(calls[5]!.body!), { desiredState: 'draining' });
-  assert.deepEqual(JSON.parse(calls[6]!.body!), { desiredState: 'stopped', expectedRevision: 7 });
-  assert.deepEqual(JSON.parse(calls[7]!.body!), { desiredState: 'running', expectedRevision: null });
+  const stateCalls = byRoute('POST', '/api/hosts/agt%2F1/shifts/sh%3F2%23x/state');
+  assert.equal(stateCalls.length, 3);
+  assert.ok(stateCalls.every((c) => new URL(c.url).search === ''));
+  const stateBodies = stateCalls.map((c) => JSON.parse(c.body!) as Record<string, unknown>);
+  assert.deepEqual(stateBodies.find((b) => b['desiredState'] === 'draining'), { desiredState: 'draining' });
+  assert.deepEqual(stateBodies.find((b) => b['desiredState'] === 'stopped'), { desiredState: 'stopped', expectedRevision: 7 });
+  assert.deepEqual(stateBodies.find((b) => b['desiredState'] === 'running'), { desiredState: 'running', expectedRevision: null });
 
   // delete_managed_shift: omitted -> no query/body; numeric -> ?expectedRevision=<n>, no body; null -> JSON body, no query.
-  assert.equal(calls[8]!.method, 'DELETE');
-  assert.equal(calls[8]!.pathname, '/api/hosts/agt%2F1/shifts/sh%3F2%23x');
-  assert.equal(new URL(calls[8]!.url).search, '');
-  assert.equal(calls[8]!.body, undefined);
-
-  assert.equal(calls[9]!.method, 'DELETE');
-  assert.equal(new URL(calls[9]!.url).search, '?expectedRevision=4');
-  assert.equal(calls[9]!.body, undefined);
-
-  assert.equal(calls[10]!.method, 'DELETE');
-  assert.equal(new URL(calls[10]!.url).search, '?expectedRevision=0');
-  assert.equal(calls[10]!.body, undefined);
-
-  assert.equal(calls[11]!.method, 'DELETE');
-  assert.equal(new URL(calls[11]!.url).search, '');
-  assert.equal(calls[11]!.body, '{"expectedRevision":null}');
+  const deleteCalls = byRoute('DELETE', '/api/hosts/agt%2F1/shifts/sh%3F2%23x');
+  assert.equal(deleteCalls.length, 4);
+  const deleteOmitted = deleteCalls.find((c) => new URL(c.url).search === '' && c.body === undefined);
+  assert.ok(deleteOmitted, 'omitted expectedRevision sends no query and no body');
+  const deleteRev4 = deleteCalls.find((c) => new URL(c.url).search === '?expectedRevision=4');
+  assert.ok(deleteRev4 && deleteRev4.body === undefined, 'numeric expectedRevision=4 rides query string with no body');
+  const deleteRev0 = deleteCalls.find((c) => new URL(c.url).search === '?expectedRevision=0');
+  assert.ok(deleteRev0 && deleteRev0.body === undefined, 'numeric expectedRevision=0 rides query string with no body');
+  const deleteRevNull = deleteCalls.find((c) => c.body === '{"expectedRevision":null}');
+  assert.ok(deleteRevNull && new URL(deleteRevNull.url).search === '', 'null expectedRevision rides JSON body with no query');
 });
 
 test('mcp: host alias, host access, and shift preset tools dispatch exact HTTP methods, escaping, and bodies', async () => {
@@ -1893,41 +1901,44 @@ test('mcp: host alias, host access, and shift preset tools dispatch exact HTTP m
   assert.deepEqual(resultJson(byId(11)), { deleted: true });
 
   assert.equal(calls.length, 9);
-  assert.equal(calls[0]!.method, 'PATCH');
-  assert.equal(calls[0]!.pathname, '/api/hosts/agt%2F1/alias');
-  assert.deepEqual(JSON.parse(calls[0]!.body!), { displayName: 'Studio Mac' });
-  assert.equal(calls[1]!.method, 'PATCH');
-  assert.deepEqual(JSON.parse(calls[1]!.body!), { displayName: null });
+  const byRoute = (method: string, pathname: string) =>
+    calls.filter((c) => c.method === method && c.pathname === pathname);
 
-  assert.equal(calls[2]!.method, 'GET');
-  assert.equal(calls[2]!.pathname, '/api/hosts/agt%2F1/access');
-  assert.equal(calls[2]!.body, undefined);
+  const aliasCalls = byRoute('PATCH', '/api/hosts/agt%2F1/alias');
+  assert.equal(aliasCalls.length, 2);
+  const aliasBodies = aliasCalls.map((c) => JSON.parse(c.body!) as Record<string, unknown>);
+  assert.deepEqual(aliasBodies.find((b) => b['displayName'] === 'Studio Mac'), { displayName: 'Studio Mac' });
+  assert.deepEqual(aliasBodies.find((b) => b['displayName'] === null), { displayName: null });
 
-  assert.equal(calls[3]!.method, 'POST');
-  assert.equal(calls[3]!.pathname, '/api/hosts/agt%2F1/access');
-  assert.deepEqual(JSON.parse(calls[3]!.body!), { subjectKind: 'member', subjectId: 'mem_1', accessRole: 'operator' });
+  const listAccessCalls = byRoute('GET', '/api/hosts/agt%2F1/access');
+  assert.equal(listAccessCalls.length, 1);
+  assert.equal(listAccessCalls[0]!.body, undefined);
 
-  assert.equal(calls[4]!.method, 'DELETE');
-  assert.equal(calls[4]!.pathname, '/api/hosts/agt%2F1/access');
-  assert.equal(new URL(calls[4]!.url).search, '?subjectKind=member%26role%3Dadmin&subjectId=usr%2F2%23frag%3Fx%3D1');
-  assert.equal(calls[4]!.body, undefined);
+  const grantAccessCalls = byRoute('POST', '/api/hosts/agt%2F1/access');
+  assert.equal(grantAccessCalls.length, 1);
+  assert.deepEqual(JSON.parse(grantAccessCalls[0]!.body!), { subjectKind: 'member', subjectId: 'mem_1', accessRole: 'operator' });
 
-  assert.equal(calls[5]!.method, 'GET');
-  assert.equal(calls[5]!.pathname, '/api/shift-presets');
-  assert.equal(calls[5]!.body, undefined);
+  const revokeAccessCalls = byRoute('DELETE', '/api/hosts/agt%2F1/access');
+  assert.equal(revokeAccessCalls.length, 1);
+  assert.equal(new URL(revokeAccessCalls[0]!.url).search, '?subjectKind=member%26role%3Dadmin&subjectId=usr%2F2%23frag%3Fx%3D1');
+  assert.equal(revokeAccessCalls[0]!.body, undefined);
 
-  assert.equal(calls[6]!.method, 'POST');
-  assert.equal(calls[6]!.pathname, '/api/shift-presets');
-  assert.deepEqual(JSON.parse(calls[6]!.body!), createPresetPayload);
+  const listPresetsCalls = byRoute('GET', '/api/shift-presets');
+  assert.equal(listPresetsCalls.length, 1);
+  assert.equal(listPresetsCalls[0]!.body, undefined);
 
-  assert.equal(calls[7]!.method, 'PATCH');
-  assert.equal(calls[7]!.pathname, '/api/shift-presets/pre%2F1%3Fv%3D2');
-  assert.equal('presetId' in JSON.parse(calls[7]!.body!), false, 'presetId must be excluded from PATCH body');
-  assert.deepEqual(JSON.parse(calls[7]!.body!), { name: 'build-updated', description: null, crews: ['eng'], maxConcurrentAgents: null });
+  const createPresetCalls = byRoute('POST', '/api/shift-presets');
+  assert.equal(createPresetCalls.length, 1);
+  assert.deepEqual(JSON.parse(createPresetCalls[0]!.body!), createPresetPayload);
 
-  assert.equal(calls[8]!.method, 'DELETE');
-  assert.equal(calls[8]!.pathname, '/api/shift-presets/pre%2F1%23frag');
-  assert.equal(calls[8]!.body, undefined);
+  const updatePresetCalls = byRoute('PATCH', '/api/shift-presets/pre%2F1%3Fv%3D2');
+  assert.equal(updatePresetCalls.length, 1);
+  assert.equal('presetId' in JSON.parse(updatePresetCalls[0]!.body!), false, 'presetId must be excluded from PATCH body');
+  assert.deepEqual(JSON.parse(updatePresetCalls[0]!.body!), { name: 'build-updated', description: null, crews: ['eng'], maxConcurrentAgents: null });
+
+  const deletePresetCalls = byRoute('DELETE', '/api/shift-presets/pre%2F1%23frag');
+  assert.equal(deletePresetCalls.length, 1);
+  assert.equal(deletePresetCalls[0]!.body, undefined);
 });
 
 test('mcp: DELETE host/preset tools map a real 204 No Content response to a normal empty JSON result', async () => {
@@ -1952,10 +1963,9 @@ test('mcp: DELETE host/preset tools map a real 204 No Content response to a norm
     assert.equal(frame.result!.isError, undefined, '204 No Content is a normal 2xx result');
     assert.deepEqual(resultJson(frame), {});
   }
-  assert.deepEqual(seen, [
-    { method: 'DELETE', pathname: '/api/hosts/agt_1/shifts/sh_1' },
-    { method: 'DELETE', pathname: '/api/shift-presets/pre_1' },
-  ]);
+  assert.equal(seen.length, 2);
+  assert.ok(seen.some((c) => c.method === 'DELETE' && c.pathname === '/api/hosts/agt_1/shifts/sh_1'));
+  assert.ok(seen.some((c) => c.method === 'DELETE' && c.pathname === '/api/shift-presets/pre_1'));
 });
 
 test('mcp: host tools reject invalid schemas, unknown keys, empty/whitespace params, bad rosterOverrides, and dot-segment traversal with zero Hub calls', async () => {
