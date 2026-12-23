@@ -1758,3 +1758,147 @@ test('quota-balanced preserves final-hours burn-down urgency without distorting 
   );
   assert.ok(scoreHealthy5h > scoreLow5h, `expected healthy 5h (${scoreHealthy5h}) > damped 5h (${scoreLow5h})`);
 });
+
+test('quota-balanced hard-gates 0% weekly pools (fresh, stale-with-future-resetsAt, and inside burn-down), scores 0, and recovers after resetsAt', () => {
+  const now = Date.parse('2026-12-23T12:00:00Z');
+  const candidates = [
+    { harness: 'antigravity', model: 'claude-opus-5-5', effort: 'high' },
+    { harness: 'codex', model: 'gpt-5.6-sol', effort: 'high' },
+  ] as const;
+  const poolForCandidate = (c: { harness: string; model: string }) =>
+    c.harness === 'antigravity' ? antigravityQuotaPoolForModel(c.model) : codexQuotaPoolForModel(c.model);
+  const config = {
+    policy: 'quota-balanced' as const,
+    hysteresis: 0.10,
+    staleAfterMs: 15 * 60_000,
+    weeklyBurnDownMs: 12 * 3_600_000,
+  };
+
+  // 1) Fresh 0% weekly pool at slot 0 (with 100% 5h, status:'ok', and inside weeklyBurnDownMs where effLongFloor===0)
+  //    is hard-gated ineligible, scores 0, and is skipped in favor of a soft-reserved pool with >0% remaining.
+  const freshZeroCache = {
+    version: 1 as const,
+    pools: {
+      [quotaPoolKey('antigravity', '3p')]: {
+        harness: 'antigravity',
+        pool: '3p',
+        status: 'ok' as const,
+        shortWindow: { remainingFraction: 1.0, resetsAt: now + 4 * 3_600_000 },
+        longWindow: { remainingFraction: 0, resetsAt: now + 6 * 3_600_000 },
+        observedAt: now - 10_000,
+        source: 'probe' as const,
+      },
+      [quotaPoolKey('codex', 'codex')]: {
+        harness: 'codex',
+        pool: 'codex',
+        status: 'warning' as const,
+        shortWindow: { remainingFraction: 0.5, resetsAt: now + 4 * 3_600_000 },
+        longWindow: { remainingFraction: 0.04, resetsAt: now + 3 * 86_400_000 },
+        observedAt: now - 10_000,
+        source: 'probe' as const,
+      },
+    },
+  };
+  const freshPick = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: freshZeroCache,
+    config,
+    now,
+  });
+  assert.equal(freshPick.outcome.kind, 'selected');
+  assert.equal(freshPick.outcome.candidate.harness, 'codex', 'must prefer soft-reserved pool over 0% weekly pool');
+  const zeroEval = freshPick.evaluations.find((e) => e.candidate.harness === 'antigravity')!;
+  assert.equal(zeroEval.eligible, false);
+  assert.equal(zeroEval.gateKind, 'hard');
+  assert.equal(zeroEval.score, 0, 'exhausted 0% pool must score 0 without hysteresis bonus');
+
+  // 2) Stale-observed (> staleAfterMs) 0% weekly pool with future resetsAt and NO cooldownUntil
+  //    remains non-stale and hard-gated ineligible (never fails open to score 0.5+hysteresis)
+  //    in favor of even an unobserved pool.
+  const resetsAt = now + 2 * 86_400_000;
+  const staleZeroCache = {
+    version: 1 as const,
+    pools: {
+      [quotaPoolKey('antigravity', '3p')]: {
+        harness: 'antigravity',
+        pool: '3p',
+        status: 'exhausted' as const,
+        longWindow: { remainingFraction: 0, resetsAt },
+        observedAt: now - 60 * 60_000, // 60m old > 15m staleAfterMs, no cooldownUntil
+        source: 'probe' as const,
+      },
+    },
+  };
+  const stalePick = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: staleZeroCache,
+    config,
+    now,
+  });
+  assert.equal(stalePick.outcome.kind, 'selected');
+  assert.equal(stalePick.outcome.candidate.harness, 'codex', 'stale-observed 0% weekly pool with future resetsAt must be skipped for unobserved pool');
+  const staleZeroEval = stalePick.evaluations.find((e) => e.candidate.harness === 'antigravity')!;
+  assert.equal(staleZeroEval.stale, false);
+  assert.equal(staleZeroEval.eligible, false);
+  assert.equal(staleZeroEval.gateKind, 'hard');
+  assert.equal(staleZeroEval.score, 0);
+
+  // 3) Once resetsAt passes, the expired 0% window is dropped and the pool recovers cleanly.
+  const recoveredPick = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: staleZeroCache,
+    config,
+    now: resetsAt + 1_000,
+  });
+  assert.equal(recoveredPick.outcome.kind, 'selected');
+  const recoveredEval = recoveredPick.evaluations.find((e) => e.candidate.harness === 'antigravity')!;
+  assert.equal(recoveredEval.eligible, true);
+  assert.equal(recoveredEval.gateKind, undefined);
+
+  // 4) When ALL pools are hard-gated and one pool has 0% weekly inside burn-down (resetsAt in 10h)
+  //    while another has 0% 5h resetting in 30m, recoveryTime includes the 0% weekly blocker and picks the 30m pool.
+  const allHardGatedCache = {
+    version: 1 as const,
+    pools: {
+      [quotaPoolKey('antigravity', '3p')]: {
+        harness: 'antigravity',
+        pool: '3p',
+        status: 'exhausted' as const,
+        shortWindow: { remainingFraction: 1.0, resetsAt: now + 10 * 60_000 },
+        longWindow: { remainingFraction: 0, resetsAt: now + 10 * 3_600_000 }, // inside 12h burn-down -> effLongFloor === 0
+        observedAt: now - 5_000,
+        source: 'probe' as const,
+      },
+      [quotaPoolKey('codex', 'codex')]: {
+        harness: 'codex',
+        pool: 'codex',
+        status: 'exhausted' as const,
+        shortWindow: { remainingFraction: 0, resetsAt: now + 30 * 60_000 },
+        longWindow: { remainingFraction: 0.5, resetsAt: now + 4 * 86_400_000 },
+        observedAt: now - 5_000,
+        source: 'probe' as const,
+      },
+    },
+  };
+  const allHardPick = selectCandidateWithQuota({
+    candidates,
+    stepHarness: undefined,
+    isAvailable: () => true,
+    poolForCandidate,
+    cache: allHardGatedCache,
+    config,
+    now,
+  });
+  assert.equal(allHardPick.allGated, true);
+  assert.equal(allHardPick.outcome.kind, 'selected');
+  assert.equal(allHardPick.outcome.candidate.harness, 'codex', 'must fail open to 30m recovery pool rather than 10h 0% weekly burn-down pool');
+});
