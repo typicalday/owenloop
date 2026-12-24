@@ -1,0 +1,15 @@
+apiVersion: operations/v1
+name: vcs
+version: 1.2.0
+exports:
+  branch-policy:
+    kind: policy-check
+    description: Enforce protected branch review rules
+    defaults:
+      linearHistory: true
+      requiredApprovals: 2
+  repo-sync:
+    kind: sync-task
+    description: Mirror repository refs into a read-only build workspace
+    defaults:
+      shallowClone: true
