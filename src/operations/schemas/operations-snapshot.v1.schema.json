@@ -1,0 +1,241 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:owenloop:schema:operations:snapshot:v1",
+  "title": "owenloop operations/v1 compiled snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "organization",
+    "packages",
+    "projects",
+    "provenance"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "operations/v1"
+    },
+    "organization": {
+      "$ref": "#/$defs/organizationConfig"
+    },
+    "packages": {
+      "type": "object",
+      "patternProperties": {
+        "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$": {
+          "$ref": "#/$defs/resolvedPackage"
+        }
+      },
+      "additionalProperties": false
+    },
+    "projects": {
+      "type": "object",
+      "patternProperties": {
+        "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$": {
+          "$ref": "#/$defs/resolvedProject"
+        }
+      },
+      "additionalProperties": false
+    },
+    "provenance": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/fieldProvenanceEntry"
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "positiveInt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "packageName": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+    },
+    "identifier": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$"
+    },
+    "relPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "portableScalarMap": {
+      "type": "object",
+      "patternProperties": {
+        "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$": {
+          "type": ["string", "number", "boolean"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "organizationLimits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxConcurrency"],
+      "properties": {
+        "maxConcurrency": { "$ref": "#/$defs/positiveInt" },
+        "maxPackageDepth": { "$ref": "#/$defs/positiveInt" },
+        "maxResourcesPerProject": { "$ref": "#/$defs/positiveInt" },
+        "maxBindingsPerProject": { "$ref": "#/$defs/positiveInt" }
+      }
+    },
+    "organizationConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["limits"],
+      "properties": {
+        "limits": { "$ref": "#/$defs/organizationLimits" }
+      }
+    },
+    "packageExport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/identifier" },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "defaults": { "$ref": "#/$defs/portableScalarMap" }
+      }
+    },
+    "resolvedPackage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "digest", "relPath", "dependsOn", "exports"],
+      "properties": {
+        "name": { "$ref": "#/$defs/packageName" },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "digest": { "$ref": "#/$defs/sha256" },
+        "relPath": { "$ref": "#/$defs/relPath" },
+        "dependsOn": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/packageName" }
+        },
+        "exports": {
+          "type": "object",
+          "patternProperties": {
+            "^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$": {
+              "$ref": "#/$defs/packageExport"
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    "resource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "spec"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "kind": { "$ref": "#/$defs/identifier" },
+        "relPath": { "$ref": "#/$defs/relPath" },
+        "spec": { "$ref": "#/$defs/portableScalarMap" }
+      }
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "resourceId", "packageRef", "exportName", "routingScopeId"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "resourceId": { "$ref": "#/$defs/identifier" },
+        "packageRef": { "$ref": "#/$defs/packageName" },
+        "exportName": { "$ref": "#/$defs/identifier" },
+        "routingScopeId": { "$ref": "#/$defs/identifier" }
+      }
+    },
+    "routingScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "partition", "isolation"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "partition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "isolation": {
+          "const": "project"
+        }
+      }
+    },
+    "resolvedProject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["limits", "resources", "bindings", "routingScopes"],
+      "properties": {
+        "limits": { "$ref": "#/$defs/organizationLimits" },
+        "resources": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/resource" }
+        },
+        "bindings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/binding" }
+        },
+        "routingScopes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/routingScope" }
+        }
+      }
+    },
+    "fieldProvenanceEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fieldPath",
+        "layer",
+        "source",
+        "sourceDigest",
+        "yamlPath",
+        "rule",
+        "overridden"
+      ],
+      "properties": {
+        "fieldPath": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "layer": {
+          "type": "string",
+          "enum": ["organization", "package", "project"]
+        },
+        "source": { "$ref": "#/$defs/relPath" },
+        "sourceDigest": { "$ref": "#/$defs/sha256" },
+        "yamlPath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "rule": {
+          "type": "string",
+          "enum": ["declared", "inherited", "overridden"]
+        },
+        "overridden": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

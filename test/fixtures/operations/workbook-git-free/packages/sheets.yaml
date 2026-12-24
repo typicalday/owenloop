@@ -1,0 +1,16 @@
+apiVersion: operations/v1
+name: sheets
+version: 1.0.0
+exports:
+  budget-rollup:
+    kind: workbook-transform
+    description: Consolidate departmental worksheets into quarterly summary tables
+    defaults:
+      currency: USD
+      includeVariance: true
+  formula-audit:
+    kind: workbook-check
+    description: Verify cell formulas and reference integrity across sheets
+    defaults:
+      failOnCircularRef: true
+      precisionDigits: 4

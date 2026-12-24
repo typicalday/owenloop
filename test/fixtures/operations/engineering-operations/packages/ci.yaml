@@ -1,0 +1,17 @@
+apiVersion: operations/v1
+name: ci
+version: 2.0.0
+dependsOn:
+  vcs: 1.2.0
+exports:
+  build-matrix:
+    kind: pipeline-stage
+    description: Run deterministic unit and integration verification matrix
+    defaults:
+      retries: 0
+      timeoutMinutes: 20
+  release-gate:
+    kind: verification-gate
+    description: Verify compiled artifacts prior to release promotion
+    defaults:
+      requireCleanTree: true

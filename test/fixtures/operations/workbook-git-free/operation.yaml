@@ -1,0 +1,39 @@
+apiVersion: operations/v1
+organization:
+  limits:
+    maxConcurrency: 4
+    maxPackageDepth: 2
+    maxResourcesPerProject: 8
+    maxBindingsPerProject: 8
+packages:
+  sheets:
+    version: 1.0.0
+    sha256: f4f234aa96b0b1b6c60800f57e43176a645fbbb8c1584ecc253b6e8263025ee3
+    relPath: packages/sheets.yaml
+    dependsOn: []
+projects:
+  finance-q4:
+    limits:
+      maxConcurrency: 2
+    resources:
+      - id: q4-ledger
+        kind: workbook
+        relPath: workbooks/q4-ledger.xlsx
+        spec:
+          fiscalQuarter: q4
+          sheetsCount: 6
+    routingScopes:
+      - id: finance-close
+        partition: finance-q4:close
+        isolation: project
+    bindings:
+      - id: bind-formula-audit
+        resourceId: q4-ledger
+        packageRef: sheets
+        exportName: formula-audit
+        routingScopeId: finance-close
+      - id: bind-budget-rollup
+        resourceId: q4-ledger
+        packageRef: sheets
+        exportName: budget-rollup
+        routingScopeId: finance-close

@@ -1,0 +1,69 @@
+apiVersion: operations/v1
+organization:
+  limits:
+    maxConcurrency: 8
+    maxPackageDepth: 4
+    maxResourcesPerProject: 10
+    maxBindingsPerProject: 10
+packages:
+  vcs:
+    version: 1.2.0
+    sha256: d1f8158a9db08f39dbc3b6fb3526c39d3afea7bb9f126366164479a85fa6392f
+    relPath: packages/vcs.yaml
+    dependsOn: []
+  ci:
+    version: 2.0.0
+    sha256: 3d3fc13fb7cc2822da7b72443fe10f797bef3b6b4a9ef06140c58ee7ae6791e0
+    relPath: packages/ci.yaml
+    dependsOn:
+      - vcs
+projects:
+  platform-api:
+    resources:
+      - id: api-repo
+        kind: source-tree
+        relPath: services/platform-api
+        spec:
+          language: typescript
+          tier: core
+      - id: api-pipeline
+        kind: build-target
+        spec:
+          parallelShards: 4
+          profile: release
+    routingScopes:
+      - id: api-prod
+        partition: platform-api:prod
+        isolation: project
+    bindings:
+      - id: bind-api-vcs
+        resourceId: api-repo
+        packageRef: vcs
+        exportName: branch-policy
+        routingScopeId: api-prod
+      - id: bind-api-ci
+        resourceId: api-pipeline
+        packageRef: ci
+        exportName: build-matrix
+        routingScopeId: api-prod
+  mobile-client:
+    limits:
+      maxConcurrency: 4
+      maxBindingsPerProject: 4
+    resources:
+      - id: ios-workspace
+        kind: source-tree
+        relPath: apps/mobile-client
+        spec:
+          platform: ios
+          tier: client
+    routingScopes:
+      - id: mobile-release
+        partition: mobile-client:release
+        isolation: project
+    bindings:
+      - id: bind-mobile-gate
+        resourceId: ios-workspace
+        packageRef: ci
+        exportName: release-gate
+        routingScopeId: mobile-release

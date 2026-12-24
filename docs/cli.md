@@ -75,6 +75,8 @@ require stronger evidence under their own explicit policies.
 | `bundle inspect <bundle.wnlp>` | strictly validate a `.wnlp` package and print its manifest and file metadata — see [Bundles](#bundles) |
 | `bundle digest <bundle.wnlp>` | print the SHA-256 digest of the uncompressed canonical tar — see [Bundles](#bundles) |
 | `bundle gc [--keep <n>] [--global] [--yes]` | dry-run or collect unreachable bundle-store objects — see [Bundles](#bundles) |
+| `operations validate <dir> [--lock <relPath>] [--json]` | validate an `operations/v1` descriptor and optional lockfile offline without opening the local store — see [Operations (`operations/v1`)](#operations-operationsv1) |
+| `operations preview <dir> [--lock <relPath>] [--json]` | compile and print a deterministic `operations/v1` snapshot preview with field provenance — see [Operations (`operations/v1`)](#operations-operationsv1) |
 | `login [--hub <url>] [--with-token] [--as <slot>]` | authenticate the CLI against a hub — loopback OAuth, or `--with-token` from stdin — see [Hub](#hub-login--connect--push--logout) |
 | `connect [--hub <url>] [--as <slot>]` | verify a resolved hub credential and record an optional per-project override in `.owenloop/hub.json` |
 | `push [<defName>...] [--bundle <bundle.wnlp>] [--force] [--map <authored>=<org>] [--dry-run] [--hub <url>] [--as <slot>]` | publish local workflow defs, or exact bundle-backed defs, to the safely resolved hub (idempotent against the hub's own def hashes) |
@@ -277,6 +279,32 @@ The manifest and archive rules are documented in
 [`docs/bundles.md`](bundles.md). The public in-process equivalents are
 `packBundle`, `inspectBundle`, `digestBundle`, and `unpackBundle` from the
 package barrel.
+
+## Operations (`operations/v1`)
+
+The `operations` commands compile and verify separate, versioned `operations/v1`
+descriptors (`operation.yaml`, declared package descriptors, and `operations.lock`)
+without altering `.wnlp` bundles or workflow execution. Like the package-format
+`bundle` verbs, `operations validate` and `operations preview` are dispatched
+before `openCtx()`: they are strictly read-only, run offline, never contact a
+hub, never require a Git checkout, and never create or open `.owenloop/state.db`.
+
+```text
+owenloop operations validate <dir> [--lock <relPath>] [--json]
+owenloop operations preview <dir> [--lock <relPath>] [--json]
+```
+
+| option | behavior |
+|---|---|
+| `--lock <relPath>` | verify a specific lockfile relative to `<dir>` (must exist; refuses path escapes, forbidden segments, and symlinks). When omitted, `operations.lock` inside `<dir>` is verified automatically if present. |
+| `--json` | emit deterministic JSON on stdout instead of the human-readable text summary. |
+
+- `operations validate --json` prints `{ valid, apiVersion, snapshotDigest, lockDigest, sources }`.
+- `operations preview --json` prints `{ apiVersion, snapshotDigest, lockDigest, snapshot }`, where `snapshot` is the canonical `OperationsSnapshotV1` (sorted `organization`, `packages`, `projects`, and `provenance` entries using segment-array `fieldPath[]`) and `snapshotDigest` is its externalized SHA-256 digest (`valueDigestHex(snapshot)`).
+- Repeated runs against identical sources produce byte-identical output.
+- Failures exit nonzero with `owenloop operations [<CODE>]: ...` on stderr for fail-closed refusal classes (`YAML_ERROR`, `SCHEMA_ERROR`, `UNKNOWN_FIELD`, `UNSAFE_FIELD`, `SECRET_DETECTED`, `ABSOLUTE_PATH`, `FORBIDDEN_PATH`, `PATH_ESCAPE`, `SYMLINK_REFUSED`, `COLLISION`, `CYCLE_DETECTED`, `INHERITANCE_VIOLATION`, `VERSION_CONFLICT`, `MISSING_REFERENCE`, `CROSS_PROJECT_EXPANSION`, `STALE_LOCK`).
+
+The public in-process equivalents (`resolveOperations`, `validateOperations`, `previewOperations`) are exported from the package barrel. Lockfile authoring is programmatic via `resolveOperations().lockBytes`; the CLI never mutates `operations.lock`.
 
 ## `shift` — foreground daemon and client
 
