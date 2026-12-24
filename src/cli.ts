@@ -74,6 +74,7 @@ import { publicOrderV1 } from './order-projection.ts';
 import type { CheckReport, CheckStep, WorkflowDef } from './types.ts';
 import { CliError, dbPathRefusingSymlink, detId, mkdirRefusingSymlink, nowMs, parseDurationMs, randId } from './util.ts';
 import { packageVersion } from './package-version.ts';
+import { OperationsError, previewOperations, validateOperations } from './operations/index.ts';
 import {
   authHeader,
   deleteCredential,
@@ -1077,6 +1078,90 @@ function dispatchBundle(io: CliIO, args: Args): number {
     default:
 	throw new CliError(`owenloop bundle: unknown subcommand '${sub}' (expected pack, unpack, inspect, digest, or gc)`);
   }
+}
+
+function runOperations<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    if (err instanceof OperationsError) {
+      throw new CliError(`owenloop operations [${err.code}]: ${err.message}`);
+    }
+    throw err;
+  }
+}
+
+/**
+ * `owenloop operations validate|preview` — read-only offline compiler and lock
+ * verifier for `operations/v1` descriptors. Dispatched before `openCtx` so it
+ * never creates or opens `.owenloop/state.db` and never requires a Git checkout.
+ */
+function dispatchOperations(io: CliIO, args: Args): number {
+  const sub = need(args, 1, 'validate|preview');
+  if (sub !== 'validate' && sub !== 'preview') {
+    throw new CliError(`owenloop operations: unknown subcommand '${sub}' (expected validate or preview)`);
+  }
+  if (args.positionals.length !== 3) {
+    throw new CliError(`invalid operations arguments; usage: owenloop operations ${sub} <dir> [--lock <relPath>] [--json]`);
+  }
+  if (args.missingOptionValues.has('lock')) {
+    throw new CliError(`owenloop operations ${sub}: --lock requires a relative path value`);
+  }
+  const lockRelPath = last(args, 'lock');
+  if (lockRelPath !== undefined && lockRelPath.length === 0) {
+    throw new CliError(`owenloop operations ${sub}: --lock requires a non-empty relative path value`);
+  }
+
+  const targetDir = need(args, 2, 'dir');
+  const dirAbs = resolve(io.cwd, targetDir);
+  const asJson = flag(args, 'json');
+  const opts = lockRelPath === undefined ? undefined : { lockRelPath };
+
+  if (sub === 'validate') {
+    const res = runOperations(() => validateOperations(dirAbs, opts));
+    if (asJson) {
+      print(io, {
+        valid: res.valid,
+        apiVersion: res.apiVersion,
+        snapshotDigest: res.snapshotDigest,
+        lockDigest: res.lockDigest,
+        sources: res.sources,
+      });
+    } else {
+      const sourceEntries = Object.entries(res.sources);
+      io.out(`valid: true`);
+      io.out(`apiVersion: ${res.apiVersion}`);
+      io.out(`snapshotDigest: ${res.snapshotDigest}`);
+      io.out(`lockDigest: ${res.lockDigest}`);
+      io.out(`sources: ${sourceEntries.length}`);
+      for (const [relPath, sha256] of sourceEntries) {
+        io.out(`  ${relPath}: ${sha256}`);
+      }
+    }
+    return 0;
+  }
+
+  const res = runOperations(() => previewOperations(dirAbs, opts));
+  if (asJson) {
+    print(io, {
+      apiVersion: res.apiVersion,
+      snapshotDigest: res.snapshotDigest,
+      lockDigest: res.lockDigest,
+      snapshot: res.snapshot,
+    });
+  } else {
+    const limitParts = Object.entries(res.snapshot.organization.limits).map(([k, v]) => `${k}=${v}`);
+    const packageList = Object.values(res.snapshot.packages).map((p) => `${p.name}@${p.version}`);
+    const projectList = Object.keys(res.snapshot.projects);
+    io.out(`apiVersion: ${res.apiVersion}`);
+    io.out(`snapshotDigest: ${res.snapshotDigest}`);
+    io.out(`lockDigest: ${res.lockDigest}`);
+    io.out(`organization.limits: ${limitParts.join(', ')}`);
+    io.out(`packages: ${packageList.length === 0 ? '(none)' : packageList.join(', ')}`);
+    io.out(`projects: ${projectList.length === 0 ? '(none)' : projectList.join(', ')}`);
+    io.out(`provenance: ${res.snapshot.provenance.length}`);
+  }
+  return 0;
 }
 
 /** `--output` requires a following value; a bare flag is not a default path. */
@@ -2403,6 +2488,8 @@ Commands:
   bundle digest <bundle.wnlp>            print the bundle's def digest (SHA-256 of the canonical tar)
   bundle gc [--keep <n>] [--global] [--yes]
 ${' '.repeat(41)}dry-run or collect superseded content-addressed store objects
+  operations validate <dir> [--lock <relPath>] [--json]  validate operations/v1 descriptor and lockfile offline (read-only)
+  operations preview <dir> [--lock <relPath>] [--json]   compile and print deterministic operations/v1 snapshot preview (read-only)
   publish <source-dir> [--output <bundle.wnlp>] [--source <json>] [--unsigned] [--hub <origin>]
                                          pack a bundle and sign its canonical digest (signed by default)
   approve-pr --repo <owner/repo> --pr <n> --base <sha> --head <sha> --tree <sha> --reason <text>... [--protected-path <path>...] [--workflow <wf>] [--output <file>] [--hub <origin>] [--gate <name>]
@@ -2575,6 +2662,7 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['defs', cmdOpts()],
   ['add', cmdOpts('recover', 'global')],
   ['bundle', cmdOpts('output', 'keep', 'yes', 'global')],
+  ['operations', cmdOpts('lock', 'json')],
   ['login', cmdOpts('hub', 'with-token', 'as')],
   ['logout', cmdOpts('hub', 'as')],
   ['connect', cmdOpts('hub', 'as')],
@@ -3554,6 +3642,9 @@ function dispatch(command: string, io: CliIO, args: Args, writeCheckerReport?: (
   // its own read-only snapshot scan and targeted store collection.
   if (command === 'bundle') {
     return dispatchBundle(io, args);
+  }
+  if (command === 'operations') {
+    return dispatchOperations(io, args);
   }
 
   // Pending gates exist only on the hub. Reject the local spelling before
