@@ -34,7 +34,7 @@ const EXECUTION_KEYS: ReadonlySet<string> = new Set([
   'hooks',
 ]);
 
-const SECRET_KEY_RE = /(?:^|[_-])(secret|token|password|passwd|pwd|credential|credentials|apikey|api_key|private_key|privatekey|access_key|accesskey|client_secret|auth|authorization|bearer|cookie|session_token|signing_key|pem)(?:$|[_-])/i;
+const SECRET_KEY_RE = /(?:^|[_.-])(secret|token|password|passwd|pwd|credential|credentials|apikey|api_key|private_key|privatekey|access_key|accesskey|client_secret|auth|authorization|bearer|cookie|session_token|signing_key|pem)(?:$|[_.-])/i;
 
 // Prefixed secret detectors intentionally omit generic entropy heuristics so
 // lowercase 64-hex SHA-256 digests never trigger false positives.
@@ -57,7 +57,7 @@ function isAbsoluteMachinePath(value: string): boolean {
   if (/^[A-Za-z]:[\\/]/.test(value)) return true;
   if (/^file:\/\//i.test(value)) return true;
   if (/\/(?:Users|home)\/[^\s/]+/.test(value)) return true;
-  if (/[A-Za-z]:\\Users\\[^\s\\]+/i.test(value)) return true;
+  if (/[A-Za-z]:[\\/]Users[\\/][^\s\\/]+/i.test(value)) return true;
   return false;
 }
 
@@ -70,7 +70,9 @@ function isAbsoluteRelPath(relPath: string): boolean {
 }
 
 function isSecretKeyName(key: string): boolean {
-  const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2');
+  const normalized = key
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2');
   return SECRET_KEY_RE.test(normalized);
 }
 

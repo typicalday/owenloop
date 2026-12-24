@@ -648,7 +648,14 @@ test('forbidden paths, path escapes, absolute paths, and symlinks fail closed', 
 
   assertOperationsError(() => assertPortableOutput({ note: '/Users/alice/work' }), 'ABSOLUTE_PATH');
   assertOperationsError(() => assertPortableOutput({ note: 'C:\\Users\\alice\\work' }), 'ABSOLUTE_PATH');
+  assertOperationsError(() => assertPortableOutput({ note: 'ref C:/Users/alice/work' }), 'ABSOLUTE_PATH');
   assertOperationsError(() => assertPortableOutput({ note: '~/private' }), 'ABSOLUTE_PATH');
+  const embeddedWinPath = makeValidSources();
+  embeddedWinPath.set(
+    'operation.yaml',
+    enc(new TextDecoder().decode(embeddedWinPath.get('operation.yaml')!).replace('tier: primary', 'tier: "ref C:/Users/alice/work"')),
+  );
+  assertOperationsError(() => resolveOperations(embeddedWinPath), 'ABSOLUTE_PATH');
 
   // Symlinked file, symlinked parent directory, and symlinked root directory
   const tmpDir = mkdtempSync(join(tmpdir(), 'owenloop-ops-symlink-'));
@@ -656,10 +663,12 @@ test('forbidden paths, path escapes, absolute paths, and symlinks fail closed', 
     const realDir = join(tmpDir, 'real');
     cpSync(WORKBOOK_FIXTURE, realDir, { recursive: true });
 
-    // Symlinked operations root directory
+    // Symlinked operations root directory (both bare and with trailing slash)
     const symRoot = join(tmpDir, 'sym-root');
     symlinkSync(realDir, symRoot);
     assertOperationsError(() => validateOperations(symRoot), 'SYMLINK_REFUSED');
+    assertOperationsError(() => validateOperations(`${symRoot}/`), 'SYMLINK_REFUSED');
+    assertOperationsError(() => previewOperations(`${symRoot}/`), 'SYMLINK_REFUSED');
 
     // Symlinked package file
     const symFileDir = join(tmpDir, 'sym-file');
@@ -731,9 +740,26 @@ test('YAML traps, unsafe/unknown fields, and secrets fail closed with exact code
     'UNKNOWN_FIELD',
   );
 
-  // Secret keys and prefixed secret values
-  for (const keyName of ['api_key', 'apiKey', 'token', 'password', 'clientSecret']) {
+  // Secret keys (including dotted and acronym-prefixed forms) and prefixed secret values
+  for (const keyName of [
+    'api_key',
+    'apiKey',
+    'token',
+    'password',
+    'clientSecret',
+    'db.password',
+    'api.token',
+    'aws.secret',
+    'auth.header',
+    'DBPassword',
+  ]) {
     assertOperationsError(() => assertPortableOutput({ [keyName]: 'placeholder' }), 'SECRET_DETECTED');
+    const src = makeValidSources();
+    src.set(
+      'operation.yaml',
+      enc(new TextDecoder().decode(src.get('operation.yaml')!).replace('tier: primary', `tier: primary\n          ${keyName}: placeholder`)),
+    );
+    assertOperationsError(() => resolveOperations(src), 'SECRET_DETECTED');
   }
   for (const secretVal of [
     'ghp_1234567890abcdef1234567890',
@@ -868,10 +894,14 @@ test('missing references fail closed with MISSING_REFERENCE', () => {
   badScopeRef.set('operation.yaml', enc(new TextDecoder().decode(badScopeRef.get('operation.yaml')!).replace('routingScopeId: scope-a', 'routingScopeId: unknown-scope')));
   assertOperationsError(() => resolveOperations(badScopeRef), 'MISSING_REFERENCE');
 
-  // Missing binding packageRef
+  // Missing binding packageRef (including Object.prototype property name 'constructor')
   const badPkgRef = makeValidSources();
   badPkgRef.set('operation.yaml', enc(new TextDecoder().decode(badPkgRef.get('operation.yaml')!).replace('packageRef: ci', 'packageRef: unknown-pkg')));
   assertOperationsError(() => resolveOperations(badPkgRef), 'MISSING_REFERENCE');
+
+  const protoPkgRef = makeValidSources();
+  protoPkgRef.set('operation.yaml', enc(new TextDecoder().decode(protoPkgRef.get('operation.yaml')!).replace('packageRef: ci', 'packageRef: constructor')));
+  assertOperationsError(() => resolveOperations(protoPkgRef), 'MISSING_REFERENCE');
 
   // Missing binding exportName
   const badExportRef = makeValidSources();

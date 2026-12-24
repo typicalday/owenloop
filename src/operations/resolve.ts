@@ -562,7 +562,9 @@ export function resolveOperations(
 
     if (pkgDoc.dependsOn !== undefined) {
       for (const [depName, reqVersion] of Object.entries(pkgDoc.dependsOn)) {
-        const depDecl = descriptor.packages[depName];
+        const depDecl = Object.prototype.hasOwnProperty.call(descriptor.packages, depName)
+          ? descriptor.packages[depName]
+          : undefined;
         if (depDecl === undefined) {
           throw new OperationsError(
             'MISSING_REFERENCE',
@@ -900,7 +902,9 @@ export function resolveOperations(
           { source: entryRelPath, fieldPath: ['projects', projKey, 'bindings', binding.id, 'routingScopeId'] },
         );
       }
-      const pkg = resolvedPackages[binding.packageRef];
+      const pkg = Object.prototype.hasOwnProperty.call(resolvedPackages, binding.packageRef)
+        ? resolvedPackages[binding.packageRef]
+        : undefined;
       if (pkg === undefined) {
         throw new OperationsError(
           'MISSING_REFERENCE',

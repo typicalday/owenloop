@@ -64,7 +64,9 @@ export function loadOperationsDirectory(
   dirPath: string,
   opts?: OperationsFsOptions,
 ): { sources: Map<string, Uint8Array>; lockBytes?: Uint8Array } {
-  const dirStat = lstatSync(dirPath, { throwIfNoEntry: false });
+  // Resolve first so a trailing slash on a symlinked root is stripped before lstatSync.
+  const rootAbs = resolve(dirPath);
+  const dirStat = lstatSync(rootAbs, { throwIfNoEntry: false });
   if (dirStat === undefined) {
     throw new OperationsError('MISSING_REFERENCE', `operations directory '${dirPath}' does not exist`);
   }
@@ -75,7 +77,6 @@ export function loadOperationsDirectory(
     throw new OperationsError('FORBIDDEN_PATH', `operations path '${dirPath}' is not a directory`);
   }
 
-  const rootAbs = resolve(dirPath);
   const sources = new Map<string, Uint8Array>();
 
   const entryBytes = readOperationsFileNoFollow(rootAbs, 'operation.yaml');
