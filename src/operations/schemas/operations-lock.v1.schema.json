@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:owenloop:schema:operations:lock:v1",
+  "title": "owenloop operations/v1 lockfile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "sources",
+    "packages",
+    "snapshotDigest"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "operations/v1"
+    },
+    "sources": {
+      "type": "object",
+      "patternProperties": {
+        "^[!-~]{1,1024}$": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "additionalProperties": false
+    },
+    "packages": {
+      "type": "object",
+      "patternProperties": {
+        "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?@[!-~]{1,128}$": {
+          "$ref": "#/$defs/lockedPackage"
+        }
+      },
+      "additionalProperties": false
+    },
+    "snapshotDigest": {
+      "$ref": "#/$defs/sha256"
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "packageCoordinate": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?@[!-~]{1,128}$"
+    },
+    "lockedPackage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "digest", "deps"],
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "digest": { "$ref": "#/$defs/sha256" },
+        "deps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/packageCoordinate" }
+        }
+      }
+    }
+  }
+}
