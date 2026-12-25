@@ -1214,6 +1214,7 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
               order,
               env,
               hub,
+              expectedBindingsDigest: bootBindingsDigest,
             });
             if (!verdict.ok) {
               return { ok: false as const, reason: verdict.reason };

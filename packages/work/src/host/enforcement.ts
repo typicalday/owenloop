@@ -113,6 +113,7 @@ export interface VerifyWorkerOpsOrderParams {
   readonly order: unknown;
   readonly env?: Record<string, string | undefined>;
   readonly hub?: Pick<HubClient, 'checkOpsWriteFence' | 'getOpsResourceFence'>;
+  readonly expectedBindingsDigest?: string | null;
   readonly requireFenceCheck?: boolean;
   readonly signal?: AbortSignal;
 }
@@ -775,19 +776,50 @@ export async function verifyWorkerOpsOrder(
           reason: bindings.portableReason,
         });
       }
-      if (snapshot.bindingsDigest !== undefined) {
-        const actualDigest = bindings.kind === 'present' ? bindings.digest : null;
-        if (actualDigest !== snapshot.bindingsDigest) {
+      const actualDigest = bindings.kind === 'present' ? bindings.digest : null;
+      if (params.expectedBindingsDigest !== undefined) {
+        if ((snapshot.bindingsDigest ?? null) !== params.expectedBindingsDigest) {
           return Object.freeze({
             ok: false,
             code: 'INCOMPATIBLE_HOST',
-            reason: 'Host resource bindings changed since shift policy snapshot was sealed',
+            reason: 'Host policy snapshot bindingsDigest changed since worker boot',
           });
         }
+        if (actualDigest !== params.expectedBindingsDigest) {
+          return Object.freeze({
+            ok: false,
+            code: 'INCOMPATIBLE_HOST',
+            reason: 'Host resource bindings changed since worker boot',
+          });
+        }
+      }
+      if (snapshot.bindingsDigest !== undefined && actualDigest !== snapshot.bindingsDigest) {
+        return Object.freeze({
+          ok: false,
+          code: 'INCOMPATIBLE_HOST',
+          reason: 'Host resource bindings changed since shift policy snapshot was sealed',
+        });
       }
       bundle = buildHostAuthorityBundle(hostPolicyFromSnapshot(snapshot), bindings);
     } else {
       bundle = loadHostAuthorityBundle(defaultHostPolicyPath(env), env);
+      if (params.expectedBindingsDigest !== undefined) {
+        if (bundle.bindings.kind === 'invalid') {
+          return Object.freeze({
+            ok: false,
+            code: bundle.bindings.code,
+            reason: bundle.bindings.portableReason,
+          });
+        }
+        const actualDigest = bundle.bindings.kind === 'present' ? bundle.bindings.digest : null;
+        if (actualDigest !== params.expectedBindingsDigest) {
+          return Object.freeze({
+            ok: false,
+            code: 'INCOMPATIBLE_HOST',
+            reason: 'Host resource bindings changed since worker boot',
+          });
+        }
+      }
     }
   } catch (error) {
     return Object.freeze({

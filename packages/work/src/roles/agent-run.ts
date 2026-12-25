@@ -815,8 +815,16 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     out,
     err,
     ...(hostSnapshot !== undefined ? { hostPolicySnapshot: hostSnapshot } : {}),
-    hostExecutionGuard: async (order) => {
-      const result = await verifyWorkerOpsOrder({ order, env, hub: client });
+    hostExecutionGuard: async (order, _stage, signal) => {
+      const result = await verifyWorkerOpsOrder({
+        order,
+        env,
+        hub: client,
+        ...(hostSnapshot !== undefined
+          ? { expectedBindingsDigest: hostSnapshot.bindingsDigest ?? null }
+          : {}),
+        ...(signal !== undefined ? { signal } : {}),
+      });
       if (!result.ok) {
         return { ok: false as const, code: result.code, reason: result.reason };
       }

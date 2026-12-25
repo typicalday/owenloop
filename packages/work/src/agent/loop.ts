@@ -379,6 +379,7 @@ export interface AgentRunLoopOptions {
   hostExecutionGuard?: (
     order: OrderPacket,
     stage: 'pre-handoff',
+    signal?: AbortSignal,
   ) => Promise<{ ok: true } | { ok: false; code: string; reason: string }>;
   /** Read local quota cache for candidate selection; omitted falls back to empty cache. */
   readQuotaCache?: () => QuotaCacheFile;
@@ -1858,13 +1859,16 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
     if (opts.hostExecutionGuard !== undefined) {
       let guardVerdict: { ok: true } | { ok: false; code: string; reason: string };
       try {
-        guardVerdict = await opts.hostExecutionGuard(packet, 'pre-handoff');
+        guardVerdict = await opts.hostExecutionGuard(packet, 'pre-handoff', nativeAdmissionAbort.signal);
       } catch (guardError) {
         guardVerdict = {
           ok: false,
           code: 'FENCE_UNREACHABLE',
           reason: sanitizePortableHostText(errMsg(guardError)),
         };
+      }
+      if (signalled || leaseSettled) {
+        return mapNoHold(settledLeaseOutcome ?? await leasePromise);
       }
       if (!guardVerdict.ok) {
         const sanitized = sanitizePortableHostText(guardVerdict.reason);

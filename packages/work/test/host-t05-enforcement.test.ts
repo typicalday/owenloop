@@ -290,19 +290,6 @@ async function startMockHub(port = 0): Promise<MockHubControl> {
         sendJson(404, { error: 'resource_not_found', message: `unknown resource ${resourceId}` });
         return;
       }
-      if (String(body['resourceRev']) !== String(current.resourceRev)) {
-        sendJson(409, {
-          ok: false,
-          allowed: false,
-          error: 'STALE_REVISION',
-          code: 'STALE_REVISION',
-          message: `stale resourceRev ${String(body['resourceRev'])} != ${current.resourceRev}`,
-          reason: `stale resourceRev ${String(body['resourceRev'])} != ${current.resourceRev}`,
-          currentFenceToken: current.fenceToken,
-          currentResourceRev: current.resourceRev,
-        });
-        return;
-      }
       if (String(body['fenceToken']) !== String(current.fenceToken)) {
         sendJson(409, {
           ok: false,
@@ -311,6 +298,19 @@ async function startMockHub(port = 0): Promise<MockHubControl> {
           code: 'STALE_FENCE',
           message: `stale fenceToken ${String(body['fenceToken'])} != ${current.fenceToken}`,
           reason: `stale fenceToken ${String(body['fenceToken'])} != ${current.fenceToken}`,
+          currentFenceToken: current.fenceToken,
+          currentResourceRev: current.resourceRev,
+        });
+        return;
+      }
+      if (String(body['resourceRev']) !== String(current.resourceRev)) {
+        sendJson(409, {
+          ok: false,
+          allowed: false,
+          error: 'STALE_REVISION',
+          code: 'STALE_REVISION',
+          message: `stale resourceRev ${String(body['resourceRev'])} != ${current.resourceRev}`,
+          reason: `stale resourceRev ${String(body['resourceRev'])} != ${current.resourceRev}`,
           currentFenceToken: current.fenceToken,
           currentResourceRev: current.resourceRev,
         });
@@ -651,7 +651,37 @@ test('T05 FC-2: HubClient T02 write-fence-check/fence fail closed and reportHost
       assert.equal(malformedVerdict.code, 'FENCE_UNREACHABLE');
     }
 
-    // 5. HTTP 500 -> FENCE_UNREACHABLE fail-closed
+    // 5a. Explicit HTTP 200 with allowed: false -> fail closed with STALE_FENCE
+    hubServer.overrideFenceResponse = {
+      status: 200,
+      body: {
+        ok: true,
+        allowed: false,
+        code: 'STALE_FENCE',
+        reason: `fence token expired at ${fixture.repoDir} Bearer ${TEST_BEARER}`,
+      },
+    };
+    const explicitFalseVerdict = await enforceHostExecutionGuard({
+      bundle,
+      hub: client,
+      context: {
+        projectId: 'proj-1',
+        requestId: 'req-200-false',
+        requirements: { crews: ['alpha'], scopes: ['ops-prod'] },
+        writeFences: [{ resourceId: 'repo-main', resourceKind: 'git_repo', fenceToken: 3, resourceRev: 7 }],
+      },
+    });
+    assert.equal(explicitFalseVerdict.ok, false);
+    if (!explicitFalseVerdict.ok) {
+      assert.equal(explicitFalseVerdict.code, 'STALE_FENCE');
+      assertZeroLeaks(
+        explicitFalseVerdict.portableReason,
+        [dir, fixture.repoDir, TEST_BEARER],
+        '200 allowed:false portableReason',
+      );
+    }
+
+    // 5b. HTTP 500 -> FENCE_UNREACHABLE fail-closed
     hubServer.overrideFenceResponse = { status: 500, body: { error: 'internal', message: 'boom' } };
     const err500Verdict = await enforceHostExecutionGuard({
       bundle,
@@ -669,18 +699,25 @@ test('T05 FC-2: HubClient T02 write-fence-check/fence fail closed and reportHost
     }
     hubServer.overrideFenceResponse = undefined;
 
-    // 6. reportHostState & sanitizeReconcilerErrorForHub strip BOTH local paths AND raw tokens
+    // 6. HubClient.reportHostState directly redacts raw unsanitized paths & tokens (without pre-wrapping)
     await client.reportHostState!({
       shifts: [
         {
-          id: 'sh-leak',
+          id: 'sh-raw-error',
           observedState: 'error',
           appliedRevision: 1,
           activeAgents: 0,
           inFlight: 0,
-          error: sanitizeReconcilerErrorForHub(
-            new Error(`failed reading ${fixture.repoDir}/data with Bearer ${TEST_BEARER} ${TEST_GHP} ${TEST_SK}`),
-          ),
+          error: `raw error at ${fixture.repoDir}/data with Bearer ${TEST_BEARER} ${TEST_GHP} ${TEST_SK}`,
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'sh-raw-reason',
+          observedState: 'policy_denied',
+          appliedRevision: 1,
+          activeAgents: 0,
+          inFlight: 0,
+          reason: `raw reason ~/secret ${fixture.workRoot}/leak token=raw_secret_val ${TEST_BEARER}`,
           updatedAt: new Date().toISOString(),
         },
       ],
@@ -688,8 +725,20 @@ test('T05 FC-2: HubClient T02 write-fence-check/fence fail closed and reportHost
     const serializedReport = JSON.stringify(hubServer.reportStateBodies);
     assertZeroLeaks(
       serializedReport,
-      [dir, fixture.repoDir, TEST_BEARER, TEST_GHP, TEST_SK],
-      'POST /api/host/report_state payload',
+      [dir, fixture.repoDir, fixture.workRoot, '~/secret', TEST_BEARER, TEST_GHP, TEST_SK, 'raw_secret_val'],
+      'POST /api/host/report_state raw payload',
+    );
+    assert.match(serializedReport, /<redacted-path>/);
+    assert.match(serializedReport, /<redacted-token>/);
+
+    // Also verify sanitizeReconcilerErrorForHub strips both paths and tokens directly
+    const sanitizedReconcilerErr = sanitizeReconcilerErrorForHub(
+      new Error(`reconciler error at ${fixture.repoDir}/data Bearer ${TEST_BEARER} ${TEST_GHP}`),
+    );
+    assertZeroLeaks(
+      sanitizedReconcilerErr,
+      [dir, fixture.repoDir, TEST_BEARER, TEST_GHP],
+      'sanitizeReconcilerErrorForHub',
     );
   } finally {
     await hubServer.close();
@@ -1339,6 +1388,52 @@ test('T05 FC-5: post-reservation disconnect, 2nd eligible Host recovery, and sta
     assert.equal(hubServer.submitCalls, 1);
     assertZeroLeaks(hostAErrs.join('\n'), [dir, hostA.workRoot, hostA.repoDir, TEST_BEARER], 'exec refusal stderr');
 
+    // --- 3b. Direct exec pre-handoff refusal on stale fence (policy-denied, zero command starts) ---
+    let preHandoffCommandStarts = 0;
+    const preHandoffErrs: string[] = [];
+    const stalePreHandoffOrder = makeOpsOrder('run-exec-prehandoff', 'req-exec-pre', 1, 1, hostA.repoDir, 'command');
+    const execPreHandoffLoop = createExecLoop({
+      hub: wrapHubWithOrder(stalePreHandoffOrder),
+      runner: {
+        start: (): RunningCommand => {
+          preHandoffCommandStarts += 1;
+          return {
+            done: Promise.resolve(makeCommandResult('should-not-run', 1)),
+            kill: async () => {},
+          };
+        },
+      },
+      workflow: 'wf-ops',
+      run: 'run-exec-prehandoff',
+      env: envA,
+      holder: { kind: 'exec', id: 'host-a:prehandoff' },
+      instructions: {
+        resolveCommand: async () => ({ ok: true, command: 'echo should-not-run' }),
+        resolveStep: async () => ({ ok: false, kind: 'unknown-digest', reason: 'unused' }),
+      },
+      cwd: hostA.repoDir,
+      allowedWorkdirRoots: [hostA.workRoot],
+      hostExecutionGuard: async (order) => {
+        const res = await verifyWorkerOpsOrder({
+          order,
+          env: envA,
+          hub: realHttpHub,
+          expectedBindingsDigest: bindingsDigestOf(bundleA),
+        });
+        return res.ok ? { ok: true } : { ok: false, code: res.code, reason: res.reason };
+      },
+      sleep: async () => {},
+      now: () => Date.now(),
+      out: () => {},
+      err: (line) => preHandoffErrs.push(line),
+    });
+    const preHandoffOutcome = await execPreHandoffLoop.run();
+    assert.equal(preHandoffOutcome, 'policy-denied', 'stale exec pre-handoff must return policy-denied');
+    assert.equal(preHandoffCommandStarts, 0, 'stale exec pre-handoff must never start command');
+    assert.match(preHandoffErrs.join('\n'), /host execution guard refused.*pre-handoff.*STALE_FENCE/);
+    assertZeroLeaks(preHandoffErrs.join('\n'), [dir, hostA.workRoot, hostA.repoDir, TEST_BEARER], 'exec pre-handoff stderr');
+    assert.equal(hubServer.externalWrites, 1);
+
     // --- 4. Stale Host A agent-run pre-handoff guard refuses before starting harness ---
     let agentAdapterStarts = 0;
     const fakeAdapter: HarnessAdapter = {
@@ -1357,6 +1452,7 @@ test('T05 FC-5: post-reservation disconnect, 2nd eligible Host recovery, and sta
     };
     const staleAgentOrder = makeOpsOrder('run-agent-stale', 'req-agent-stale', 1, 1, hostA.repoDir, 'agent');
     const agentErrs: string[] = [];
+    let observedAgentGuardSignal: AbortSignal | undefined;
     const agentLoop = createAgentRunLoop({
       hub: wrapHubWithOrder(staleAgentOrder),
       workflow: 'wf-ops',
@@ -1374,8 +1470,15 @@ test('T05 FC-5: post-reservation disconnect, 2nd eligible Host recovery, and sta
         shiftCrews: ['alpha'],
         shiftScopes: ['ops-prod'],
       }),
-      hostExecutionGuard: async (order) => {
-        const res = await verifyWorkerOpsOrder({ order, env: envA, hub: realHttpHub });
+      hostExecutionGuard: async (order, _stage, signal) => {
+        observedAgentGuardSignal = signal;
+        const res = await verifyWorkerOpsOrder({
+          order,
+          env: envA,
+          hub: realHttpHub,
+          expectedBindingsDigest: bindingsDigestOf(bundleA),
+          ...(signal !== undefined ? { signal } : {}),
+        });
         return res.ok ? { ok: true } : { ok: false, code: res.code, reason: res.reason };
       },
       loadStep: async () => ({
@@ -1408,22 +1511,113 @@ test('T05 FC-5: post-reservation disconnect, 2nd eligible Host recovery, and sta
     const agentOutcome = await agentLoop.run();
     assert.equal(agentOutcome, 'incompatible-harness-policy');
     assert.equal(agentAdapterStarts, 0, 'stale agent-run must never launch harness');
+    assert.ok(observedAgentGuardSignal instanceof AbortSignal, 'agent pre-handoff guard must receive AbortSignal');
+    assert.match(agentErrs.join('\n'), /host execution guard refused/);
+    assert.match(agentErrs.join('\n'), /STALE_FENCE/);
     assertZeroLeaks(agentErrs.join('\n'), [dir, hostA.workRoot, TEST_BEARER], 'agent refusal stderr');
 
-    // --- 5. Stale Host A hold --mcp submit AND put_file_artifact refused (0 duplicate writes) ---
+    // --- 4b. agent-run pre-handoff abort race: stop() during guard await aborts signal and skips adapter.start ---
+    let abortRaceSignal: AbortSignal | undefined;
+    let releaseBlockedGuard!: () => void;
+    let enteredBlockedGuard!: () => void;
+    const enteredBlockedGuardPromise = new Promise<void>((r) => { enteredBlockedGuard = r; });
+    const blockedGuardDone = new Promise<void>((r) => { releaseBlockedGuard = r; });
+    const abortRaceOrder = makeOpsOrder('run-agent-abort', 'req-agent-abort', 2, 2, hostB.repoDir, 'agent');
+    const abortRaceLoop = createAgentRunLoop({
+      hub: wrapHubWithOrder(abortRaceOrder),
+      workflow: 'wf-ops',
+      run: 'run-agent-abort',
+      holder: { kind: 'exec', id: 'host-b:abort' },
+      origin: hubServer.origin,
+      account: 'default',
+      cwd: hostB.repoDir,
+      allowedWorkdirRoots: [hostB.workRoot],
+      hostPolicySnapshot: buildHostPolicySnapshot({
+        shiftId: 'shift-b',
+        revision: 1,
+        policy: bundleB.policy,
+        bindingsDigest: bindingsDigestOf(bundleB),
+        shiftCrews: ['alpha'],
+        shiftScopes: ['ops-prod'],
+      }),
+      hostExecutionGuard: async (_order, _stage, signal) => {
+        abortRaceSignal = signal;
+        enteredBlockedGuard();
+        await blockedGuardDone;
+        return { ok: true };
+      },
+      loadStep: async () => ({
+        step: 'deploy',
+        brief: 'deploy',
+        harness: 'fake',
+        permissions: { extensions: {} },
+      }),
+      resolveCrewRosters: () => ({
+        ok: true,
+        rosters: [
+          {
+            ops: {
+              candidates: [{ harness: 'fake', model: 'm1', effort: 'low' }],
+              source: 'test',
+            },
+          },
+        ],
+      }),
+      resolveAdapter: () => ({ id: 'fake', adapter: fakeAdapter, registered: ['fake'] }),
+      harnessAvailable: () => true,
+      appendSession: () => {},
+      nextAttempt: () => 1,
+      dirExists: () => true,
+      sleep: async () => {},
+      now: () => Date.now(),
+      out: () => {},
+      err: () => {},
+    });
+    const abortRaceRun = abortRaceLoop.run();
+    await enteredBlockedGuardPromise;
+    assert.ok(abortRaceSignal instanceof AbortSignal);
+    assert.equal(abortRaceSignal.aborted, false);
+    abortRaceLoop.stop('signal');
+    assert.equal(abortRaceSignal.aborted, true, 'stop() must abort pre-handoff guard signal');
+    releaseBlockedGuard();
+    const abortRaceOutcome = await abortRaceRun;
+    assert.equal(abortRaceOutcome, 'killed');
+    assert.equal(agentAdapterStarts, 0, 'aborted agent-run must never launch harness after guard returns');
+
+    // --- 5. hold --mcp submit AND put_file_artifact through real modelOrderVerifier + hostExecutionGuard ---
     const artifactFile = join(hostA.repoDir, 'output.txt');
     writeFileSync(artifactFile, 'hello-artifact', 'utf8');
+    writeFileSync(join(hostB.repoDir, 'output.txt'), 'hello-b', 'utf8');
     const holdErrs: string[] = [];
+    const parseToolJson = (res: ToolResult): Record<string, unknown> =>
+      JSON.parse(res.content[0]!.text) as Record<string, unknown>;
+    const countFenceChecks = (): number =>
+      hubServer.captured.filter((r) => r.method === 'POST' && r.url.endsWith('/write-fence-check')).length;
 
-    const runHoldRefusal = async (packet: OrderPacket, env: Record<string, string | undefined>, workdir: string) => {
+    const runHoldTools = async (
+      packet: OrderPacket,
+      env: Record<string, string | undefined>,
+      workdir: string,
+      expectedBindingsDigest: string | null,
+      order: 'submit-then-put' | 'put-then-submit' = 'submit-then-put',
+    ) => {
+      const guardStages: string[] = [];
       const mount = createHoldMcp({
         hub: wrapHubWithOrder(packet),
         workflow: packet.workflow,
         run: packet.run,
         workdir,
         env,
-        hostExecutionGuard: async (order, _stage, signal) => {
-          const res = await verifyWorkerOpsOrder({ order, env, hub: realHttpHub, signal });
+        modelOrderVerifier: async () => ({ ok: true }),
+        hostExecutionGuard: async (ord, stage, signal) => {
+          guardStages.push(stage);
+          const res = await verifyWorkerOpsOrder({
+            order: ord,
+            env,
+            hub: realHttpHub,
+            expectedBindingsDigest,
+            ...(signal !== undefined ? { signal } : {}),
+          });
           return res.ok ? { ok: true } : { ok: false, code: res.code, reason: res.reason };
         },
         sleep: async () => {},
@@ -1432,45 +1626,100 @@ test('T05 FC-5: post-reservation disconnect, 2nd eligible Host recovery, and sta
       });
       const submitTool = findTool(mount.tools, 'submit');
       const putTool = findTool(mount.tools, 'put_file_artifact');
-      const submitRes: ToolResult = await submitTool.handler({ path: 'receipt', value: { ok: true }, done: true }, makeToolCtx());
-      const putRes: ToolResult = await putTool.handler({ file: 'output.txt' }, makeToolCtx());
+      let submitRes: ToolResult;
+      let putRes: ToolResult;
+      if (order === 'put-then-submit') {
+        putRes = await putTool.handler({ file: 'output.txt' }, makeToolCtx());
+        submitRes = await submitTool.handler({ path: 'receipt', value: { ok: true }, done: true }, makeToolCtx());
+      } else {
+        submitRes = await submitTool.handler({ path: 'receipt', value: { ok: true }, done: true }, makeToolCtx());
+        putRes = await putTool.handler({ file: 'output.txt' }, makeToolCtx());
+      }
       mount.loop.stop('test-done', { release: false });
-      return { submitRes, putRes };
+      return { submitRes, putRes, guardStages };
     };
 
-    // 5a. Stale fenceToken=1 & resourceRev=1
-    const staleTokenHold = await runHoldRefusal(
+    // 5a. Stale fenceToken=1 & resourceRev=1 -> STALE_FENCE via T02 write-fence-check
+    const fenceChecksBefore5a = countFenceChecks();
+    const staleTokenHold = await runHoldTools(
       makeOpsOrder('run-hold-stale-tok', 'req-hold-1', 1, 1, hostA.repoDir, 'agent'),
       envA,
       hostA.repoDir,
+      bindingsDigestOf(bundleA),
     );
+    assert.deepEqual(staleTokenHold.guardStages, ['pre-submit', 'pre-write']);
+    assert.ok(countFenceChecks() >= fenceChecksBefore5a + 2, '5a must invoke T02 write-fence-check');
     assert.equal(staleTokenHold.submitRes.isError, true, 'hold MCP submit must refuse stale fenceToken');
+    assert.equal(parseToolJson(staleTokenHold.submitRes)['code'], 'STALE_FENCE');
     assert.equal(staleTokenHold.putRes.isError, true, 'hold MCP put_file_artifact must refuse stale fenceToken');
+    assert.equal(parseToolJson(staleTokenHold.putRes)['code'], 'STALE_FENCE');
     assert.equal(hubServer.externalWrites, 1);
 
-    // 5b. Stale resourceRev=1 (with current fenceToken=2)
-    const staleRevHold = await runHoldRefusal(
+    // 5b. Stale resourceRev=1 (with current fenceToken=2) -> STALE_REVISION via T02 write-fence-check
+    const fenceChecksBefore5b = countFenceChecks();
+    const staleRevHold = await runHoldTools(
       makeOpsOrder('run-hold-stale-rev', 'req-hold-2', 2, 1, hostA.repoDir, 'agent'),
       envA,
       hostA.repoDir,
+      bindingsDigestOf(bundleA),
     );
+    assert.deepEqual(staleRevHold.guardStages, ['pre-submit', 'pre-write']);
+    assert.ok(countFenceChecks() >= fenceChecksBefore5b + 2, '5b must invoke T02 write-fence-check');
     assert.equal(staleRevHold.submitRes.isError, true, 'hold MCP submit must refuse stale resourceRev');
+    assert.equal(parseToolJson(staleRevHold.submitRes)['code'], 'STALE_REVISION');
     assert.equal(staleRevHold.putRes.isError, true, 'hold MCP put_file_artifact must refuse stale resourceRev');
+    assert.equal(parseToolJson(staleRevHold.putRes)['code'], 'STALE_REVISION');
     assert.equal(hubServer.externalWrites, 1);
 
-    // 5c. Revoked/unlinked snapshot on Host B immediately blocks hold MCP submit & put_file_artifact
-    writeFileSync(join(hostB.repoDir, 'output.txt'), 'hello-b', 'utf8');
+    // 5c. Revoked/unlinked snapshot on Host B immediately blocks hold MCP submit & put_file_artifact -> REVOKED_AUTH
     removeHostPolicySnapshot(hostB.stateDir, 'shift-b');
-    const unlinkedSnapHold = await runHoldRefusal(
+    const unlinkedSnapHold = await runHoldTools(
       makeOpsOrder('run-hold-revoked', 'req-hold-3', 2, 2, hostB.repoDir, 'agent'),
       envB,
       hostB.repoDir,
+      bindingsDigestOf(bundleB),
     );
+    assert.deepEqual(unlinkedSnapHold.guardStages, ['pre-submit', 'pre-write']);
     assert.equal(unlinkedSnapHold.submitRes.isError, true, 'unlinked snapshot must fail closed on hold MCP submit');
+    assert.equal(parseToolJson(unlinkedSnapHold.submitRes)['code'], 'REVOKED_AUTH');
     assert.equal(unlinkedSnapHold.putRes.isError, true, 'unlinked snapshot must fail closed on hold MCP put_file_artifact');
+    assert.equal(parseToolJson(unlinkedSnapHold.putRes)['code'], 'REVOKED_AUTH');
     assert.equal(hubServer.externalWrites, 1, 'total external writes must remain strictly 1 across all stale/revoked attempts');
     assert.equal(hubServer.putFileArtifactCalls, 0);
+    assert.ok(holdErrs.length >= 6, 'holdErrs must capture every guard refusal diagnostic');
+    assert.match(holdErrs.join('\n'), /STALE_FENCE/);
+    assert.match(holdErrs.join('\n'), /STALE_REVISION/);
+    assert.match(holdErrs.join('\n'), /REVOKED_AUTH/);
     assertZeroLeaks(holdErrs.join('\n'), [dir, hostA.workRoot, hostB.workRoot, TEST_BEARER], 'hold MCP refusal stderr');
+
+    // 5d. Positive control: valid Host B (2, 2) hold --mcp put_file_artifact + submit succeed through hostExecutionGuard
+    writeHostPolicySnapshot(
+      hostB.stateDir,
+      buildHostPolicySnapshot({
+        shiftId: 'shift-b',
+        revision: 1,
+        policy: bundleB.policy,
+        bindingsDigest: bindingsDigestOf(bundleB),
+        shiftCrews: ['alpha'],
+        shiftScopes: ['ops-prod'],
+      }),
+    );
+    const fenceChecksBefore5d = countFenceChecks();
+    const validHold = await runHoldTools(
+      makeOpsOrder('run-hold-valid-b', 'req-hold-4', 2, 2, hostB.repoDir, 'agent'),
+      envB,
+      hostB.repoDir,
+      bindingsDigestOf(bundleB),
+      'put-then-submit',
+    );
+    assert.deepEqual(validHold.guardStages, ['pre-write', 'pre-submit']);
+    assert.equal(countFenceChecks(), fenceChecksBefore5d + 4, 'positive hold MCP control must verify both writeFences for both tools');
+    assert.equal(validHold.putRes.isError, undefined, 'valid Host B hold MCP put_file_artifact must succeed');
+    assert.ok(parseToolJson(validHold.putRes)['pointer'] !== undefined);
+    assert.equal(validHold.submitRes.isError, undefined, 'valid Host B hold MCP submit must succeed');
+    assert.equal(parseToolJson(validHold.submitRes)['outcome'], 'green');
+    assert.equal(hubServer.putFileArtifactCalls, 1);
+    assert.equal(hubServer.submitCalls, 2);
   } finally {
     await hubServer.close();
     rmSync(dir, { recursive: true, force: true });
@@ -1656,6 +1905,184 @@ test('T05 FC-5 & FC-6: K04 negative controls (intra-root symlink, missing/mismat
         'PortableHostPreflightSummary',
       );
     }
+  } finally {
+    await hubServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('T05 FC-3 & FC-5: in-place h-policy/<id6>.json overwrite on bindingsDigest drift (D1 -> D2) still fails closed for in-flight workers pinned to D1', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'owenloop-t05-drift-pin-'));
+  const hubServer = await startMockHub();
+  try {
+    clearHostPolicySnapshotCache();
+    const fixture = makeHostFixture(dir, 'host-drift');
+    const bundleD1 = loadHostAuthorityBundle(fixture.policyPath, fixture.env);
+    const digestD1 = bindingsDigestOf(bundleD1);
+    assert.ok(digestD1 !== null);
+
+    const snapPath = writeHostPolicySnapshot(
+      fixture.stateDir,
+      buildHostPolicySnapshot({
+        shiftId: 'shift-drift-1',
+        revision: 1,
+        policy: bundleD1.policy,
+        bindingsDigest: digestD1,
+        shiftCrews: ['alpha'],
+        shiftScopes: ['ops-prod'],
+      }),
+    );
+    const workerEnv: Record<string, string | undefined> = {
+      ...fixture.env,
+      [HOST_POLICY_SNAPSHOT_ENV]: snapPath,
+    };
+
+    hubServer.fences.set('proj-1:repo-main', { fenceToken: 1, resourceRev: 1 });
+    const realHttpHub = createHubClient({
+      origin: hubServer.origin,
+      getToken: async () => TEST_BEARER,
+    });
+
+    const opsOrder: OrderPacket = {
+      workflow: 'wf-drift',
+      run: 'run-drift-1',
+      step: 'apply',
+      key: '',
+      defDigest: DIGEST_A,
+      worker: 'command',
+      workdir: fixture.repoDir,
+      crews: ['alpha'],
+      capabilities: ['ops'],
+      inputs: [],
+      outputs: ['receipt'],
+      consumes: {},
+      owes: [{ path: 'receipt', judgmentRejects: 0, schemaRejects: 0, reasons: [] }],
+      ops: {
+        projectId: 'proj-1',
+        workflowId: 'wf-drift',
+        requestId: 'req-drift-1',
+        requirements: {
+          crews: ['alpha'],
+          scopes: ['ops-prod'],
+          capabilities: ['ops'],
+          requireCommandLane: true,
+          resources: [{ id: 'repo-main', kind: 'git_repo', locality: 'local' }],
+        },
+        writeFences: [
+          { resourceId: 'repo-main', resourceKind: 'git_repo', fenceToken: 1, resourceRev: 1 },
+        ],
+      },
+    };
+
+    // Before drift, a worker pinned to D1 passes verification cleanly.
+    const beforeDrift = await verifyWorkerOpsOrder({
+      order: opsOrder,
+      env: workerEnv,
+      hub: realHttpHub,
+      expectedBindingsDigest: digestD1,
+    });
+    assert.equal(beforeDrift.ok, true);
+
+    // Simulate reconciler restart on bindingsDigest drift: update host-resource-bindings.json (D1 -> D2)
+    // AND overwrite the exact same h-policy/<id6>.json in place with D2.
+    const repoDirV2 = join(fixture.workRoot, 'repo-main-v2');
+    mkdirSync(repoDirV2, { recursive: true });
+    writeJson0600(fixture.bindingsPath, {
+      version: 1,
+      bindings: {
+        'repo-main': { kind: 'local', resourceKind: 'git_repo', localPath: repoDirV2 },
+        'gh-main': { kind: 'remote', resourceKind: 'github_repo', ref: 'github://typicalday/owenloop' },
+      },
+    });
+    const bundleD2 = loadHostAuthorityBundle(fixture.policyPath, fixture.env);
+    const digestD2 = bindingsDigestOf(bundleD2);
+    assert.ok(digestD2 !== null && digestD2 !== digestD1);
+
+    const overwrittenSnapPath = writeHostPolicySnapshot(
+      fixture.stateDir,
+      buildHostPolicySnapshot({
+        shiftId: 'shift-drift-1',
+        revision: 1,
+        policy: bundleD2.policy,
+        bindingsDigest: digestD2,
+        shiftCrews: ['alpha'],
+        shiftScopes: ['ops-prod'],
+      }),
+    );
+    assert.equal(overwrittenSnapPath, snapPath, 'reconciler overwrites the same h-policy/<id6>.json path');
+
+    // 1. In-flight worker booted under D1 MUST fail closed with INCOMPATIBLE_HOST despite D2 === D2 on disk.
+    const staleWorkerCheck = await verifyWorkerOpsOrder({
+      order: opsOrder,
+      env: workerEnv,
+      hub: realHttpHub,
+      expectedBindingsDigest: digestD1,
+    });
+    assert.equal(staleWorkerCheck.ok, false);
+    if (!staleWorkerCheck.ok) {
+      assert.equal(staleWorkerCheck.code, 'INCOMPATIBLE_HOST');
+      assertZeroLeaks(staleWorkerCheck.reason, [dir, fixture.workRoot, repoDirV2], 'drift pin refusal');
+    }
+
+    // 2. Also prove an in-flight hold --mcp worker pinned to D1 refuses both submit and put_file_artifact.
+    writeFileSync(join(fixture.repoDir, 'artifact.txt'), 'payload', 'utf8');
+    const driftErrs: string[] = [];
+    const mount = createHoldMcp({
+      hub: {
+        ...realHttpHub,
+        getOrder: async () => ({
+          text: 'ok',
+          workflow: opsOrder.workflow,
+          run: opsOrder.run,
+          order: opsOrder,
+          lease: { claimed: true },
+        }),
+      },
+      workflow: opsOrder.workflow,
+      run: opsOrder.run,
+      workdir: fixture.repoDir,
+      env: workerEnv,
+      modelOrderVerifier: async () => ({ ok: true }),
+      hostExecutionGuard: async (order, _stage, signal) => {
+        const res = await verifyWorkerOpsOrder({
+          order,
+          env: workerEnv,
+          hub: realHttpHub,
+          expectedBindingsDigest: digestD1,
+          ...(signal !== undefined ? { signal } : {}),
+        });
+        return res.ok ? { ok: true } : { ok: false, code: res.code, reason: res.reason };
+      },
+      sleep: async () => {},
+      now: () => Date.now(),
+      err: (line) => driftErrs.push(line),
+    });
+    const submitRes = await findTool(mount.tools, 'submit').handler(
+      { path: 'receipt', value: { ok: true }, done: true },
+      makeToolCtx(),
+    );
+    const putRes = await findTool(mount.tools, 'put_file_artifact').handler(
+      { file: 'artifact.txt' },
+      makeToolCtx(),
+    );
+    mount.loop.stop('test-done', { release: false });
+
+    assert.equal(submitRes.isError, true);
+    assert.equal((JSON.parse(submitRes.content[0]!.text) as Record<string, unknown>)['code'], 'INCOMPATIBLE_HOST');
+    assert.equal(putRes.isError, true);
+    assert.equal((JSON.parse(putRes.content[0]!.text) as Record<string, unknown>)['code'], 'INCOMPATIBLE_HOST');
+    assert.equal(hubServer.externalWrites, 0, 'in-flight worker under superseded D1 must perform zero writes');
+    assert.ok(driftErrs.length >= 2);
+    assertZeroLeaks(driftErrs.join('\n'), [dir, fixture.workRoot, repoDirV2, TEST_BEARER], 'drift hold stderr');
+
+    // 3. A newly booted worker pinned to D2 passes cleanly.
+    const freshWorkerCheck = await verifyWorkerOpsOrder({
+      order: opsOrder,
+      env: workerEnv,
+      hub: realHttpHub,
+      expectedBindingsDigest: digestD2,
+    });
+    assert.equal(freshWorkerCheck.ok, true);
   } finally {
     await hubServer.close();
     rmSync(dir, { recursive: true, force: true });

@@ -316,7 +316,14 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     cwd,
     allowedWorkdirRoots,
     hostExecutionGuard: async (order) => {
-      const result = await verifyWorkerOpsOrder({ order, env, hub });
+      const result = await verifyWorkerOpsOrder({
+        order,
+        env,
+        hub,
+        ...(hostSnapshot !== undefined
+          ? { expectedBindingsDigest: hostSnapshot.bindingsDigest ?? null }
+          : {}),
+      });
       if (!result.ok) {
         return { ok: false as const, code: result.code, reason: result.reason };
       }

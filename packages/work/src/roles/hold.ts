@@ -500,6 +500,9 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
           order,
           env,
           hub,
+          ...(hostSnapshot !== undefined
+            ? { expectedBindingsDigest: hostSnapshot.bindingsDigest ?? null }
+            : {}),
           ...(signal !== undefined ? { signal } : {}),
         });
         if (!result.ok) {
