@@ -619,3 +619,17 @@ export type {
   PortableOperationPlan,
   PortableRollbackReceipt,
 } from './operations-k03.ts';
+
+// ---- operations K03 Hub REST client ----
+export {
+  applyOperation,
+  deriveOperationIdempotencyKey,
+  planOperation,
+  rollbackOperation,
+} from './operations-hub.ts';
+export type {
+  ApplyOperationInput,
+  OperationIdempotencyInput,
+  PlanOperationInput,
+  RollbackOperationInput,
+} from './operations-hub.ts';
