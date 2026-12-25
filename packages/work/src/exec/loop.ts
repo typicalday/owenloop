@@ -46,6 +46,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { isExistingDirectory, isWorkdirAllowed } from '../agent/workdir.ts';
+import { sanitizePortableHostText } from '../host/authority.ts';
 import { createLeaseLoop, type LeaseOutcome, type StopOptions } from '../lease/loop.ts';
 import type { HubClient } from '../hub/client.ts';
 import { HubError, type ContactHolder, type GetOrderResponse, type HeartbeatProgress, type OrderPacket, type SubmitRequest } from '../hub/types.ts';
@@ -97,6 +98,7 @@ export type ExecOutcome =
   | 'completed' // the order already finished at first contact (exit 0)
   | 'misroute' // null / non-command packet — released, not our failure (exit 1)
   | 'workdir-denied' // the order named a cwd outside this machine's declared roots — released (exit 1)
+  | 'policy-denied' // host ops K04/T02 pre-handoff guard refused the order — released (exit 1)
   | 'workdir-missing' // the order named a cwd that no longer exists on this machine — released (exit 1)
   | 'unresolved-instructions' // local-store instruction refusal — released, never spawned (exit 1)
   | 'killed' // a signal aimed at exec killed the command + released (exit 1)
@@ -142,6 +144,11 @@ export interface ExecLoopOptions {
    * only default that does not break every shift already running.
    */
   allowedWorkdirRoots?: string[];
+  /** Optional Operations v2 T05 K04+T02 execution guard invoked pre-handoff and pre-submit. */
+  hostExecutionGuard?: (
+    order: OrderPacket,
+    stage: 'pre-handoff' | 'pre-submit',
+  ) => Promise<{ ok: true } | { ok: false; code: string; reason: string }>;
   /**
    * Is this path an existing directory? Consulted only for an order-NAMED
    * workdir, before the command is resolved or spawned. Injected so a unit test
@@ -1027,6 +1034,32 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
 	  const reason = 'submit retry window exhausted';
 	  return gatewayResultUnconfirmed ? unconfirmedReceipt(reason) : failSubmit(owe.path, new Error(reason));
 	}
+	if (opts.hostExecutionGuard !== undefined) {
+	  let guardVerdict: { ok: true } | { ok: false; code: string; reason: string };
+	  try {
+	    guardVerdict = await opts.hostExecutionGuard(order, 'pre-submit');
+	  } catch (guardError) {
+	    guardVerdict = {
+	      ok: false,
+	      code: 'FENCE_UNREACHABLE',
+	      reason: sanitizePortableHostText(errMsg(guardError)),
+	    };
+	  }
+	  if (signalled || leaseOutcome !== undefined) {
+	    const final = await leasePromise!;
+	    return !signalled && gatewayResultUnconfirmed && final === 'completed'
+	      ? unconfirmedReceipt('the Hub closed the order before acknowledging submission') : mapNoHold(final);
+	  }
+	  if (!guardVerdict.ok) {
+	    const sanitized = sanitizePortableHostText(guardVerdict.reason);
+	    opts.err(
+	      `owenloop work exec: host execution guard refused ${workflow}/${runId} at pre-submit (${guardVerdict.code}): ${sanitized}`,
+	    );
+	    lease.stop('ops-fence-refused', { release: false });
+	    await leasePromise;
+	    return 'submit-rejected';
+	  }
+	}
 	try {
 	  if (sendConditional !== undefined) {
 	    // Fence the first request too. After a timeout, it may still reach
@@ -1345,6 +1378,29 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
           }
         }
 	if (signalled || leaseOutcome !== undefined) return mapNoHold(await leasePromise!);
+        if (opts.hostExecutionGuard !== undefined) {
+          let guardVerdict: { ok: true } | { ok: false; code: string; reason: string };
+          try {
+            const checked = await prepareWhileHeld(() => opts.hostExecutionGuard!(order, 'pre-handoff'));
+            if (checked.kind === 'lease') return mapNoHold(checked.outcome);
+            guardVerdict = checked.value;
+          } catch (guardError) {
+            guardVerdict = {
+              ok: false,
+              code: 'FENCE_UNREACHABLE',
+              reason: sanitizePortableHostText(errMsg(guardError)),
+            };
+          }
+          if (!guardVerdict.ok) {
+            const sanitized = sanitizePortableHostText(guardVerdict.reason);
+            opts.err(
+              `owenloop work exec: host execution guard refused ${workflow}/${runId} at pre-handoff (${guardVerdict.code}): ${sanitized}`,
+            );
+            lease.stop('ops-guard-refused');
+            await leasePromise;
+            return 'policy-denied';
+          }
+        }
         commandPhase = 'running_command';
         commandStartedAt = opts.now();
         lastCommandActivityAt = commandStartedAt;

@@ -46,6 +46,7 @@ import {
 } from '../exec/instructions.ts';
 import { createDefaultRunner, type CommandRunner } from '../exec/runner.ts';
 import { createConsumedVerifier, type ConsumedVerifier } from '../consumed-verifier.ts';
+import { verifyWorkerOpsOrder } from '../host/enforcement.ts';
 import { isWorkdirWithinAllowedRoots } from '../host/policy.ts';
 import { readHostPolicySnapshot, type ManagedShiftPolicySnapshot } from '../host/snapshot.ts';
 import { resolveShiftId, resolveTarget } from './hold.ts';
@@ -142,6 +143,7 @@ export function exitCodeFor(outcome: ExecOutcome): number {
       return 0;
     case 'misroute':
     case 'workdir-denied':
+    case 'policy-denied':
     case 'workdir-missing':
     case 'unresolved-instructions':
     case 'killed':
@@ -313,6 +315,13 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     instructions,
     cwd,
     allowedWorkdirRoots,
+    hostExecutionGuard: async (order) => {
+      const result = await verifyWorkerOpsOrder({ order, env, hub });
+      if (!result.ok) {
+        return { ok: false as const, code: result.code, reason: result.reason };
+      }
+      return { ok: true as const };
+    },
     sleep: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
     now: () => Date.now(),
     out,

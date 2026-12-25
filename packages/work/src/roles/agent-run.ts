@@ -95,6 +95,7 @@ import {
   type InstructionResolver,
 } from '../exec/instructions.ts';
 import { createConsumedVerifier, type ConsumedVerifier } from '../consumed-verifier.ts';
+import { verifyWorkerOpsOrder } from '../host/enforcement.ts';
 import { isWorkdirWithinAllowedRoots } from '../host/policy.ts';
 import { readHostPolicySnapshot, type ManagedShiftPolicySnapshot } from '../host/snapshot.ts';
 import { createTrustedInputV2Admission } from '../hosted/trusted-input-admission.ts';
@@ -814,6 +815,13 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
     out,
     err,
     ...(hostSnapshot !== undefined ? { hostPolicySnapshot: hostSnapshot } : {}),
+    hostExecutionGuard: async (order) => {
+      const result = await verifyWorkerOpsOrder({ order, env, hub: client });
+      if (!result.ok) {
+        return { ok: false as const, code: result.code, reason: result.reason };
+      }
+      return { ok: true as const };
+    },
     heartbeatIntervalMs: parsed.heartbeatIntervalMs ?? DEFAULT_INTERVAL_MS,
     // Test affordances only: each exposes an existing knob (defaults unchanged)
     // so a drill can provoke a clock jump or a short confirm without waiting.
