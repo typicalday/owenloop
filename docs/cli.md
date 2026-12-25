@@ -77,6 +77,9 @@ require stronger evidence under their own explicit policies.
 | `bundle gc [--keep <n>] [--global] [--yes]` | dry-run or collect unreachable bundle-store objects — see [Bundles](#bundles) |
 | `operations validate <dir> [--lock <relPath>] [--json]` | validate an `operations/v1` descriptor and optional lockfile offline without opening the local store — see [Operations (`operations/v1`)](#operations-operationsv1) |
 | `operations preview <dir> [--lock <relPath>] [--json]` | compile and print a deterministic `operations/v1` snapshot preview with field provenance — see [Operations (`operations/v1`)](#operations-operationsv1) |
+| `operations plan <dir> --project <p> --operation <op> [--lock <relPath>] [--hub <url>] [--ttl-ms <ms>] [--preview-token-file <path>] [--host-policy <path> --host-bindings <path>] [--capabilities <a,b>] [--json]` | stage a K03 operations bundle on the hub, run optional Host preflight, and print a portable preview plan without echoing `previewToken` — see [Operations (`operations/v1`)](#operations-operationsv1) |
+| `operations apply --project <p> --operation <op> --preview-id <id> --preview-digest <sha256:...> --expected-previous-revision <rev\|null> (--approve \| --approval-id <id>) [--preview-token-file <path> \| --preview-token-stdin] [--idempotency-key <key>] [--host-policy <path> --host-bindings <path>] [--capabilities <a,b>] [--hub <url>] [--json]` | approve (when `--approve`) and CAS-activate a previewed K03 operation revision using a deterministic idempotency key — see [Operations (`operations/v1`)](#operations-operationsv1) |
+| `operations rollback --project <p> --operation <op> --target-revision <rev> --expected-current-revision <rev> [--reason <text>] [--hub <url>] [--json]` | CAS-rollback an active K03 operation to a prior target revision on the hub — see [Operations (`operations/v1`)](#operations-operationsv1) |
 | `login [--hub <url>] [--with-token] [--as <slot>]` | authenticate the CLI against a hub — loopback OAuth, or `--with-token` from stdin — see [Hub](#hub-login--connect--push--logout) |
 | `connect [--hub <url>] [--as <slot>]` | verify a resolved hub credential and record an optional per-project override in `.owenloop/hub.json` |
 | `push [<defName>...] [--bundle <bundle.wnlp>] [--force] [--map <authored>=<org>] [--dry-run] [--hub <url>] [--as <slot>]` | publish local workflow defs, or exact bundle-backed defs, to the safely resolved hub (idempotent against the hub's own def hashes) |
@@ -305,6 +308,46 @@ owenloop operations preview <dir> [--lock <relPath>] [--json]
 - Failures exit nonzero with `owenloop operations [<CODE>]: ...` on stderr for fail-closed refusal classes (`YAML_ERROR`, `SCHEMA_ERROR`, `UNKNOWN_FIELD`, `UNSAFE_FIELD`, `SECRET_DETECTED`, `ABSOLUTE_PATH`, `FORBIDDEN_PATH`, `PATH_ESCAPE`, `SYMLINK_REFUSED`, `COLLISION`, `CYCLE_DETECTED`, `INHERITANCE_VIOLATION`, `VERSION_CONFLICT`, `MISSING_REFERENCE`, `CROSS_PROJECT_EXPANSION`, `STALE_LOCK`).
 
 The public in-process equivalents (`resolveOperations`, `validateOperations`, `previewOperations`) are exported from the package barrel. Lockfile authoring is programmatic via `resolveOperations().lockBytes`; the CLI never mutates `operations.lock`.
+
+### Hub lifecycle (`plan`, `apply`, `rollback`) and Host resource bindings
+
+The online K03 `operations` subcommands (`plan`, `apply`, and `rollback`) also dispatch before `openCtx()` and never create or open `.owenloop/state.db`. They authenticate strictly with the stored **human** credential slot (`principal: 'human'`), run an authenticated live `GET /api/whoami` preflight before any Hub mutation, and target the K03 Hub REST routes under `/api/ops/projects/:project/operations/:operation/...`.
+
+```text
+owenloop operations plan <dir> --project <p> --operation <op> [--lock <relPath>] [--hub <url>] [--ttl-ms <ms>] [--preview-token-file <path>] [--host-policy <path> --host-bindings <path>] [--capabilities <a,b>] [--json]
+owenloop operations apply --project <p> --operation <op> --preview-id <id> --preview-digest <sha256:...> --expected-previous-revision <rev|null> (--approve | --approval-id <id>) [--preview-token-file <path> | --preview-token-stdin] [--idempotency-key <key>] [--host-policy <path> --host-bindings <path>] [--capabilities <a,b>] [--hub <url>] [--json]
+owenloop operations rollback --project <p> --operation <op> --target-revision <rev> --expected-current-revision <rev> [--reason <text>] [--hub <url>] [--json]
+```
+
+| option | applies to | behavior |
+|---|---|---|
+| `--project <p>` | `plan`, `apply`, `rollback` | target Hub project identifier. |
+| `--operation <op>` | `plan`, `apply`, `rollback` | target operation identifier within the project. |
+| `--hub <url>` | `plan`, `apply`, `rollback` | Hub origin (`https://`, or `http://` for loopback hosts). Falls back to `OWENLOOP_HUB` or the default Hub. |
+| `--lock <relPath>` | `plan` | relative path to the K03 lockfile inside `<dir>` (defaults to `operations.lock`; verified against `snapshot.json` and locked UTF-8 sources via `O_RDONLY \| O_NOFOLLOW`). |
+| `--ttl-ms <ms>` | `plan` | optional positive integer preview TTL passed to `POST .../uploads/:u/preview`. |
+| `--preview-token-file <path>` | `plan`, `apply` | on `plan`, writes the Hub-minted `previewToken` exclusively via `O_WRONLY \| O_CREAT \| O_EXCL \| O_NOFOLLOW` with mode `0600` (refusing existing files and symlinks); on `apply`, reads `previewToken` from a `0600` regular file (`O_RDONLY \| O_NOFOLLOW`). |
+| `--preview-token-stdin` | `apply` | read `previewToken` from stdin instead of a file or environment variable. |
+| `--preview-id <id>` | `apply` | preview identifier returned by `operations plan`. |
+| `--preview-digest <sha256:...>` | `apply` | digest returned by `operations plan`, bound to explicit approval. |
+| `--expected-previous-revision <rev\|null>` | `apply` | CAS precondition for `POST .../activate` (`null` for initial activation). |
+| `--approve` | `apply` | submit explicit digest-bound approval via `POST .../previews/:pv/approvals` before activation (mutually exclusive with `--approval-id`). |
+| `--approval-id <id>` | `apply` | reuse an existing Hub approval identifier for `POST .../activate` (mutually exclusive with `--approve`). |
+| `--idempotency-key <key>` | `apply` | optional activation idempotency key; when omitted, derived deterministically from `{ project, operation, previewId, approvalId, expectedPreviousRevision }` (never embedding `previewToken`). |
+| `--target-revision <rev>` | `rollback` | prior revision to restore via `POST .../rollback`. |
+| `--expected-current-revision <rev>` | `rollback` | CAS precondition naming the currently active revision. |
+| `--reason <text>` | `rollback` | optional portable audit reason recorded with the rollback request. |
+| `--host-policy <path>` | `plan`, `apply` | path to a `0600` `host-policy.json` ceiling file for fail-closed Host preflight (requires `--host-bindings`). |
+| `--host-bindings <path>` | `plan`, `apply` | path to a subordinate `0600` `host-resource-bindings.json` file mapping logical resource IDs to per-Host local paths or opaque remote references (requires `--host-policy`). |
+| `--capabilities <a,b>` | `plan`, `apply` | comma-separated required capabilities verified against `HostPolicy.allowedCapabilities` during Host preflight. |
+| `--json` | `plan`, `apply`, `rollback` | print deterministic portable JSON to stdout. |
+
+- **K03 staged flow**: `operations plan` verifies `snapshot.json`, `operations.lock`, and locked UTF-8 sources locally (UTF-16 canonical JSON `sha256:` digests, no symlinks, no secrets, no absolute paths), runs `GET /api/whoami`, creates an upload (`POST .../uploads`), uploads source files in deterministic UTF-16 `relPath` order (`PUT .../uploads/:u/files`), completes the upload (`POST .../uploads/:u/complete`), and requests a live preview (`POST .../uploads/:u/preview`). `operations apply` runs `GET /api/whoami`, optionally records approval (`POST .../previews/:pv/approvals`), and CAS-activates via `POST .../activate`. `operations rollback` runs `GET /api/whoami` and CAS-rolls back via `POST .../rollback`.
+- **`previewToken` handoff**: `previewToken` is never accepted as a CLI flag value and is never included in `PortableOperationPlan`, portable receipts, stdout, or stderr. Operators hand off `previewToken` from `plan` to `apply` using one of `--preview-token-file <path>` (`0600`, non-symlink), `--preview-token-stdin`, or `OWENLOOP_PREVIEW_TOKEN`; supplying zero or multiple conflicting sources fails closed.
+- **Portable output guarantees**: All portable plans, receipts, and CLI stdout/stderr output pass portable hygiene checks — zero secrets, bearer tokens, `previewToken` values, execution keys, `toJSON` traps, or absolute machine paths appear in portable output.
+- **Subordinate Host resource bindings**: Per-Host bindings live in a separate `0600` file (`<configDir>/host-resource-bindings.json`, never widening `host-policy.json`'s closed key set) mapping each logical `resourceId` either to a local resource (`kind: 'local'`, `resourceKind: 'git_repo' | 'workbook' | 'artifact_store' | 'document'`, `localPath`) strictly contained under `HostPolicy.allowedWorkdirRoots` with zero intra-root symlinks, or to a remote resource (`kind: 'remote'`, `resourceKind`, `ref`) preserved verbatim as an opaque reference with no local path expansion.
+- **Fail-closed preflight and error codes**: Failures exit nonzero with `owenloop operations [<CODE>]: ...` on stderr using the closed K03 error set (`SCHEMA_MISMATCH`, `STALE_LOCK`, `SECRET_DETECTED`, `ABSOLUTE_PATH`, `UNSUPPORTED_BINDING`, `DENIED_LOCAL_PATH`, `REVOKED_AUTH`, `FORBIDDEN`, `STALE_REVISION`, `INCOMPATIBLE_HOST`, `PORTABLE_OUTPUT_VIOLATION`).
+- **Library exports**: The in-process helpers (`loadK03OperationsBundle`, `planOperation`, `applyOperation`, `rollbackOperation`, `deriveOperationIdempotencyKey`, `assertK03PortableOutput`, `OperationsK03Error`) are exported from the package barrel.
 
 ## `shift` — foreground daemon and client
 

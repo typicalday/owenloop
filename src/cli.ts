@@ -36,7 +36,7 @@
 import { antigravityDetected, inspectAntigravityPlugin, installAntigravityPlugin } from './antigravity-plugin.ts';
 import { verifyInvocationDefinition } from './store/def-source.ts';
 import { withWorkflowSnapshotStoreGuard } from './store/snapshot-guard.ts';
-import { chmodSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -75,6 +75,25 @@ import type { CheckReport, CheckStep, WorkflowDef } from './types.ts';
 import { CliError, dbPathRefusingSymlink, detId, mkdirRefusingSymlink, nowMs, parseDurationMs, randId } from './util.ts';
 import { packageVersion } from './package-version.ts';
 import { OperationsError, previewOperations, validateOperations } from './operations/index.ts';
+import {
+  OperationsK03Error,
+  assertK03PortableOutput,
+  extractK03HostRequirements,
+  loadK03OperationsBundle,
+} from './operations-k03.ts';
+import type {
+  K03HostRequirements,
+  PortableApplyReceipt,
+  PortableOperationPlan,
+  PortableRollbackReceipt,
+} from './operations-k03.ts';
+import { applyOperation, planOperation, rollbackOperation } from './operations-hub.ts';
+import { HostPolicyError, loadHostPolicy } from '../packages/work/src/host/policy.ts';
+import {
+  loadHostResourceBindings,
+  preflightHostOperation,
+  resolveHostResourceBinding,
+} from '../packages/work/src/host/resource-bindings.ts';
 import {
   authHeader,
   deleteCredential,
@@ -489,6 +508,8 @@ const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   'verbose',
   'yes',
   'relay',
+  'approve',
+  'preview-token-stdin',
 ]);
 
 function parseArgs(argv: string[]): Args {
@@ -1091,16 +1112,541 @@ function runOperations<T>(fn: () => T): T {
   }
 }
 
+const OPERATIONS_GLOBAL_OPTIONS: ReadonlySet<string> = new Set(['db', 'defs', 'verbose', 'help']);
+
+const OPERATIONS_SUBCOMMAND_OPTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
+  validate: new Set(['lock', 'json']),
+  preview: new Set(['lock', 'json']),
+  plan: new Set([
+    'lock',
+    'json',
+    'hub',
+    'project',
+    'operation',
+    'ttl-ms',
+    'preview-token-file',
+    'host-policy',
+    'host-bindings',
+    'capabilities',
+  ]),
+  apply: new Set([
+    'json',
+    'hub',
+    'project',
+    'operation',
+    'preview-id',
+    'preview-digest',
+    'approval-id',
+    'approve',
+    'expected-previous-revision',
+    'preview-token-file',
+    'preview-token-stdin',
+    'idempotency-key',
+    'host-policy',
+    'host-bindings',
+    'capabilities',
+  ]),
+  rollback: new Set([
+    'json',
+    'hub',
+    'project',
+    'operation',
+    'target-revision',
+    'expected-current-revision',
+    'reason',
+  ]),
+};
+
+function enforceOperationsSubcommandOptions(sub: string, args: Args): void {
+  const allowed = OPERATIONS_SUBCOMMAND_OPTIONS[sub];
+  if (allowed === undefined) return;
+  for (const key of args.options.keys()) {
+    if (OPERATIONS_GLOBAL_OPTIONS.has(key)) continue;
+    if (!allowed.has(key)) {
+      throw new CliError(`owenloop operations ${sub}: option '--${key}' is not valid for '${sub}'`);
+    }
+  }
+  for (const key of args.missingOptionValues) {
+    if (allowed.has(key)) {
+      throw new CliError(`owenloop operations ${sub}: --${key} requires a value`);
+    }
+  }
+}
+
+function redactOperationsDiagnostics(message: string, secrets: readonly string[]): string {
+  let out = message;
+  for (const secret of secrets) {
+    if (secret.length > 0 && out.includes(secret)) {
+      out = out.split(secret).join('<redacted>');
+    }
+  }
+  // Redact absolute machine paths so CLI diagnostics never leak Host filesystem roots.
+  out = out.replace(/\/(?:Users|home|private\/var|var\/folders|tmp|etc|opt|root)\/[^\s"'`,;)]+/g, '<local-path>');
+  out = out.replace(/[A-Za-z]:\\[^\s"'`,;)]+/g, '<local-path>');
+  return out;
+}
+
+function formatOperationsK03Error(err: unknown, secrets: readonly string[]): never {
+  if (err instanceof OperationsK03Error) {
+    throw new CliError(
+      `owenloop operations [${err.code}]: ${redactOperationsDiagnostics(err.message, secrets)}`,
+    );
+  }
+  if (err instanceof HostPolicyError) {
+    const raw = err.message;
+    const isPathDenied =
+      raw.includes('cannot read host policy') ||
+      raw.includes('unsafe permissions') ||
+      raw.includes('symlinks are refused') ||
+      raw.includes('must be an absolute path');
+    const code = isPathDenied ? 'DENIED_LOCAL_PATH' : 'INCOMPATIBLE_HOST';
+    throw new CliError(
+      `owenloop operations [${code}]: ${redactOperationsDiagnostics(raw, secrets)}`,
+    );
+  }
+  if (err instanceof CliError) {
+    throw new CliError(redactOperationsDiagnostics(err.message, secrets), { exitCode: err.exitCode });
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  throw new CliError(redactOperationsDiagnostics(msg, secrets));
+}
+
+function parseCapabilitiesFlag(raw: string | undefined): string[] {
+  if (raw === undefined) return [];
+  const items = raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (items.length === 0) {
+    throw new OperationsK03Error('SCHEMA_MISMATCH', '--capabilities requires a non-empty comma-separated list');
+  }
+  return items;
+}
+
+function writePreviewTokenFileExclusive0600(filePath: string, previewToken: string): void {
+  const abs = resolve(filePath);
+  const parentStat = lstatSync(dirname(abs), { throwIfNoEntry: false });
+  if (parentStat === undefined || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new OperationsK03Error(
+      'DENIED_LOCAL_PATH',
+      '--preview-token-file parent directory must be an existing non-symlink directory',
+    );
+  }
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  try {
+    try {
+      fd = openSync(abs, flags, 0o600);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EEXIST' || code === 'ELOOP') {
+        throw new OperationsK03Error(
+          'DENIED_LOCAL_PATH',
+          '--preview-token-file refuses existing files and symbolic links',
+        );
+      }
+      throw new OperationsK03Error(
+        'DENIED_LOCAL_PATH',
+        `failed to create --preview-token-file (${code ?? 'IO_ERROR'})`,
+      );
+    }
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new OperationsK03Error(
+        'DENIED_LOCAL_PATH',
+        '--preview-token-file target must be a regular file',
+      );
+    }
+    writeSync(fd, `${previewToken}\n`, null, 'utf8');
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+  chmodSync(abs, 0o600);
+}
+
+function readPreviewTokenFile0600(filePath: string): string {
+  const abs = resolve(filePath);
+  const parentStat = lstatSync(dirname(abs), { throwIfNoEntry: false });
+  if (parentStat === undefined || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new OperationsK03Error(
+      'DENIED_LOCAL_PATH',
+      '--preview-token-file parent directory must be a non-symlink directory',
+    );
+  }
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  try {
+    try {
+      fd = openSync(abs, flags);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP') {
+        throw new OperationsK03Error(
+          'DENIED_LOCAL_PATH',
+          '--preview-token-file refuses symbolic links',
+        );
+      }
+      throw new OperationsK03Error(
+        'DENIED_LOCAL_PATH',
+        `cannot open --preview-token-file (${code ?? 'IO_ERROR'})`,
+      );
+    }
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new OperationsK03Error(
+        'DENIED_LOCAL_PATH',
+        '--preview-token-file must be a regular file',
+      );
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      throw new OperationsK03Error(
+        'DENIED_LOCAL_PATH',
+        `--preview-token-file has unsafe permissions 0${(stat.mode & 0o777).toString(8)} (expected 0600 or stricter)`,
+      );
+    }
+    if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+      throw new OperationsK03Error(
+        'DENIED_LOCAL_PATH',
+        '--preview-token-file is not owned by the current user',
+      );
+    }
+    const raw = readFileSync(fd, 'utf8').trim();
+    if (raw.length === 0) {
+      throw new OperationsK03Error('SCHEMA_MISMATCH', '--preview-token-file is empty');
+    }
+    return raw;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+async function resolveApplyPreviewToken(io: CliIO, args: Args): Promise<string> {
+  const tokenFile = last(args, 'preview-token-file');
+  const fromStdin = flag(args, 'preview-token-stdin');
+  const envRaw = io.env.OWENLOOP_PREVIEW_TOKEN;
+  const fromEnv = typeof envRaw === 'string' && envRaw.trim().length > 0;
+
+  const sourceCount = (tokenFile !== undefined ? 1 : 0) + (fromStdin ? 1 : 0) + (fromEnv ? 1 : 0);
+  if (sourceCount === 0) {
+    throw new OperationsK03Error(
+      'SCHEMA_MISMATCH',
+      'missing previewToken: supply --preview-token-file, --preview-token-stdin, or OWENLOOP_PREVIEW_TOKEN',
+    );
+  }
+  if (sourceCount > 1) {
+    throw new OperationsK03Error(
+      'SCHEMA_MISMATCH',
+      'conflicting previewToken sources: supply only one of --preview-token-file, --preview-token-stdin, or OWENLOOP_PREVIEW_TOKEN',
+    );
+  }
+
+  if (tokenFile !== undefined) {
+    return readPreviewTokenFile0600(resolve(io.cwd, tokenFile));
+  }
+  if (fromStdin) {
+    const raw = (await (io.readStdin ?? defaultReadStdin)()).trim();
+    if (raw.length === 0) {
+      throw new OperationsK03Error('SCHEMA_MISMATCH', '--preview-token-stdin received an empty token');
+    }
+    return raw;
+  }
+  return envRaw!.trim();
+}
+
+function resolveOperationsHostPreflightInputs(
+  io: CliIO,
+  args: Args,
+): { hostPolicyPath: string; hostBindingsPath: string; capabilities: string[] } | undefined {
+  const hostPolicyArg = last(args, 'host-policy');
+  const hostBindingsArg = last(args, 'host-bindings');
+  const capabilitiesArg = last(args, 'capabilities');
+
+  if (hostPolicyArg === undefined && hostBindingsArg === undefined && capabilitiesArg === undefined) {
+    return undefined;
+  }
+  if (hostPolicyArg === undefined || hostBindingsArg === undefined) {
+    throw new OperationsK03Error(
+      'INCOMPATIBLE_HOST',
+      'Host preflight requires both --host-policy <path> and --host-bindings <path>',
+    );
+  }
+  return {
+    hostPolicyPath: resolve(io.cwd, hostPolicyArg),
+    hostBindingsPath: resolve(io.cwd, hostBindingsArg),
+    capabilities: parseCapabilitiesFlag(capabilitiesArg),
+  };
+}
+
+function emitPortableOperationsText(
+  io: CliIO,
+  lines: readonly string[],
+  forbiddenTokens: readonly string[],
+): void {
+  assertK03PortableOutput({ lines }, forbiddenTokens, 'cli-stdout');
+  for (const line of lines) {
+    io.out(line);
+  }
+}
+
+async function dispatchOperationsAsync(io: CliIO, args: Args): Promise<number> {
+  const sub = need(args, 1, 'plan|apply|rollback');
+  enforceOperationsSubcommandOptions(sub, args);
+
+  const secretsToRedact: string[] = [];
+  const hostPolicyArg = last(args, 'host-policy');
+  const hostBindingsArg = last(args, 'host-bindings');
+  if (hostPolicyArg !== undefined) {
+    const abs = resolve(io.cwd, hostPolicyArg);
+    secretsToRedact.push(abs, dirname(abs));
+  }
+  if (hostBindingsArg !== undefined) {
+    const abs = resolve(io.cwd, hostBindingsArg);
+    secretsToRedact.push(abs, dirname(abs));
+  }
+
+  try {
+    const hubOrigin = resolveHub(io, args);
+    const asJson = flag(args, 'json');
+
+    if (sub === 'plan') {
+      if (args.positionals.length !== 3) {
+        throw new CliError(
+          'invalid operations plan arguments; usage: owenloop operations plan <dir> --project <p> --operation <op> [--lock <relPath>] [--hub <url>] [--ttl-ms <ms>] [--preview-token-file <path>] [--host-policy <path> --host-bindings <path>] [--capabilities <a,b>] [--json]',
+        );
+      }
+      const targetDir = need(args, 2, 'dir');
+      const project = needOpt(args, 'project');
+      const operation = needOpt(args, 'operation');
+      const lockRelPath = last(args, 'lock');
+      const ttlMsRaw = numOpt(args, 'ttl-ms');
+      if (ttlMsRaw !== undefined && (!Number.isInteger(ttlMsRaw) || ttlMsRaw <= 0)) {
+        throw new OperationsK03Error('SCHEMA_MISMATCH', '--ttl-ms must be a positive integer');
+      }
+      const tokenFileArg = last(args, 'preview-token-file');
+      const hostPreflight = resolveOperationsHostPreflightInputs(io, args);
+
+      const dirAbs = resolve(io.cwd, targetDir);
+      secretsToRedact.push(dirAbs);
+      const bundle = loadK03OperationsBundle(
+        dirAbs,
+        lockRelPath === undefined ? undefined : { lockRelPath },
+      );
+
+      if (hostPreflight !== undefined) {
+        const policy = loadHostPolicy(hostPreflight.hostPolicyPath, io.env);
+        const bindings = loadHostResourceBindings(hostPreflight.hostBindingsPath);
+        const snapshotReqs = extractK03HostRequirements(bundle.snapshot, project);
+        const mergedCaps = [
+          ...(snapshotReqs.capabilities ?? []),
+          ...hostPreflight.capabilities,
+        ];
+        const reqs: K03HostRequirements = {
+          ...snapshotReqs,
+          ...(mergedCaps.length > 0 ? { capabilities: mergedCaps } : {}),
+        };
+        const preflightRes = preflightHostOperation(reqs, bindings, policy);
+        for (const binding of preflightRes.resolvedBindings) {
+          if (binding.kind === 'local') {
+            secretsToRedact.push(binding.canonicalLocalPath);
+          }
+        }
+        for (const root of policy.allowedWorkdirRoots) {
+          secretsToRedact.push(root);
+        }
+      }
+
+      const result = await planOperation({
+        io,
+        hubOrigin,
+        project,
+        operation,
+        bundle,
+        ...(ttlMsRaw === undefined ? {} : { ttlMs: ttlMsRaw }),
+      });
+      secretsToRedact.push(result.previewToken);
+
+      if (tokenFileArg !== undefined) {
+        writePreviewTokenFileExclusive0600(resolve(io.cwd, tokenFileArg), result.previewToken);
+      }
+
+      const portablePlan: PortableOperationPlan = result.plan;
+      assertK03PortableOutput(portablePlan, secretsToRedact, 'operations.plan');
+
+      if (asJson) {
+        print(io, portablePlan);
+      } else {
+        const lines: string[] = [
+          `project: ${portablePlan.project}`,
+          `operation: ${portablePlan.operation}`,
+          `uploadId: ${portablePlan.uploadId}`,
+          `previewId: ${portablePlan.previewId}`,
+          `previewDigest: ${portablePlan.previewDigest}`,
+          `snapshotDigest: ${portablePlan.snapshotDigest}`,
+          `lockDigest: ${portablePlan.lockDigest}`,
+        ];
+        if (portablePlan.currentRevision !== undefined) {
+          lines.push(`currentRevision: ${portablePlan.currentRevision ?? 'null'}`);
+        }
+        if (portablePlan.expiresAt !== undefined) {
+          lines.push(`expiresAt: ${portablePlan.expiresAt}`);
+        }
+        emitPortableOperationsText(io, lines, secretsToRedact);
+      }
+      return 0;
+    }
+
+    if (sub === 'apply') {
+      if (args.positionals.length !== 2) {
+        throw new CliError(
+          'invalid operations apply arguments; usage: owenloop operations apply --project <p> --operation <op> --preview-id <id> --preview-digest <sha256:...> --expected-previous-revision <rev|null> (--approve | --approval-id <id>) [--preview-token-file <path> | --preview-token-stdin] [--idempotency-key <key>] [--host-policy <path> --host-bindings <path>] [--capabilities <a,b>] [--hub <url>] [--json]',
+        );
+      }
+      const project = needOpt(args, 'project');
+      const operation = needOpt(args, 'operation');
+      const previewId = needOpt(args, 'preview-id');
+      const previewDigest = needOpt(args, 'preview-digest');
+      const expectedPrevRaw = needOpt(args, 'expected-previous-revision');
+      const expectedPreviousRevision = expectedPrevRaw === 'null' ? null : expectedPrevRaw;
+      const approve = flag(args, 'approve');
+      const approvalId = last(args, 'approval-id');
+      const idempotencyKey = last(args, 'idempotency-key');
+      const hostPreflight = resolveOperationsHostPreflightInputs(io, args);
+
+      const previewToken = await resolveApplyPreviewToken(io, args);
+      secretsToRedact.push(previewToken);
+
+      if (hostPreflight !== undefined) {
+        const policy = loadHostPolicy(hostPreflight.hostPolicyPath, io.env);
+        const bindings = loadHostResourceBindings(hostPreflight.hostBindingsPath);
+        preflightHostOperation({ capabilities: hostPreflight.capabilities }, bindings, policy);
+        for (const [resourceId, entry] of Object.entries(bindings.bindings)) {
+          const resolved = resolveHostResourceBinding(
+            { id: resourceId, kind: entry.resourceKind, locality: entry.kind },
+            bindings,
+            policy,
+          );
+          if (resolved.kind === 'local') {
+            secretsToRedact.push(resolved.canonicalLocalPath);
+          }
+        }
+        for (const root of policy.allowedWorkdirRoots) {
+          secretsToRedact.push(root);
+        }
+      }
+
+      const receipt: PortableApplyReceipt = await applyOperation({
+        io,
+        hubOrigin,
+        project,
+        operation,
+        previewId,
+        previewToken,
+        previewDigest,
+        expectedPreviousRevision,
+        ...(approve ? { approve: true } : {}),
+        ...(approvalId === undefined ? {} : { approvalId }),
+        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+      });
+      assertK03PortableOutput(receipt, secretsToRedact, 'operations.apply');
+
+      if (asJson) {
+        print(io, receipt);
+      } else {
+        const lines: string[] = [
+          `project: ${receipt.project}`,
+          `operation: ${receipt.operation}`,
+          `previewId: ${receipt.previewId}`,
+          `approvalId: ${receipt.approvalId}`,
+          `idempotencyKey: ${receipt.idempotencyKey}`,
+          `expectedPreviousRevision: ${receipt.expectedPreviousRevision ?? 'null'}`,
+          `activeRevision: ${receipt.activeRevision}`,
+        ];
+        if (receipt.status !== undefined) lines.push(`status: ${receipt.status}`);
+        emitPortableOperationsText(io, lines, secretsToRedact);
+      }
+      return 0;
+    }
+
+    if (sub === 'rollback') {
+      if (args.positionals.length !== 2) {
+        throw new CliError(
+          'invalid operations rollback arguments; usage: owenloop operations rollback --project <p> --operation <op> --target-revision <rev> --expected-current-revision <rev> [--reason <text>] [--hub <url>] [--json]',
+        );
+      }
+      const project = needOpt(args, 'project');
+      const operation = needOpt(args, 'operation');
+      const targetRevision = needOpt(args, 'target-revision');
+      const expectedCurrentRevision = needOpt(args, 'expected-current-revision');
+      const reason = last(args, 'reason');
+
+      const receipt: PortableRollbackReceipt = await rollbackOperation({
+        io,
+        hubOrigin,
+        project,
+        operation,
+        targetRevision,
+        expectedCurrentRevision,
+        ...(reason === undefined ? {} : { reason }),
+      });
+      assertK03PortableOutput(receipt, secretsToRedact, 'operations.rollback');
+
+      if (asJson) {
+        print(io, receipt);
+      } else {
+        const lines: string[] = [
+          `project: ${receipt.project}`,
+          `operation: ${receipt.operation}`,
+          `targetRevision: ${receipt.targetRevision}`,
+          `expectedCurrentRevision: ${receipt.expectedCurrentRevision}`,
+          `activeRevision: ${receipt.activeRevision}`,
+        ];
+        if (receipt.reason !== undefined) lines.push(`reason: ${receipt.reason}`);
+        if (receipt.status !== undefined) lines.push(`status: ${receipt.status}`);
+        emitPortableOperationsText(io, lines, secretsToRedact);
+      }
+      return 0;
+    }
+
+    throw new CliError(
+      `owenloop operations: unknown subcommand '${sub}' (expected validate, preview, plan, apply, or rollback)`,
+    );
+  } catch (err) {
+    formatOperationsK03Error(err, secretsToRedact);
+  }
+}
+
 /**
  * `owenloop operations validate|preview` — read-only offline compiler and lock
  * verifier for `operations/v1` descriptors. Dispatched before `openCtx` so it
  * never creates or opens `.owenloop/state.db` and never requires a Git checkout.
  */
 function dispatchOperations(io: CliIO, args: Args): number {
-  const sub = need(args, 1, 'validate|preview');
-  if (sub !== 'validate' && sub !== 'preview') {
-    throw new CliError(`owenloop operations: unknown subcommand '${sub}' (expected validate or preview)`);
+  const sub = need(args, 1, 'validate|preview|plan|apply|rollback');
+  if (sub === 'plan' || sub === 'apply' || sub === 'rollback') {
+    throw new CliError(`owenloop operations ${sub} requires the async entry point`);
   }
+  if (sub !== 'validate' && sub !== 'preview') {
+    throw new CliError(
+      `owenloop operations: unknown subcommand '${sub}' (expected validate, preview, plan, apply, or rollback)`,
+    );
+  }
+  enforceOperationsSubcommandOptions(sub, args);
   if (args.positionals.length !== 3) {
     throw new CliError(`invalid operations arguments; usage: owenloop operations ${sub} <dir> [--lock <relPath>] [--json]`);
   }
@@ -2490,6 +3036,12 @@ Commands:
 ${' '.repeat(41)}dry-run or collect superseded content-addressed store objects
   operations validate <dir> [--lock <relPath>] [--json]  validate operations/v1 descriptor and lockfile offline (read-only)
   operations preview <dir> [--lock <relPath>] [--json]   compile and print deterministic operations/v1 snapshot preview (read-only)
+  operations plan <dir> --project <p> --operation <op> [--lock <relPath>] [--hub <url>] [--ttl-ms <ms>] [--preview-token-file <path>] [--host-policy <path> --host-bindings <path>] [--capabilities <a,b>] [--json]
+                                         stage a K03 operations bundle on the hub, run optional Host preflight, and print a portable preview plan
+  operations apply --project <p> --operation <op> --preview-id <id> --preview-digest <sha256:...> --expected-previous-revision <rev|null> (--approve | --approval-id <id>) [--preview-token-file <path> | --preview-token-stdin] [--idempotency-key <key>] [--host-policy <path> --host-bindings <path>] [--capabilities <a,b>] [--hub <url>] [--json]
+                                         approve (when --approve) and CAS-activate a previewed K03 operation revision
+  operations rollback --project <p> --operation <op> --target-revision <rev> --expected-current-revision <rev> [--reason <text>] [--hub <url>] [--json]
+                                         CAS-rollback an operation to a target revision on the hub
   publish <source-dir> [--output <bundle.wnlp>] [--source <json>] [--unsigned] [--hub <origin>]
                                          pack a bundle and sign its canonical digest (signed by default)
   approve-pr --repo <owner/repo> --pr <n> --base <sha> --head <sha> --tree <sha> --reason <text>... [--protected-path <path>...] [--workflow <wf>] [--output <file>] [--hub <origin>] [--gate <name>]
@@ -2662,7 +3214,7 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['defs', cmdOpts()],
   ['add', cmdOpts('recover', 'global')],
   ['bundle', cmdOpts('output', 'keep', 'yes', 'global')],
-  ['operations', cmdOpts('lock', 'json')],
+  ['operations', cmdOpts('lock', 'json', 'hub', 'project', 'operation', 'ttl-ms', 'preview-token-file', 'preview-token-stdin', 'preview-id', 'preview-digest', 'approval-id', 'approve', 'expected-previous-revision', 'target-revision', 'expected-current-revision', 'reason', 'idempotency-key', 'host-policy', 'host-bindings', 'capabilities')],
   ['login', cmdOpts('hub', 'with-token', 'as')],
   ['logout', cmdOpts('hub', 'as')],
   ['connect', cmdOpts('hub', 'as')],
@@ -10934,14 +11486,20 @@ export async function mainAsync(argv: string[], customIO?: CliIO): Promise<numbe
   const args = parseArgs(argv);
   const command = args.positionals[0];
 	const asyncBundleGc = command === 'bundle' && args.positionals[1] === 'gc';
+  const asyncOperations =
+    command === 'operations' &&
+    (args.positionals[1] === 'plan' ||
+      args.positionals[1] === 'apply' ||
+      args.positionals[1] === 'rollback');
   const streamCheck = customIO === undefined && command === 'check' && last(args, 'format') === 'json';
-	if (command === undefined || (!ASYNC_COMMANDS.has(command) && !asyncBundleGc && !streamCheck)) {
+	if (command === undefined || (!ASYNC_COMMANDS.has(command) && !asyncBundleGc && !asyncOperations && !streamCheck)) {
 		return main(argv, io);
 	}
   try {
 	const short = preflight(command, args, io);
 	if (short !== undefined) return short;
 	if (asyncBundleGc) return await dispatchBundleGc(io, args);
+    if (asyncOperations) return await dispatchOperationsAsync(io, args);
     if (streamCheck) {
       return await dispatch(command, io, args, (report) => writeCheckReportJson(report, writeCheckStdout));
     }
