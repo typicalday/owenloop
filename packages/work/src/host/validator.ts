@@ -11,6 +11,15 @@ import { parseCapabilityPattern } from '../../../../src/capabilities.ts';
 import type { DesiredShift, DesiredShiftState, RosterCandidateWire } from '../hub/types.ts';
 import { validateScopeList } from '../shift/scopes.ts';
 import {
+  buildHostAuthorityBundle,
+  sanitizePortableHostText,
+  type HostAuthorityBundle,
+} from './authority.ts';
+import {
+  extractOpsExecutionContext,
+  preflightOpsExecutionSync,
+} from './enforcement.ts';
+import {
   DEFAULT_HOST_DISPATCH_CAP,
   DEFAULT_HOST_MAX_CONCURRENT_AGENTS,
   DEFAULT_HOST_MAX_MANAGED_SHIFTS,
@@ -31,6 +40,7 @@ export type ViolationDimension =
   | 'maxConcurrentAgents'
   | 'dispatchCap'
   | 'operator'
+  | 'resource'
   | 'shape';
 
 export interface Violation {
@@ -73,6 +83,7 @@ export function deriveHostShiftId6(shiftId: string): string {
 export function validateDesiredShift(
   policy: HostPolicy,
   rawShift: unknown,
+  authority?: HostAuthorityBundle,
 ): DesiredShiftValidationResult {
   const violations: Violation[] = [];
 
@@ -330,12 +341,53 @@ export function validateDesiredShift(
     }
   }
 
+  if (desiredState !== 'stopped') {
+    if (authority !== undefined && authority.bindings.kind === 'invalid') {
+      violations.push({
+        dimension: 'resource',
+        detail: sanitizePortableHostText(authority.bindings.portableReason),
+      });
+    } else {
+      const extractedOps = extractOpsExecutionContext(rawShift);
+      if (extractedOps.kind === 'invalid') {
+        const dimension: ViolationDimension =
+          extractedOps.code === 'UNSUPPORTED_BINDING' || extractedOps.code === 'DENIED_LOCAL_PATH'
+            ? 'resource'
+            : 'shape';
+        violations.push({
+          dimension,
+          detail: sanitizePortableHostText(extractedOps.portableReason),
+        });
+      } else if (extractedOps.kind === 'present') {
+        const effectiveAuthority =
+          authority ?? buildHostAuthorityBundle(policy, { kind: 'absent' });
+        const verdict = preflightOpsExecutionSync(effectiveAuthority, extractedOps.context);
+        if (!verdict.ok) {
+          let dimension: ViolationDimension = 'resource';
+          if (verdict.code === 'INCOMPATIBLE_HOST') {
+            if (/\bscope/i.test(verdict.portableReason)) dimension = 'scope';
+            else if (/\bcrew/i.test(verdict.portableReason)) dimension = 'crew';
+            else if (/\bcapability/i.test(verdict.portableReason)) dimension = 'capability';
+          } else if (verdict.code === 'SCHEMA_MISMATCH') {
+            dimension = 'shape';
+          }
+          violations.push({
+            dimension,
+            detail: sanitizePortableHostText(verdict.portableReason),
+          });
+        }
+      }
+    }
+  }
+
   if (violations.length > 0) {
     return { ok: false, violations };
   }
 
   const presetId = rawShift['presetId'];
   const updatedAt = rawShift['updatedAt'];
+  const rawOps = rawShift['ops'];
+  const rawOpsExecution = rawShift['opsExecution'];
   const shift: DesiredShift = {
     id: id as string,
     name: name as string,
@@ -349,6 +401,8 @@ export function validateDesiredShift(
     revision: revision as number,
     ...(typeof updatedBy === 'string' || updatedBy === null ? { updatedBy } : {}),
     ...(typeof updatedAt === 'string' || typeof updatedAt === 'number' || updatedAt === null ? { updatedAt } : {}),
+    ...(isPlainObject(rawOps) ? { ops: rawOps } : {}),
+    ...(isPlainObject(rawOpsExecution) ? { opsExecution: rawOpsExecution } : {}),
   };
   return { ok: true, shift };
 }
@@ -362,6 +416,7 @@ export function validateDesiredShift(
 export function validateDesiredShifts(
   policy: HostPolicy,
   shifts: readonly unknown[],
+  authority?: HostAuthorityBundle,
 ): DesiredShiftValidationResult[] {
   const seenIds = new Set<string>();
   const seenId6 = new Map<string, string>();
@@ -372,7 +427,7 @@ export function validateDesiredShifts(
   let activeCount = 0;
 
   return shifts.map((rawShift) => {
-    const result = validateDesiredShift(policy, rawShift);
+    const result = validateDesiredShift(policy, rawShift, authority);
     const rawId = isPlainObject(rawShift) && isNonEmptyString(rawShift['id']) ? rawShift['id'] : undefined;
     const extra: Violation[] = [];
     if (rawId !== undefined) {

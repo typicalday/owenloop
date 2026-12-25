@@ -29,6 +29,7 @@ import {
   type ObservedShiftReport,
 } from '../hub/types.ts';
 import { DEFAULT_HUB_CALL_TIMEOUT_MS } from '../shift/loop.ts';
+import { sanitizePortableHostText } from './authority.ts';
 import type { ObservedChildShift } from './reconciler.ts';
 
 export const DEFAULT_HOST_POLL_INTERVAL_MS = 5_000;
@@ -44,6 +45,15 @@ const DEFAULT_TRANSIENT_ERROR_BASE_MS = 2_000;
 export interface HostLoopOptions {
   hub: HubClient;
   envelope: HostEnvelope;
+  /** Optional live local authority reloader invoked on startup, reconnect, and poll. */
+  reloadAuthority?: () =>
+    | { ok: true; fingerprint: string; envelope: HostEnvelope }
+    | { ok: false; reason: string };
+  /** Invoked when reloadAuthority reports revoked/invalid local authority. */
+  onAuthorityRevoked?: (
+    observed: readonly ObservedChildShift[],
+    reason: string,
+  ) => Promise<void>;
   discoverObserved: () => Promise<ObservedChildShift[]>;
   reconcile: (
     desired: readonly unknown[],
@@ -171,6 +181,9 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
       }
     }
   }
+  let activeEnvelope: HostEnvelope = opts.envelope;
+  let lastAuthorityFingerprint: string | undefined;
+  let hubDisconnected = false;
   let envelopePosted = false;
   let cursor: number | undefined;
   let needsSync = true;
@@ -219,29 +232,76 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
       DEFAULT_TRANSIENT_ERROR_BASE_MS * 2 ** Math.min(transientErrorStreak - 1, 6),
     );
     backoffUntil = Math.max(backoffUntil, monotonicNow() + delay);
-    err(`host supervisor: ${op} failed (${errMsg(error)}); backing off ${delay}ms`);
+    err(
+      `host supervisor: ${op} failed (${sanitizePortableHostText(errMsg(error))}); backing off ${delay}ms`,
+    );
   }
 
   async function iterate(): Promise<void> {
     if (stopped) return;
+
+    // 0. Reload local HostAuthorityBundle before every startup/reconnect/poll cycle.
+    if (opts.reloadAuthority !== undefined) {
+      let reloaded:
+        | { ok: true; fingerprint: string; envelope: HostEnvelope }
+        | { ok: false; reason: string };
+      try {
+        reloaded = opts.reloadAuthority();
+      } catch (error) {
+        reloaded = { ok: false, reason: sanitizePortableHostText(errMsg(error)) };
+      }
+      if (!reloaded.ok) {
+        const sanitizedReason = sanitizePortableHostText(reloaded.reason);
+        envelopePosted = false;
+        needsSync = true;
+        lastAuthorityFingerprint = undefined;
+        let observed: ObservedChildShift[] = [];
+        try {
+          observed = await opts.discoverObserved();
+        } catch {
+          observed = [];
+        }
+        if (opts.onAuthorityRevoked !== undefined) {
+          await opts.onAuthorityRevoked(observed, sanitizedReason);
+        }
+        err(
+          `host supervisor: local authority revoked or invalid (${sanitizedReason}); halted shifts`,
+        );
+        return;
+      }
+      activeEnvelope = reloaded.envelope;
+      if (lastAuthorityFingerprint !== undefined && reloaded.fingerprint !== lastAuthorityFingerprint) {
+        envelopePosted = false;
+        needsSync = true;
+      }
+      lastAuthorityFingerprint = reloaded.fingerprint;
+    }
+
     if (monotonicNow() < backoffUntil) return;
 
-    // 1. Ensure host envelope is posted once at startup (retry on transient/429 error).
+    if (hubDisconnected) {
+      envelopePosted = false;
+      needsSync = true;
+    }
+
+    // 1. Ensure host envelope is posted on startup, drift, and reconnect.
     if (!envelopePosted) {
       if (opts.hub.postHostEnvelope === undefined) {
         throw new Error('hub client does not support postHostEnvelope');
       }
       try {
         const envRes = await boundedHubCall('host postHostEnvelope', (signal) =>
-          opts.hub.postHostEnvelope!(opts.envelope, signal),
+          opts.hub.postHostEnvelope!(activeEnvelope, signal),
         );
         const envAgentId = (envRes as Record<string, unknown>)['agentId'];
         if (typeof envAgentId === 'string' && envAgentId.trim() !== '') {
           lastAgentId = envAgentId.trim();
         }
         envelopePosted = true;
+        hubDisconnected = false;
       } catch (error) {
         if (stopped || stopAbort.signal.aborted) return;
+        hubDisconnected = true;
         if (isRateLimitError(error)) {
           applyRateLimitBackoff(error, 'postHostEnvelope');
         } else {
@@ -266,6 +326,7 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
       nextCursor = wakeRes.cursor;
     } catch (error) {
       if (stopped || stopAbort.signal.aborted) return;
+      hubDisconnected = true;
       if (isRateLimitError(error)) {
         applyRateLimitBackoff(error, 'wake');
       } else {
@@ -306,6 +367,7 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
       desiredRevision = response.revision;
     } catch (error) {
       if (stopped || stopAbort.signal.aborted) return;
+      hubDisconnected = true;
       needsSync = true;
       if (isRateLimitError(error)) {
         applyRateLimitBackoff(error, 'getDesiredShifts');
@@ -367,6 +429,7 @@ export function createHostLoop(opts: HostLoopOptions): HostLoop {
       observed = await opts.discoverObserved();
     } catch (error) {
       if (stopped || stopAbort.signal.aborted) return;
+      hubDisconnected = true;
       needsSync = true;
       applyTransientBackoff(error, 'discoverObserved');
       return;
