@@ -72,6 +72,7 @@ export interface ManagedShiftPolicySnapshot {
   readonly version: 1;
   readonly shiftId: string;
   readonly revision: number;
+  readonly bindingsDigest?: string | null;
   readonly policy: HostPolicySnapshotPolicy;
   readonly allowedSignersText?: string;
   readonly approvedSignerKeyIds: readonly string[];
@@ -141,6 +142,21 @@ export function shiftBootInvariantsChanged(
   if (scopesWidenedOrCleared(prev.policy.shiftScopes, next.policy.shiftScopes)) {
     return true;
   }
+  if ((prev.bindingsDigest ?? null) !== (next.bindingsDigest ?? null)) {
+    return true;
+  }
+  if (
+    canonicalSerialize(prev.policy.allowedCapabilities ?? null) !==
+    canonicalSerialize(next.policy.allowedCapabilities ?? null)
+  ) {
+    return true;
+  }
+  if (
+    canonicalSerialize(prev.policy.allowedCrews ?? null) !==
+    canonicalSerialize(next.policy.allowedCrews ?? null)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -180,6 +196,7 @@ export function buildHostPolicySnapshot(params: {
   shiftId: string;
   revision: number;
   policy: HostPolicy;
+  bindingsDigest?: string | null;
   shiftCrews?: readonly string[];
   shiftScopes?: readonly string[];
   rosterOverrides?: Roster;
@@ -248,6 +265,7 @@ export function buildHostPolicySnapshot(params: {
     version: 1,
     shiftId,
     revision,
+    ...(params.bindingsDigest !== undefined ? { bindingsDigest: params.bindingsDigest } : {}),
     policy: snapshotPolicy,
     ...(policy.allowedSignersText !== undefined ? { allowedSignersText: policy.allowedSignersText } : {}),
     approvedSignerKeyIds: [...policy.approvedSignerKeyIds],
@@ -348,6 +366,14 @@ function validateSnapshotObject(parsed: unknown, path: string): ManagedShiftPoli
   }
   if (typeof parsed['revision'] !== 'number' || !Number.isInteger(parsed['revision']) || parsed['revision'] < 0) {
     throw new HostPolicySnapshotError(`host policy snapshot at ${path} missing valid revision`);
+  }
+  const bindingsDigest = parsed['bindingsDigest'];
+  if (
+    bindingsDigest !== undefined &&
+    bindingsDigest !== null &&
+    (typeof bindingsDigest !== 'string' || !/^[0-9a-f]{64}$/.test(bindingsDigest))
+  ) {
+    throw new HostPolicySnapshotError(`host policy snapshot at ${path} has invalid bindingsDigest`);
   }
   const rawPolicy = parsed['policy'];
   if (!isPlainObject(rawPolicy)) {
