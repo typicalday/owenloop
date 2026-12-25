@@ -26,6 +26,7 @@ import { createHash } from 'node:crypto';
 import { parseRetryAfterHeaderMs } from '../../../../src/rate-limit-backoff.ts';
 import { HubError } from './types.ts';
 import { parseEnrollmentRosterResponse } from '../../../../src/crypto/index.ts';
+import { sanitizePortableHostText } from '../host/authority.ts';
 import type {
   AnswerApprovalRequest,
   AnswerApprovalResponse,
@@ -40,6 +41,9 @@ import type {
   ListHarnessModelsResponse,
   ListHostsResponse,
   ListPendingApprovalsResponse,
+  OpsResourceFenceResponse,
+  OpsWriteFenceCheckRequest,
+  OpsWriteFenceCheckResponse,
   ReportHostStateRequest,
   ReportHostStateResponse,
   RequestApprovalRequest,
@@ -171,6 +175,17 @@ export interface HubClient {
     req: SetHostShiftStateRequest,
     signal?: AbortSignal,
   ): Promise<SetHostShiftStateResponse>;
+  /** Operations v2 T02: fail-closed monotonic write-fence check for a resource. */
+  checkOpsWriteFence?(
+    req: OpsWriteFenceCheckRequest,
+    signal?: AbortSignal,
+  ): Promise<OpsWriteFenceCheckResponse>;
+  /** Operations v2 T02: read current resource fence state. */
+  getOpsResourceFence?(
+    projectId: string,
+    resourceId: string,
+    signal?: AbortSignal,
+  ): Promise<OpsResourceFenceResponse>;
   /**
    * Store opaque bytes as a file artifact and return the envelope naming them.
    *
@@ -457,15 +472,7 @@ export function createHubClient(opts: HubClientOptions): HubClient {
           }
         }
         if (reason !== null) {
-          // Defense in depth: redact absolute local filesystem paths before sending remotely.
-          reason = reason
-            .replace(/[A-Za-z]:\\[^\s'",;)}\]]+/g, '<redacted-path>')
-            .replace(/(?:^|[\s(:='"`])(\/[^\s'",;)}\]]+)/g, (match, pathPart: string) =>
-              match.replace(pathPart, '<redacted-path>'),
-            );
-          if (reason.length > 1000) {
-            reason = reason.slice(0, 1000);
-          }
+          reason = sanitizePortableHostText(reason, 1000);
         }
         const parsedMs = Date.parse(entry.updatedAt);
         const updatedAt = Number.isFinite(parsedMs) && parsedMs >= 0 ? Math.trunc(parsedMs) : Date.now();
@@ -518,6 +525,37 @@ export function createHubClient(opts: HubClientOptions): HubClient {
         );
       }
       return res as SetHostShiftStateResponse;
+    },
+    checkOpsWriteFence: async (req, signal) => {
+      const res = await post<unknown>(
+        `ops/projects/${encodeURIComponent(req.projectId)}/resources/${encodeURIComponent(req.resourceId)}/write-fence-check`,
+        {
+          requestId: req.requestId,
+          fenceToken: req.fenceToken,
+          resourceRev: req.resourceRev,
+          ...(req.workflowId !== undefined ? { workflowId: req.workflowId } : {}),
+        },
+        signal,
+      );
+      if (typeof res !== 'object' || res === null || Array.isArray(res)) {
+        throw new HubError(200, 'malformed write-fence-check response', 'malformed_response');
+      }
+      const rec = res as Record<string, unknown>;
+      if (typeof rec['allowed'] !== 'boolean') {
+        throw new HubError(200, 'malformed write-fence-check response', 'malformed_response');
+      }
+      return res as OpsWriteFenceCheckResponse;
+    },
+    getOpsResourceFence: async (projectId, resourceId, signal) => {
+      const res = await get<unknown>(
+        `ops/projects/${encodeURIComponent(projectId)}/resources/${encodeURIComponent(resourceId)}/fence`,
+        undefined,
+        signal,
+      );
+      if (typeof res !== 'object' || res === null || Array.isArray(res)) {
+        throw new HubError(200, 'malformed resource fence response', 'malformed_response');
+      }
+      return res as OpsResourceFenceResponse;
     },
     putFileArtifact: (req) => postBytes<PutFileArtifactResponse>('/api/file-artifacts', req),
   };

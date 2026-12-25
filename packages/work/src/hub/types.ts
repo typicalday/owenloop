@@ -74,6 +74,8 @@ export interface WorkOrder {
   feedback: string[];
   advisory: { model?: string; tools?: string[] };
   submit_hint: string;
+  ops?: Record<string, unknown>;
+  opsExecution?: Record<string, unknown>;
 }
 
 /** One instance row from an inbox-mode (`workflow` omitted) `whats_next`. */
@@ -307,6 +309,8 @@ export interface OrderPacket {
   judge?: string;
   spec?: Record<string, unknown>;
   x?: Record<string, unknown>;
+  ops?: Record<string, unknown>;
+  opsExecution?: Record<string, unknown>;
   consumes: Record<string, unknown>;
   /** Claim-time consumed versions when a compatible hub preserves the map. */
   consumedFingerprint?: Record<string, number>;
@@ -859,6 +863,8 @@ export interface DesiredShift {
   revision: number;
   updatedBy?: string | null;
   updatedAt?: string | number | null;
+  ops?: Record<string, unknown>;
+  opsExecution?: Record<string, unknown>;
 }
 
 export interface DesiredShiftsResponse {
@@ -964,6 +970,35 @@ export interface SetHostShiftStateResponse {
   ok?: true;
   shift?: HubManagedHostShiftSummary;
   revision?: number;
+  [key: string]: unknown;
+}
+
+// ---- operations v2 T02 resource write fencing -------------------------------
+
+export interface OpsWriteFenceCheckRequest {
+  projectId: string;
+  resourceId: string;
+  requestId: string;
+  fenceToken: string | number;
+  resourceRev: string | number;
+  workflowId?: string;
+}
+
+export interface OpsWriteFenceCheckResponse {
+  ok?: boolean;
+  allowed: boolean;
+  code?: string;
+  reason?: string;
+  currentFenceToken?: string | number;
+  currentResourceRev?: string | number;
+  [key: string]: unknown;
+}
+
+export interface OpsResourceFenceResponse {
+  ok?: boolean;
+  resourceId?: string;
+  fenceToken?: string | number;
+  resourceRev?: string | number;
   [key: string]: unknown;
 }
 
