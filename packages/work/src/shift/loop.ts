@@ -63,6 +63,7 @@ import {
   type AcquireFileLockOpts,
 } from '../../../../src/lock.ts';
 import { readDispatchBundle } from '../bundle/cache.ts';
+import { sanitizePortableHostText } from '../host/authority.ts';
 import type { HubClient } from '../hub/client.ts';
 import {
   HubError,
@@ -158,6 +159,10 @@ export interface ShiftLoopOptions {
   commandRouting?: unknown;
   /** Resolve exact order-pinned step metadata by `defDigest`; modern command orders fail closed without it. */
   resolveOrderStep?: (order: WorkOrder) => Promise<FetchedStep | undefined>;
+  /** Optional Operations v2 T05 pre-spawn preflight gate for Host-managed shifts. */
+  preflightOpsOrder?: (
+    order: WorkOrder,
+  ) => Promise<{ ok: true } | { ok: false; reason: string }>;
   pollIntervalMs: number;
   /** Maximum wake interval when no local or pending work needs polling. */
   idlePollMaxMs?: number;
@@ -2517,6 +2522,32 @@ export function createShiftLoop(opts: ShiftLoopOptions): ShiftLoop {
 		order,
 		'verification-failed',
 		`host policy: order ${wf}/${order.run} stamped crews ${JSON.stringify(orderCrews ?? null)} do not intersect shift serve_crews [${requestServeCrews.join(', ')}] — handing the claim back to the hub`,
+	      );
+	      armRefusalCooldown(wf, order, 'verification-failed', false);
+	      wfHadRefusal = true;
+	      continue;
+	    }
+	  }
+	  if (opts.preflightOpsOrder !== undefined && !reoffer && !workerRuns.has(order.run)) {
+	    let opsVerdict: { ok: true } | { ok: false; reason: string };
+	    try {
+	      opsVerdict = await opts.preflightOpsOrder(order);
+	    } catch (error) {
+	      opsVerdict = { ok: false, reason: sanitizePortableHostText(errMsg(error)) };
+	    }
+	    if (scopeNarrowedGeneration !== requestNarrowedGen) {
+	      await Promise.all([releaseStaleOrders(wf, orders.slice(orderIndex)), releaseStaleCandidates()]);
+	      abortedByScopeChange = true;
+	      break;
+	    }
+	    if (!opsVerdict.ok) {
+	      const sanitizedReason = sanitizePortableHostText(opsVerdict.reason);
+	      releaseOrder(
+		wf,
+		order,
+		'verification-failed',
+		`host ops preflight refused ${wf}/${order.run}: ${sanitizedReason} — handing the claim back to the hub`,
+		formatReleaseReason('verification-failed', sanitizedReason),
 	      );
 	      armRefusalCooldown(wf, order, 'verification-failed', false);
 	      wfHadRefusal = true;

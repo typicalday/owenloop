@@ -37,6 +37,7 @@ import {
   readHostPolicySnapshot,
   type ManagedShiftPolicySnapshot,
 } from '../host/snapshot.ts';
+import { verifyWorkerOpsOrder } from '../host/enforcement.ts';
 import { createShiftLogSink } from './logsink.ts';
 import { prepareShiftLogDir, shiftLogFile, sweepShiftLogs, unregisterShiftLogOwner } from './logretention.ts';
 import { stampShiftEvent, type ShiftEvent, type ShiftEventBody } from './protocol.ts';
@@ -521,6 +522,101 @@ export function validateHostSupervisedScopes(
   return undefined;
 }
 
+function sameOptionalStringList(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export interface HostSupervisedReconfigureContext {
+  readonly bootBindingsDigest: string | null;
+  readonly bootAllowedCapabilities?: readonly string[];
+  readonly bootAllowCommandLane: boolean;
+  readonly bootAllowedScopes?: readonly string[];
+  readonly bootShiftScopes?: readonly string[];
+}
+
+export function validateHostSupervisedReconfigure(
+  req: {
+    crews: readonly string[];
+    scopes?: readonly string[];
+    maxConcurrentAgents?: number;
+    dispatchCap?: number;
+  },
+  reloaded: ManagedShiftPolicySnapshot | undefined,
+  currentServeScopes: readonly string[],
+  ctx: HostSupervisedReconfigureContext,
+): void {
+  if (reloaded === undefined) {
+    throw new Error('host policy snapshot is no longer configured');
+  }
+  if ((reloaded.bindingsDigest ?? null) !== ctx.bootBindingsDigest) {
+    throw new Error('sealed host bindingsDigest changed; shift restart required');
+  }
+  if (reloaded.policy.allowCommandLane !== ctx.bootAllowCommandLane) {
+    throw new Error('sealed host allowCommandLane changed; shift restart required');
+  }
+  if (!sameOptionalStringList(ctx.bootAllowedCapabilities, reloaded.policy.allowedCapabilities)) {
+    throw new Error('sealed host allowedCapabilities changed; shift restart required');
+  }
+  const allowedCrews = reloaded.policy.allowedCrews;
+  if (allowedCrews !== undefined) {
+    for (const crew of req.crews) {
+      if (!allowedCrews.includes(crew)) {
+        throw new Error(`crew '${crew}' is not in sealed host allowedCrews`);
+      }
+    }
+  }
+  const sealedShiftCrews = reloaded.policy.shiftCrews;
+  if (sealedShiftCrews !== undefined) {
+    for (const crew of req.crews) {
+      if (!sealedShiftCrews.includes(crew)) {
+        throw new Error(`crew '${crew}' is not in sealed shift crews`);
+      }
+    }
+  }
+  const effectiveNextScopes = req.scopes !== undefined ? req.scopes : currentServeScopes;
+  const bootScopeErr = validateHostSupervisedScopes(effectiveNextScopes, {
+    allowedScopes: ctx.bootAllowedScopes,
+    shiftScopes: ctx.bootShiftScopes,
+  });
+  if (bootScopeErr !== undefined) {
+    throw new Error(bootScopeErr);
+  }
+  const reloadedScopeErr = validateHostSupervisedScopes(effectiveNextScopes, {
+    allowedScopes: reloaded.policy.allowedScopes,
+    shiftScopes: reloaded.policy.shiftScopes,
+  });
+  if (reloadedScopeErr !== undefined) {
+    throw new Error(reloadedScopeErr);
+  }
+  if (
+    req.maxConcurrentAgents !== undefined &&
+    reloaded.policy.maxConcurrentAgents !== undefined &&
+    req.maxConcurrentAgents > reloaded.policy.maxConcurrentAgents
+  ) {
+    throw new Error(
+      `maxConcurrentAgents ${req.maxConcurrentAgents} exceeds sealed ceiling ${reloaded.policy.maxConcurrentAgents}`,
+    );
+  }
+  if (
+    req.dispatchCap !== undefined &&
+    reloaded.policy.dispatchCap !== undefined &&
+    req.dispatchCap > reloaded.policy.dispatchCap
+  ) {
+    throw new Error(
+      `dispatchCap ${req.dispatchCap} exceeds sealed ceiling ${reloaded.policy.dispatchCap}`,
+    );
+  }
+}
+
 export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeOptions = {}): Promise<number> {
   const daemonMode = options.daemon === true;
   const roleLabel = options.role === 'shift' ? 'owenloop shift' : 'owenloop work shift';
@@ -551,6 +647,12 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
     hostSnapshot?.policy.shiftScopes !== undefined && hostSnapshot.policy.shiftScopes.length > 0
       ? Object.freeze(normalizeScopes(hostSnapshot.policy.shiftScopes))
       : undefined;
+  const bootBindingsDigest = hostSnapshot?.bindingsDigest ?? null;
+  const bootAllowedCapabilities =
+    hostSnapshot?.policy.allowedCapabilities !== undefined
+      ? Object.freeze([...hostSnapshot.policy.allowedCapabilities])
+      : undefined;
+  const bootAllowCommandLane = hostSnapshot?.policy.allowCommandLane ?? false;
   const normalizedServeScopes = normalizeScopes(parsed.serveScopes);
   if (hostSnapshot !== undefined) {
     const scopeErr = validateHostSupervisedScopes(normalizedServeScopes, {
@@ -1095,6 +1197,31 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
      */
     diskSpace: () => checkDiskFloor(workRoot, diskFloorBytes),
     ...(workRepo !== undefined ? { workRepo } : {}),
+    ...(hostSnapshot !== undefined
+      ? {
+          preflightOpsOrder: async (order) => {
+            const reloaded = readHostPolicySnapshot(env);
+            if (reloaded === undefined) {
+              return { ok: false as const, reason: 'host policy snapshot is no longer configured' };
+            }
+            if ((reloaded.bindingsDigest ?? null) !== bootBindingsDigest) {
+              return {
+                ok: false as const,
+                reason: 'sealed host bindingsDigest changed; shift restart required',
+              };
+            }
+            const verdict = await verifyWorkerOpsOrder({
+              order,
+              env,
+              hub,
+            });
+            if (!verdict.ok) {
+              return { ok: false as const, reason: verdict.reason };
+            }
+            return { ok: true as const };
+          },
+        }
+      : {}),
     shiftId,
     startedAt,
     ...(parsed.workflow !== undefined ? { workflow: parsed.workflow } : {}),
@@ -1192,61 +1319,20 @@ export async function runShiftRuntime(parsed: ParsedArgs, options: ShiftRuntimeO
               : {}),
             onReconfigure: (req) => {
               // Fail closed if the host policy snapshot became unreadable or invalid,
-              // or if the reconfigure payload attempts to widen beyond the sealed snapshot.
+              // or if the reconfigure payload or boot invariants drifted beyond the sealed snapshot.
               const reloaded = readHostPolicySnapshot(env);
-              if (reloaded === undefined) {
-                throw new Error('host policy snapshot is no longer configured');
-              }
-              const allowedCrews = reloaded.policy.allowedCrews;
-              if (allowedCrews !== undefined) {
-                for (const crew of req.crews) {
-                  if (!allowedCrews.includes(crew)) {
-                    throw new Error(`crew '${crew}' is not in sealed host allowedCrews`);
-                  }
-                }
-              }
-              const sealedShiftCrews = reloaded.policy.shiftCrews;
-              if (sealedShiftCrews !== undefined) {
-                for (const crew of req.crews) {
-                  if (!sealedShiftCrews.includes(crew)) {
-                    throw new Error(`crew '${crew}' is not in sealed shift crews`);
-                  }
-                }
-              }
-              const effectiveNextScopes =
-                req.scopes !== undefined ? req.scopes : (loop.getServeScopes?.() ?? []);
-              const bootScopeErr = validateHostSupervisedScopes(effectiveNextScopes, {
-                allowedScopes: bootAllowedScopes,
-                shiftScopes: bootShiftScopes,
-              });
-              if (bootScopeErr !== undefined) {
-                throw new Error(bootScopeErr);
-              }
-              const reloadedScopeErr = validateHostSupervisedScopes(effectiveNextScopes, {
-                allowedScopes: reloaded.policy.allowedScopes,
-                shiftScopes: reloaded.policy.shiftScopes,
-              });
-              if (reloadedScopeErr !== undefined) {
-                throw new Error(reloadedScopeErr);
-              }
-              if (
-                req.maxConcurrentAgents !== undefined &&
-                reloaded.policy.maxConcurrentAgents !== undefined &&
-                req.maxConcurrentAgents > reloaded.policy.maxConcurrentAgents
-              ) {
-                throw new Error(
-                  `maxConcurrentAgents ${req.maxConcurrentAgents} exceeds sealed ceiling ${reloaded.policy.maxConcurrentAgents}`,
-                );
-              }
-              if (
-                req.dispatchCap !== undefined &&
-                reloaded.policy.dispatchCap !== undefined &&
-                req.dispatchCap > reloaded.policy.dispatchCap
-              ) {
-                throw new Error(
-                  `dispatchCap ${req.dispatchCap} exceeds sealed ceiling ${reloaded.policy.dispatchCap}`,
-                );
-              }
+              validateHostSupervisedReconfigure(
+                req,
+                reloaded,
+                loop.getServeScopes?.() ?? [],
+                {
+                  bootBindingsDigest,
+                  ...(bootAllowedCapabilities !== undefined ? { bootAllowedCapabilities } : {}),
+                  bootAllowCommandLane,
+                  ...(bootAllowedScopes !== undefined ? { bootAllowedScopes } : {}),
+                  ...(bootShiftScopes !== undefined ? { bootShiftScopes } : {}),
+                },
+              );
             },
           }
         : {}),
