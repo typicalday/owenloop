@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.87](https://github.com/typicalday/owenloop/compare/v0.5.86...v0.5.87) (2026-12-25)
+
+
+### Features
+
+* **operations:** add K04 operator CLI plan/apply/rollback and Host resource bindings ([#506](https://github.com/typicalday/owenloop/issues/506)) ([fa0ae37](https://github.com/typicalday/owenloop/commit/fa0ae3760aa4e188f70394c68b4bfde6fcfb1f44))
+* **operations:** add operations/v1 descriptor, lock resolver, and read-only CLI ([#504](https://github.com/typicalday/owenloop/issues/504)) ([4b60fe2](https://github.com/typicalday/owenloop/commit/4b60fe2456e56d85d14cc8fd628b599c91d29780))
+* **operations:** wire Operations v2 T05 end-to-end Host enforcement and fencing ([#507](https://github.com/typicalday/owenloop/issues/507)) ([b3a6deb](https://github.com/typicalday/owenloop/commit/b3a6deb3eb4f67da668c467c7e14b7dfd18103cd))
+
 ## [0.5.86](https://github.com/typicalday/owenloop/compare/v0.5.85...v0.5.86) (2026-12-23)
 
 
