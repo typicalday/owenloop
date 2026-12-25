@@ -58,6 +58,7 @@
  */
 import { resolve } from 'node:path';
 
+import { sanitizePortableHostText } from '../host/authority.ts';
 import { effortRank } from '../host/policy.ts';
 import type { ManagedShiftPolicySnapshot } from '../host/snapshot.ts';
 import { isExistingDirectory, isWorkdirAllowed } from './workdir.ts';
@@ -374,6 +375,12 @@ export interface AgentRunLoopOptions {
   candidateSelection?: CandidateSelectionConfig;
   /** Optional sealed host policy snapshot (enforces crews, capabilities, and harnesses fail-closed). */
   hostPolicySnapshot?: ManagedShiftPolicySnapshot;
+  /** Optional Operations v2 T05 K04+T02 execution guard invoked before harness handoff. */
+  hostExecutionGuard?: (
+    order: OrderPacket,
+    stage: 'pre-handoff',
+    signal?: AbortSignal,
+  ) => Promise<{ ok: true } | { ok: false; code: string; reason: string }>;
   /** Read local quota cache for candidate selection; omitted falls back to empty cache. */
   readQuotaCache?: () => QuotaCacheFile;
   /** Map a roster candidate to its adapter quota pool id (default `'default'`). */
@@ -1848,6 +1855,32 @@ export function createAgentRunLoop(opts: AgentRunLoopOptions): AgentRunLoop {
       ...(opts.acpIdleTimeoutMs !== undefined ? { acpIdleTimeoutMs: opts.acpIdleTimeoutMs } : {}),
       ...(deliverArgs.streamRecoverySignal === undefined ? {} : { streamRecoverySignal: deliverArgs.streamRecoverySignal }),
     });
+
+    if (opts.hostExecutionGuard !== undefined) {
+      let guardVerdict: { ok: true } | { ok: false; code: string; reason: string };
+      try {
+        guardVerdict = await opts.hostExecutionGuard(packet, 'pre-handoff', nativeAdmissionAbort.signal);
+      } catch (guardError) {
+        guardVerdict = {
+          ok: false,
+          code: 'FENCE_UNREACHABLE',
+          reason: sanitizePortableHostText(errMsg(guardError)),
+        };
+      }
+      if (signalled || leaseSettled) {
+        return mapNoHold(settledLeaseOutcome ?? await leasePromise);
+      }
+      if (!guardVerdict.ok) {
+        const sanitized = sanitizePortableHostText(guardVerdict.reason);
+        opts.err(
+          `owenloop work agent-run: host execution guard refused ${order} at pre-handoff (${guardVerdict.code}): ${sanitized}`,
+        );
+        return releaseWith(
+          `ops-guard-refused: ${guardVerdict.code}: ${sanitized}`,
+          'incompatible-harness-policy',
+        );
+      }
+    }
 
     if (recoveryEnabled) {
       const recoveryPath = recoveryPaths[0]!;

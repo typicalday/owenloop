@@ -36,12 +36,15 @@ import { requestShift, ShiftClientError, shiftSocketPath } from '../shift/client
 import { isShiftError, type ShiftStatus } from '../shift/protocol.ts';
 import { hostManagedShiftsRoot, hostShiftDir } from '../shift/state.ts';
 import { normalizeScopes, scopesWidenedOrCleared } from '../shift/scopes.ts';
+import { sanitizePortableHostText, type HostAuthorityBundle } from './authority.ts';
 import { readSecureLocalFile, type HostPolicy } from './policy.ts';
 import type { HostGithubAuthMode } from './service.ts';
 import {
   buildHostPolicySnapshot,
+  clearHostPolicySnapshotCache,
   HOST_POLICY_SNAPSHOT_ENV,
   HOST_SHIFT_CONTROL_TOKEN_ENV,
+  hostPolicySnapshotsDir,
   readPersistedHostPolicySnapshot,
   removeHostPolicySnapshot,
   shiftBootInvariantsChanged,
@@ -79,6 +82,8 @@ export interface ReconfigureManagedShiftParams {
 
 export interface ReconcilerDeps {
   policy: HostPolicy;
+  authority?: HostAuthorityBundle;
+  getAuthority?: () => HostAuthorityBundle;
   baseStateDir: string;
   now?: () => number;
   /** Optional reader for the persisted snapshot on disk to detect policy drift across supervisor restarts. */
@@ -122,14 +127,8 @@ export function sanitizeReconcilerErrorForHub(error: unknown): string {
   if (/end failed/i.test(raw)) {
     return 'reconcile_failed: shift stop rejected';
   }
-  // Redact any absolute POSIX or Windows path segments as defense in depth.
-  const redacted = raw
-    .replace(/[A-Za-z]:\\[^\s'",;)}\]]+/g, '<redacted-path>')
-    .replace(/(?:^|[\s(:='"`])(\/[^\s'",;)}\]]+)/g, (match, pathPart: string) =>
-      match.replace(pathPart, '<redacted-path>'),
-    );
-  const trimmed = redacted.trim();
-  return trimmed.length > 240 ? `${trimmed.slice(0, 237)}...` : (trimmed || 'reconcile_failed');
+  const sanitized = sanitizePortableHostText(raw, 240);
+  return sanitized || 'reconcile_failed';
 }
 
 function countActiveAgents(status: ShiftStatus): number {
@@ -180,7 +179,15 @@ export async function reconcileDesiredShifts(
 ): Promise<ObservedShiftReport[]> {
   const now = deps.now ?? (() => Date.now());
   const err = deps.err ?? (() => {});
-  const results = validateDesiredShifts(deps.policy, desired);
+  const activeAuthority = deps.getAuthority?.() ?? deps.authority;
+  const activePolicy = activeAuthority?.policy ?? deps.policy;
+  const activeBindingsDigest =
+    activeAuthority !== undefined
+      ? activeAuthority.bindings.kind === 'present'
+        ? activeAuthority.bindings.digest
+        : null
+      : undefined;
+  const results = validateDesiredShifts(activePolicy, desired, activeAuthority);
 
   const observedById6 = new Map<string, ObservedChildShift>();
   for (const obs of observed) {
@@ -233,15 +240,16 @@ export async function reconcileDesiredShifts(
     const id6 = deriveHostShiftId6(shift.id);
     claimedId6.add(id6);
     const obs = observedById6.get(id6);
-    const effMaxAgents = effectiveCap(shift.maxConcurrentAgents, deps.policy.maxConcurrentAgents);
-    const effDispatchCap = effectiveCap(shift.dispatchCap, deps.policy.dispatchCap);
+    const effMaxAgents = effectiveCap(shift.maxConcurrentAgents, activePolicy.maxConcurrentAgents);
+    const effDispatchCap = effectiveCap(shift.dispatchCap, activePolicy.dispatchCap);
     const desiredScopes = desiredShiftScopes(shift);
 
     const buildSnapshot = (): ManagedShiftPolicySnapshot =>
       buildHostPolicySnapshot({
         shiftId: shift.id,
         revision: shift.revision,
-        policy: deps.policy,
+        policy: activePolicy,
+        ...(activeBindingsDigest !== undefined ? { bindingsDigest: activeBindingsDigest } : {}),
         shiftCrews: shift.crews,
         ...(desiredScopes.length > 0 ? { shiftScopes: desiredScopes } : {}),
         rosterOverrides: shift.rosterOverrides as Roster | undefined,
@@ -474,6 +482,46 @@ export async function reconcileDesiredShifts(
   return reports;
 }
 
+/**
+ * Stop every observed managed child shift and unlink every sealed policy
+ * snapshot under `<baseStateDir>/h-policy/*.json` when local authority is
+ * revoked or becomes invalid.
+ */
+export async function haltObservedHostShifts(
+  observed: readonly ObservedChildShift[],
+  deps: Pick<ReconcilerDeps, 'baseStateDir' | 'endShift' | 'removeSnapshot' | 'err'>,
+): Promise<void> {
+  const err = deps.err ?? (() => {});
+  for (const obs of observed) {
+    try {
+      await deps.endShift(obs.socketPath);
+    } catch (error) {
+      err(`host reconciler: failed to halt shift '${obs.id6}': ${sanitizePortableHostText(errMsg(error))}`);
+    }
+  }
+  clearHostPolicySnapshotCache();
+  const snapDir = hostPolicySnapshotsDir(deps.baseStateDir);
+  if (!existsSync(snapDir)) return;
+  let entries;
+  try {
+    entries = readdirSync(snapDir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    err(`host reconciler: failed to scan policy snapshots: ${sanitizePortableHostText(errMsg(error))}`);
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    try {
+      unlinkSync(join(snapDir, entry.name));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        err(`host reconciler: failed to unlink policy snapshot: ${sanitizePortableHostText(errMsg(error))}`);
+      }
+    }
+  }
+}
+
 /** Discover live host-managed child shifts under `<baseStateDir>/h/*`. */
 export async function discoverObservedHostShifts(
   baseStateDir: string,
@@ -599,6 +647,8 @@ export async function resolveManagedShiftGithubEnv(
 
 export interface DefaultReconcilerOptions {
   policy: HostPolicy;
+  authority?: HostAuthorityBundle;
+  getAuthority?: () => HostAuthorityBundle;
   baseStateDir: string;
   origin: string;
   account: string;
@@ -713,6 +763,8 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
 
   return {
     policy: opts.policy,
+    ...(opts.authority !== undefined ? { authority: opts.authority } : {}),
+    ...(opts.getAuthority !== undefined ? { getAuthority: opts.getAuthority } : {}),
     baseStateDir: opts.baseStateDir,
     err: opts.err,
     readSnapshot(shiftId) {

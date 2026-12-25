@@ -17,19 +17,23 @@ import { isAbsolute } from 'node:path';
 import { packageVersion } from '../../../../src/package-version.ts';
 import { resolveBearer } from '../credentials/resolve.ts';
 import { registeredAdapters } from '../harness/registry.ts';
+import {
+  loadHostAuthorityBundle,
+  sanitizePortableHostText,
+  type HostAuthorityBundle,
+} from '../host/authority.ts';
 import { createHostLoop } from '../host/loop.ts';
 import {
   approveDigest,
   defaultHostPolicyPath,
   hostEnvelopePolicy,
   initHostPolicy,
-  loadHostPolicy,
   revokeDigest,
-  type HostPolicy,
 } from '../host/policy.ts';
 import {
   createDefaultReconcilerDeps,
   discoverObservedHostShifts,
+  haltObservedHostShifts,
   reconcileDesiredShifts,
 } from '../host/reconciler.ts';
 import {
@@ -415,13 +419,18 @@ async function runStart(args: string[]): Promise<number> {
     return 1;
   }
   const policyPath = resolvedPolicy.path;
-  let policy: HostPolicy;
+  let initialAuthority: HostAuthorityBundle;
   try {
-    policy = loadHostPolicy(policyPath, env);
+    initialAuthority = loadHostAuthorityBundle(policyPath, env);
   } catch (error) {
     process.stderr.write(`owenloop host start: ${errMsg(error)}\n`);
     return 1;
   }
+  if (initialAuthority.bindings.kind === 'invalid') {
+    process.stderr.write(`owenloop host start: ${initialAuthority.bindings.portableReason}\n`);
+    return 1;
+  }
+  let activeAuthority: HostAuthorityBundle = initialAuthority;
 
   // 2. Load settings, origin, account, stateDir, and credentials.
   let settings;
@@ -458,12 +467,13 @@ async function runStart(args: string[]): Promise<number> {
   const installedHarnesses = registeredAdapters()
     .filter((adapter) => adapter.installed?.(env) ?? true)
     .map((adapter) => adapter.id);
-  const envelope: HostEnvelope = {
+  const buildEnvelopeFor = (bundle: HostAuthorityBundle): HostEnvelope => ({
     hostname: hostname(),
     platform: process.platform,
     cliVersion: packageVersion(),
-    policy: hostEnvelopePolicy(policy, installedHarnesses),
-  };
+    policy: hostEnvelopePolicy(bundle.policy, installedHarnesses),
+  });
+  const envelope: HostEnvelope = buildEnvelopeFor(activeAuthority);
 
   const startedAt = Date.now();
   const hub = createHubClient({ origin, getToken: async () => bearer.token });
@@ -472,7 +482,9 @@ async function runStart(args: string[]): Promise<number> {
   const childPollIntervalMs = parsePositiveIntEnv(env['OWENLOOP_HOST_CHILD_POLL_MS']);
 
   const reconcilerDeps = createDefaultReconcilerDeps({
-    policy,
+    policy: activeAuthority.policy,
+    authority: activeAuthority,
+    getAuthority: () => activeAuthority,
     baseStateDir,
     origin,
     account,
@@ -485,6 +497,25 @@ async function runStart(args: string[]): Promise<number> {
   const loop = createHostLoop({
     hub,
     envelope,
+    reloadAuthority: () => {
+      try {
+        const nextAuthority = loadHostAuthorityBundle(policyPath, env);
+        if (nextAuthority.bindings.kind === 'invalid') {
+          return { ok: false, reason: nextAuthority.bindings.portableReason };
+        }
+        activeAuthority = nextAuthority;
+        return {
+          ok: true,
+          fingerprint: nextAuthority.fingerprint,
+          envelope: buildEnvelopeFor(nextAuthority),
+        };
+      } catch (error) {
+        return { ok: false, reason: sanitizePortableHostText(errMsg(error)) };
+      }
+    },
+    onAuthorityRevoked: async (observed) => {
+      await haltObservedHostShifts(observed, reconcilerDeps);
+    },
     discoverObserved: () => discoverObservedHostShifts(baseStateDir),
     reconcile: (desired, observed) => reconcileDesiredShifts(desired, observed, reconcilerDeps),
     syncRosters: (signal) =>

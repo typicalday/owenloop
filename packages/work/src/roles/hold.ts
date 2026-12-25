@@ -67,6 +67,7 @@ import {
   hostRecoveryFactory,
   type InstructionResolver,
 } from '../exec/instructions.ts';
+import { verifyWorkerOpsOrder } from '../host/enforcement.ts';
 import { isWorkdirWithinAllowedRoots } from '../host/policy.ts';
 import { readHostPolicySnapshot, type ManagedShiftPolicySnapshot } from '../host/snapshot.ts';
 import { validModelOrderFields } from '../order-definition-binding.ts';
@@ -494,6 +495,21 @@ export async function run(args: string[], deps: RunDeps = {}): Promise<number> {
       retryTrustedInputReads: parsed.neverRelease === true,
       ...(hostedV2 ? { trustedInputV2 } : {}),
       modelOrderVerifier,
+      hostExecutionGuard: async (order, _stage, signal) => {
+        const result = await verifyWorkerOpsOrder({
+          order,
+          env,
+          hub,
+          ...(hostSnapshot !== undefined
+            ? { expectedBindingsDigest: hostSnapshot.bindingsDigest ?? null }
+            : {}),
+          ...(signal !== undefined ? { signal } : {}),
+        });
+        if (!result.ok) {
+          return { ok: false as const, code: result.code, reason: result.reason };
+        }
+        return { ok: true as const };
+      },
       sleep: (ms, signal) => sleepFor(ms, undefined, { signal }),
       now: () => Date.now(),
       err,

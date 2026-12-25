@@ -57,6 +57,7 @@ import type { SshProcessAdapter } from '../../../../src/crypto/ssh.ts';
 import { owedSchema } from '../../../../src/model.ts';
 import { summarizeIssues, validateValue } from '../../../../src/schema.ts';
 import type { JsonSchema, StepDef } from '../../../../src/types.ts';
+import { sanitizePortableHostText } from '../host/authority.ts';
 import type { ConsumedVerifier } from '../consumed-verifier.ts';
 import type { NativeReviewerFeedback, VerifiedReviewerCorrection } from '../hosted/reviewer-feedback.ts';
 import type { TrustedInputAdmission } from '../hosted/trusted-input-admission.ts';
@@ -84,6 +85,12 @@ export interface HoldMcpDeps {
   /** Local definition binding for fields that signed artifact proofs do not cover. */
   modelOrderVerifier?: (order: OrderPacket) => Promise<
     { ok: true; requiresInputWitness?: true; step?: StepDef } | { ok: false; reason: string }>;
+  /** Optional Operations v2 T05 K04+T02 execution guard invoked before submit and put_file_artifact writes. */
+  hostExecutionGuard?: (
+    order: OrderPacket,
+    stage: 'pre-submit' | 'pre-write',
+    signal?: AbortSignal,
+  ) => Promise<{ ok: true } | { ok: false; code: string; reason: string }>;
   /** Independent Service v2 admission for held input paths, including present ones. */
   trustedInputV2?: { observe(order: OrderPacket, signal?: AbortSignal): Promise<TrustedInputAdmission> };
   reviewerFeedback?: NativeReviewerFeedback;
@@ -650,10 +657,12 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
 	  });
         }
 	// Key access and signing may await. Fence the claim again before writing.
+	let submitOrder: OrderPacket = orderResponse.order;
 	if (deps.trustedInputV2) {
 	  const fresh = await hub.getOrder({ workflow, run, ...holderReq }, cancellation.signal);
 	  const refusedFresh = await gate(fresh, requestRevision, cancellation.signal);
 	  if (refusedFresh !== undefined) return refusedFresh;
+	  if (fresh.order !== null) submitOrder = fresh.order;
 	  const corrections = fresh.order ? await deps.reviewerFeedback?.read(fresh.order, cancellation.signal) : undefined;
 	  if (corrections?.length && (shownCorrections?.revision !== requestRevision ||
 	      shownCorrections.digest !== valueDigestHex(corrections))) {
@@ -665,6 +674,27 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
 	}
 	const beforeSubmit = terminalGuard(requestRevision, ctx);
         if (beforeSubmit !== undefined) return beforeSubmit;
+        if (deps.hostExecutionGuard !== undefined) {
+          let guardVerdict: { ok: true } | { ok: false; code: string; reason: string };
+          try {
+            guardVerdict = await deps.hostExecutionGuard(submitOrder, 'pre-submit', cancellation.signal);
+          } catch (guardError) {
+            guardVerdict = {
+              ok: false,
+              code: 'FENCE_UNREACHABLE',
+              reason: sanitizePortableHostText(errMsg(guardError)),
+            };
+          }
+          if (!guardVerdict.ok) {
+            const sanitized = sanitizePortableHostText(guardVerdict.reason);
+            deps.err(
+              `owenloop work hold: host execution guard refused submit for ${workflow}/${run} (${guardVerdict.code}): ${sanitized}`,
+            );
+            return textResult({ error: sanitized, code: guardVerdict.code }, true);
+          }
+          const afterHostGuard = terminalGuard(requestRevision, ctx);
+          if (afterHostGuard !== undefined) return afterHostGuard;
+        }
         const res = await hub.submit({
           workflow,
           run,
@@ -941,15 +971,54 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
         const contentType =
           typeof contentTypeArg === 'string' ? contentTypeArg.trim() : guessContentType(resolved);
         const filename = typeof filenameArg === 'string' ? filenameArg.trim() : basename(resolved);
+	let artifactOrderResponse: GetOrderResponse | undefined;
 	if (deps.trustedInputV2) {
 	  const current = await hub.getOrder({ workflow, run, ...holderReq }, cancellation.signal);
 	  const refused = await gate(current, requestRevision, cancellation.signal);
 	  if (refused !== undefined) return refused;
+	  artifactOrderResponse = current;
 	  const afterGate = terminalGuard(requestRevision, ctx);
 	  if (afterGate !== undefined) return afterGate;
 	}
 	const beforeUpload = terminalGuard(requestRevision, ctx);
         if (beforeUpload !== undefined) return beforeUpload;
+        if (deps.hostExecutionGuard !== undefined) {
+          artifactOrderResponse ??= captured ?? firstContact;
+          if (artifactOrderResponse === undefined) {
+            artifactOrderResponse = await hub.getOrder({ workflow, run, ...holderReq }, cancellation.signal);
+            const refused = await gate(artifactOrderResponse, requestRevision, cancellation.signal);
+            if (refused !== undefined) return refused;
+          }
+          if (artifactOrderResponse.order === null) {
+            return textResult(
+              { error: 'file-artifact order refusal: no bound order packet is available' },
+              true,
+            );
+          }
+          let guardVerdict: { ok: true } | { ok: false; code: string; reason: string };
+          try {
+            guardVerdict = await deps.hostExecutionGuard(
+              artifactOrderResponse.order,
+              'pre-write',
+              cancellation.signal,
+            );
+          } catch (guardError) {
+            guardVerdict = {
+              ok: false,
+              code: 'FENCE_UNREACHABLE',
+              reason: sanitizePortableHostText(errMsg(guardError)),
+            };
+          }
+          if (!guardVerdict.ok) {
+            const sanitized = sanitizePortableHostText(guardVerdict.reason);
+            deps.err(
+              `owenloop work hold: host execution guard refused put_file_artifact for ${workflow}/${run} (${guardVerdict.code}): ${sanitized}`,
+            );
+            return textResult({ error: sanitized, code: guardVerdict.code }, true);
+          }
+          const afterHostGuard = terminalGuard(requestRevision, ctx);
+          if (afterHostGuard !== undefined) return afterHostGuard;
+        }
         const res = await hub.putFileArtifact({ workflow, bytes, contentType, filename });
         // Hand back the envelope EXACTLY as it must be submitted. The hub's
         // `text` is dropped from the pointer so the model cannot paste a field
