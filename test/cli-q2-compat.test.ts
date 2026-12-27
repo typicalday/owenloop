@@ -30,10 +30,19 @@ import {
   assertLocalBoundary,
   JOURNEY_SOURCE_KIND,
   mapJourneyToOpsEvidence,
+  OPS_EVIDENCE_COVERAGES,
+  OPS_EVIDENCE_METRIC_ID_RE,
   OPS_EVIDENCE_SCHEMA,
+  OPS_EVIDENCE_VERDICTS,
   VALUE_UNIT_RE,
 } from './q2-evidence-adapter.ts';
-import type { JourneyReason, JourneyV1, OpsEvidenceV1 } from './q2-evidence-adapter.ts';
+import type {
+  JourneyReason,
+  JourneyV1,
+  OpsEvidenceAssertion,
+  OpsEvidenceMetric,
+  OpsEvidenceV1,
+} from './q2-evidence-adapter.ts';
 import {
   cleanupScratchDir,
   EGRESS_GUARD_URL,
@@ -103,16 +112,17 @@ function makeValidJourney(overrides: Partial<JourneyV1> = {}): JourneyV1 {
     boundary: 'local-cli',
     assertions: [
       {
-        id: 'q2.synthetic',
-        description: 'Synthetic valid assertion',
-        passed: true,
+        assertionId: 'q2.synthetic',
+        kind: 'cli-compat',
+        verdict: 'pass',
+        detail: { summary: 'Synthetic valid assertion' },
       },
     ],
     metrics: [
       {
         metricId: 'q2.stalled_reject_count',
-        version: '1',
-        coverage: 'local-cli:delivery.yaml',
+        version: 1,
+        coverage: 'observed',
         valueInt: 5,
         valueUnit: 'count',
       },
@@ -121,22 +131,90 @@ function makeValidJourney(overrides: Partial<JourneyV1> = {}): JourneyV1 {
   };
 }
 
+const RECEIPT_ALLOWED_KEYS = [
+  'schema',
+  'sourceKind',
+  'executionId',
+  'idempotencyKey',
+  'verdict',
+  'coverage',
+  'assertions',
+  'metrics',
+  'retentionDays',
+] as const;
+const ASSERTION_ALLOWED_KEYS = ['assertionId', 'kind', 'verdict', 'detail'] as const;
+const OBSERVED_METRIC_ALLOWED_KEYS = [
+  'metricId',
+  'version',
+  'coverage',
+  'valueInt',
+  'valueUnit',
+] as const;
+
+function assertKeysEqual(obj: object, expectedKeys: readonly string[], label: string): void {
+  const actual = Object.getOwnPropertyNames(obj).sort();
+  const expected = [...expectedKeys].sort();
+  assert.deepEqual(actual, expected, `${label} keys mismatch`);
+}
+
+function assertPositiveHubOpsEvidenceContract(evidence: OpsEvidenceV1): void {
+  assertKeysEqual(evidence, RECEIPT_ALLOWED_KEYS, 'receipt');
+  assert.equal(evidence.schema, OPS_EVIDENCE_SCHEMA);
+  assert.equal(evidence.sourceKind, JOURNEY_SOURCE_KIND);
+  assert.ok(OPS_EVIDENCE_VERDICTS.includes(evidence.verdict));
+  assert.equal(evidence.verdict, 'pass');
+  assert.ok(OPS_EVIDENCE_COVERAGES.includes(evidence.coverage));
+  assert.equal(evidence.coverage, 'observed');
+  assert.ok(
+    Number.isInteger(evidence.retentionDays) &&
+      evidence.retentionDays >= 1 &&
+      evidence.retentionDays <= 365,
+  );
+
+  assert.equal(evidence.assertions.length, 5);
+  const seenAssertionIds = new Set<string>();
+  for (const assertion of evidence.assertions) {
+    assertKeysEqual(assertion, ASSERTION_ALLOWED_KEYS, `assertion(${assertion.assertionId})`);
+    assert.equal(assertion.assertionId.trim(), assertion.assertionId);
+    assert.ok(assertion.assertionId.length >= 1 && assertion.assertionId.length <= 128);
+    assert.equal(seenAssertionIds.has(assertion.assertionId), false);
+    seenAssertionIds.add(assertion.assertionId);
+    assert.equal(assertion.kind, 'cli-compat');
+    assert.ok(assertion.kind.length >= 1 && assertion.kind.length <= 64);
+    assert.ok(OPS_EVIDENCE_VERDICTS.includes(assertion.verdict));
+    assert.equal(assertion.verdict, 'pass');
+    assert.ok(
+      typeof assertion.detail === 'object' &&
+        assertion.detail !== null &&
+        !Array.isArray(assertion.detail),
+    );
+    assert.equal(assertion.detail['boundary'], 'local-cli');
+    assert.equal(assertion.detail['workflow'], 'delivery.yaml');
+    assert.equal(typeof assertion.detail['summary'], 'string');
+    assert.ok((assertion.detail['summary'] as string).length > 0);
+  }
+
+  assert.equal(evidence.metrics.length, 3);
+  for (const metric of evidence.metrics) {
+    assertKeysEqual(metric, OBSERVED_METRIC_ALLOWED_KEYS, `metric(${metric.metricId})`);
+    assert.ok(OPS_EVIDENCE_METRIC_ID_RE.test(metric.metricId));
+    assert.equal(metric.version, 1);
+    assert.ok(Number.isSafeInteger(metric.version) && metric.version >= 1);
+    assert.ok(OPS_EVIDENCE_COVERAGES.includes(metric.coverage));
+    assert.equal(metric.coverage, 'observed');
+    assert.ok(typeof metric.valueInt === 'number' && Number.isSafeInteger(metric.valueInt));
+    assert.ok(VALUE_UNIT_RE.test(metric.valueUnit));
+  }
+
+  const serialized = JSON.stringify(evidence);
+  assert.ok(new TextEncoder().encode(serialized).byteLength <= 65_536);
+  assert.deepEqual(JSON.parse(serialized), evidence);
+}
+
 test('Q2 positive end-to-end CLI flow proves open-claim restamp, unavailable rejected pr, exact-once reason, 5-reject stall+retry, and terminal merge', async () => {
   const result = await runQ2CompatHarness();
 
-  assert.equal(result.evidence.schema, OPS_EVIDENCE_SCHEMA);
-  assert.equal(result.evidence.sourceKind, JOURNEY_SOURCE_KIND);
-  assert.equal(result.evidence.verdict, 'pass');
-  assert.equal(result.evidence.coverage, 'local-cli:delivery.yaml');
-  assert.ok(
-    Number.isInteger(result.evidence.retentionDays) &&
-      result.evidence.retentionDays >= 1 &&
-      result.evidence.retentionDays <= 365,
-  );
-  for (const metric of result.evidence.metrics) {
-    assert.ok(Number.isSafeInteger(metric.valueInt));
-    assert.ok(VALUE_UNIT_RE.test(metric.valueUnit));
-  }
+  assertPositiveHubOpsEvidenceContract(result.evidence);
 
   const openClaim = result.openClaimSnapshot as unknown as OrderShape;
   const staleOwe = openClaim.owes.find((o) => o.path === 'pr');
@@ -266,8 +344,7 @@ test('Q2 OWENLOOP_Q2_EVIDENCE_OUT is strictly opt-in (default writes zero extra 
     assert.deepEqual(readdirSync(realProbeDir), ['evidence.json']);
 
     const parsed = JSON.parse(readFileSync(outPath, 'utf8')) as OpsEvidenceV1;
-    assert.equal(parsed.schema, OPS_EVIDENCE_SCHEMA);
-    assert.equal(parsed.sourceKind, JOURNEY_SOURCE_KIND);
+    assertPositiveHubOpsEvidenceContract(parsed);
     assert.deepEqual(parsed, optInSummary.evidence);
   } finally {
     assert.equal(cleanupScratchDir(realProbeDir), true);
@@ -475,8 +552,8 @@ test('NC7 (missing/invalid valueUnit and out-of-range retentionDays): adapter en
             metrics: [
               {
                 metricId: 'q2.bad_unit',
-                version: '1',
-                coverage: 'local-cli:delivery.yaml',
+                version: 1,
+                coverage: 'observed',
                 valueInt: 1,
                 valueUnit: badUnit,
               },
@@ -493,6 +570,322 @@ test('NC7 (missing/invalid valueUnit and out-of-range retentionDays): adapter en
       /retentionDays/i,
     );
   }
+
+  for (const badVersion of [String(1), 0, -1, 1.5]) {
+    assert.throws(
+      () =>
+        mapJourneyToOpsEvidence(
+          makeValidJourney({
+            metrics: [
+              {
+                metricId: 'q2.bad_version',
+                version: badVersion as unknown as number,
+                coverage: 'observed',
+                valueInt: 1,
+                valueUnit: 'count',
+              },
+            ],
+          }),
+        ),
+      /version/i,
+    );
+  }
+
+  const legacyCoverage = ['local-cli', 'delivery.yaml'].join(':');
+  for (const badCoverage of [legacyCoverage, 'partial', '']) {
+    assert.throws(
+      () =>
+        mapJourneyToOpsEvidence(
+          makeValidJourney({
+            metrics: [
+              {
+                metricId: 'q2.bad_coverage',
+                version: 1,
+                coverage: badCoverage as unknown as 'observed',
+                valueInt: 1,
+                valueUnit: 'count',
+              },
+            ],
+          }),
+        ),
+      /coverage/i,
+    );
+  }
+
+  const protoPollutedDetail = JSON.parse('{"__proto__":{"polluted":true}}') as Record<
+    string,
+    unknown
+  >;
+  const symbolKeyDetail = { [Symbol('bad')]: 1 } as unknown as Record<string, unknown>;
+  for (const badDetail of [
+    'string-detail',
+    ['array-detail'],
+    null,
+    { constructor: 'bad' },
+    protoPollutedDetail,
+    symbolKeyDetail,
+    { nested: undefined },
+  ]) {
+    assert.throws(
+      () =>
+        mapJourneyToOpsEvidence(
+          makeValidJourney({
+            assertions: [
+              {
+                assertionId: 'q2.bad_detail',
+                kind: 'cli-compat',
+                verdict: 'pass',
+                detail: badDetail as unknown as Record<string, unknown>,
+              },
+            ],
+          }),
+        ),
+      /detail|plain object|undefined/i,
+    );
+  }
+
+  assert.throws(
+    () =>
+      mapJourneyToOpsEvidence(
+        makeValidJourney({
+          assertions: [
+            { assertionId: 'q2.dup', kind: 'cli-compat', verdict: 'pass' },
+            { assertionId: 'q2.dup', kind: 'cli-compat', verdict: 'pass' },
+          ],
+        }),
+      ),
+    /duplicate/i,
+  );
+
+  assert.throws(
+    () =>
+      mapJourneyToOpsEvidence(
+        makeValidJourney({
+          assertions: [
+            {
+              assertionId: 'q2.extra_key',
+              kind: 'cli-compat',
+              verdict: 'pass',
+              extra: true,
+            } as unknown as OpsEvidenceAssertion,
+          ],
+        }),
+      ),
+    /unexpected key/i,
+  );
+
+  assert.throws(
+    () =>
+      mapJourneyToOpsEvidence(
+        makeValidJourney({
+          metrics: [
+            {
+              metricId: 'q2.extra_key',
+              version: 1,
+              coverage: 'observed',
+              valueInt: 1,
+              valueUnit: 'count',
+              extra: true,
+            } as unknown as OpsEvidenceMetric,
+          ],
+        }),
+      ),
+    /unexpected key/i,
+  );
+
+  assert.throws(
+    () =>
+      mapJourneyToOpsEvidence(
+        makeValidJourney({
+          metrics: [
+            {
+              metricId: 'q2.observed_null',
+              version: 1,
+              coverage: 'observed',
+              valueInt: null as unknown as number,
+              valueUnit: 'count',
+            },
+          ],
+        }),
+      ),
+    /valueInt/i,
+  );
+
+  assert.throws(
+    () =>
+      mapJourneyToOpsEvidence(
+        makeValidJourney({
+          metrics: [
+            {
+              metricId: 'q2.observed_with_reason',
+              version: 1,
+              coverage: 'observed',
+              valueInt: 1,
+              valueUnit: 'count',
+              missingReason: 'not allowed',
+            } as unknown as OpsEvidenceMetric,
+          ],
+        }),
+      ),
+    /missingReason/i,
+  );
+
+  assert.throws(
+    () =>
+      mapJourneyToOpsEvidence(
+        makeValidJourney({
+          metrics: [
+            {
+              metricId: 'q2.missing_with_value',
+              version: 1,
+              coverage: 'missing',
+              valueInt: 5 as unknown as null,
+              valueUnit: 'count',
+              missingReason: 'not collected',
+            },
+          ],
+        }),
+      ),
+    /valueInt/i,
+  );
+
+  for (const badMetricId of ['InvalidUpper', 'bad:colon', '']) {
+    assert.throws(
+      () =>
+        mapJourneyToOpsEvidence(
+          makeValidJourney({
+            metrics: [
+              {
+                metricId: badMetricId,
+                version: 1,
+                coverage: 'observed',
+                valueInt: 1,
+                valueUnit: 'count',
+              },
+            ],
+          }),
+        ),
+      /metricId/i,
+    );
+  }
+
+  assert.throws(
+    () =>
+      mapJourneyToOpsEvidence(
+        makeValidJourney({
+          assertions: [
+            {
+              assertionId: 'q2.bad_verdict',
+              kind: 'cli-compat',
+              verdict: 'passed' as unknown as 'pass',
+            },
+          ],
+        }),
+      ),
+    /verdict/i,
+  );
+
+  assert.throws(
+    () =>
+      mapJourneyToOpsEvidence(
+        makeValidJourney({
+          assertions: Array.from({ length: 33 }, (_, i) => ({
+            assertionId: `q2.a-${i}`,
+            kind: 'cli-compat',
+            verdict: 'pass' as const,
+          })),
+        }),
+      ),
+    /assertions/i,
+  );
+
+  assert.throws(
+    () =>
+      mapJourneyToOpsEvidence(
+        makeValidJourney({
+          metrics: Array.from({ length: 65 }, (_, i) => ({
+            metricId: `q2.m_${i}`,
+            version: 1,
+            coverage: 'observed' as const,
+            valueInt: i,
+            valueUnit: 'count',
+          })),
+        }),
+      ),
+    /metrics/i,
+  );
+
+  assert.throws(
+    () =>
+      mapJourneyToOpsEvidence(
+        makeValidJourney({
+          assertions: [
+            {
+              assertionId: 'q2.oversized',
+              kind: 'cli-compat',
+              verdict: 'pass',
+              detail: { blob: 'x'.repeat(70_000) },
+            },
+          ],
+        }),
+      ),
+    /65536|exceeds maximum/i,
+  );
+
+  const missingReceipt = mapJourneyToOpsEvidence(
+    makeValidJourney({
+      assertions: [
+        {
+          assertionId: 'q2.descriptor_stamp',
+          kind: 'cli-compat',
+          verdict: 'pass',
+          detail: { summary: 'stamped', boundary: 'hosted-trpc', workflow: 'other.yaml' },
+        },
+      ],
+      metrics: [
+        {
+          metricId: 'q2.optional_metric',
+          version: 1,
+          coverage: 'missing',
+          valueUnit: 'count',
+          missingReason: 'not collected',
+        },
+      ],
+    }),
+  );
+  assert.equal(missingReceipt.coverage, 'missing');
+  assert.equal(missingReceipt.metrics[0]?.valueInt, null);
+  assert.deepEqual(missingReceipt.metrics[0], {
+    metricId: 'q2.optional_metric',
+    version: 1,
+    coverage: 'missing',
+    valueInt: null,
+    valueUnit: 'count',
+    missingReason: 'not collected',
+  });
+  assert.deepEqual(missingReceipt.assertions[0]?.detail, {
+    summary: 'stamped',
+    boundary: 'local-cli',
+    workflow: 'delivery.yaml',
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(missingReceipt)), missingReceipt);
+
+  const notApplicableReceipt = mapJourneyToOpsEvidence(
+    makeValidJourney({
+      metrics: [
+        {
+          metricId: 'q2.na_metric',
+          version: 1,
+          coverage: 'not_applicable',
+          valueUnit: 'count',
+        },
+      ],
+    }),
+  );
+  assert.equal(notApplicableReceipt.coverage, 'not_applicable');
+  assert.equal(notApplicableReceipt.metrics[0]?.valueInt, null);
+  assert.equal('missingReason' in (notApplicableReceipt.metrics[0] ?? {}), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(notApplicableReceipt)), notApplicableReceipt);
 });
 
 test('NC8 (boundary overclaim): assertLocalBoundary and mapJourneyToOpsEvidence reject hosted/tRPC claims', () => {

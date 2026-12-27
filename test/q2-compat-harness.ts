@@ -31,11 +31,11 @@ import {
   mapJourneyToOpsEvidence,
 } from './q2-evidence-adapter.ts';
 import type {
-  JourneyAssertion,
   JourneyDownstreamState,
-  JourneyMetric,
   JourneyReason,
   JourneyV1,
+  OpsEvidenceAssertion,
+  OpsEvidenceMetric,
   OpsEvidenceV1,
 } from './q2-evidence-adapter.ts';
 
@@ -494,59 +494,78 @@ export async function runQ2CompatHarness(
     options.onBeforeCleanup?.(scratchDir);
 
     const durationMs = Math.max(1, Date.now() - startMs);
-    const assertions: JourneyAssertion[] = [
+    const assertions: OpsEvidenceAssertion[] = [
       {
-        id: 'q2.open-claim-stale-restamp',
-        description: 'Open builder claim restamps owes[pr].version to 2 while preserving empty stale reasons',
-        passed: stalePrOwe.version === 2 && stalePrOwe.reasons.length === 0,
+        assertionId: 'q2.open-claim-stale-restamp',
+        kind: 'cli-compat',
+        verdict: stalePrOwe.version === 2 && stalePrOwe.reasons.length === 0 ? 'pass' : 'fail',
+        detail: {
+          summary: 'Open builder claim restamps owes[pr].version to 2 while preserving empty stale reasons',
+        },
       },
       {
-        id: 'q2.rejected-artifact-unavailable',
-        description: 'Rejected pr blocks downstream reviewer/merger and emits zero downstream orders',
-        passed:
+        assertionId: 'q2.rejected-artifact-unavailable',
+        kind: 'cli-compat',
+        verdict:
           rejectedPr.acceptance === 'rejected' &&
           tickWhileOpen.orders.length === 0 &&
-          reviewerBlocked.blockedOn.includes('pr'),
+          reviewerBlocked.blockedOn.includes('pr')
+            ? 'pass'
+            : 'fail',
+        detail: {
+          summary: 'Rejected pr blocks downstream reviewer/merger and emits zero downstream orders',
+        },
       },
       {
-        id: 'q2.exact-once-reason-delivery',
-        description: 'Next builder claim receives exact-once rejection reason at fromVersion 1',
-        passed: b2PrOwe.version === 2 && b2PrOwe.reasons.length === 1,
+        assertionId: 'q2.exact-once-reason-delivery',
+        kind: 'cli-compat',
+        verdict: b2PrOwe.version === 2 && b2PrOwe.reasons.length === 1 ? 'pass' : 'fail',
+        detail: {
+          summary: 'Next builder claim receives exact-once rejection reason at fromVersion 1',
+        },
       },
       {
-        id: 'q2.stall-at-max-attempts',
-        description: 'delivery.yaml builder stalls after 5 judgment rejects',
-        passed: stalledDebt.stalled === true && stalledPr.judgmentRejects === 5,
+        assertionId: 'q2.stall-at-max-attempts',
+        kind: 'cli-compat',
+        verdict: stalledDebt.stalled === true && stalledPr.judgmentRejects === 5 ? 'pass' : 'fail',
+        detail: {
+          summary: 'delivery.yaml builder stalls after 5 judgment rejects',
+        },
       },
       {
-        id: 'q2.retry-and-terminal-merge',
-        description: 'retry clears judgment stall with guidance and workflow reaches terminal green merge',
-        passed:
+        assertionId: 'q2.retry-and-terminal-merge',
+        kind: 'cli-compat',
+        verdict:
           retryPrOwe.judgmentRejects === 0 &&
           finalStatus.done === true &&
-          mergeArt.terminal === true,
+          mergeArt.terminal === true
+            ? 'pass'
+            : 'fail',
+        detail: {
+          summary: 'retry clears judgment stall with guidance and workflow reaches terminal green merge',
+        },
       },
     ];
 
-    const metrics: JourneyMetric[] = [
+    const metrics: OpsEvidenceMetric[] = [
       {
         metricId: 'q2.stalled_reject_count',
-        version: '1',
-        coverage: 'local-cli:delivery.yaml',
+        version: 1,
+        coverage: 'observed',
         valueInt: stalledPr.judgmentRejects,
         valueUnit: 'count',
       },
       {
         metricId: 'q2.exact_once_delivered_reasons',
-        version: '1',
-        coverage: 'local-cli:delivery.yaml',
+        version: 1,
+        coverage: 'observed',
         valueInt: b2PrOwe.reasons.length,
         valueUnit: 'count',
       },
       {
         metricId: 'q2.harness_duration',
-        version: '1',
-        coverage: 'local-cli:delivery.yaml',
+        version: 1,
+        coverage: 'observed',
         valueInt: durationMs,
         valueUnit: 'ms',
       },
