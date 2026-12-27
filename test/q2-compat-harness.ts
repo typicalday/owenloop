@@ -367,7 +367,6 @@ export async function runQ2CompatHarness(
         step: 'merger',
         blockedOn: [...mergerBlocked.blockedOn],
         eligible: eligibleWhileRejected.includes('merger'),
-        observedArtifactAcceptance: rejectedPr.acceptance,
       },
     ];
 

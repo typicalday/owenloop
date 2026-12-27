@@ -19,6 +19,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -93,7 +94,6 @@ function makeValidJourney(overrides: Partial<JourneyV1> = {}): JourneyV1 {
         step: 'merger',
         blockedOn: ['verdict'],
         eligible: false,
-        observedArtifactAcceptance: 'rejected',
       },
     ],
     openClaimOrder: { step: 'builder', owes: [{ path: 'pr', version: 2, reasons: [] }] },
@@ -192,28 +192,85 @@ test('Q2 2x clean-state repeatability succeeds independently in distinct scratch
   assert.equal(existsSync(r2.scratchDir), false);
 });
 
-test('Q2 OWENLOOP_Q2_EVIDENCE_OUT is strictly opt-in (default writes zero extra files; opt-in writes valid ops-evidence/v1 JSON)', async () => {
+test('Q2 OWENLOOP_Q2_EVIDENCE_OUT is strictly opt-in (default writes zero extra files; opt-in writes valid ops-evidence/v1 JSON)', () => {
   const probeDir = mkdtempSync(join(tmpdir(), 'owenloop-q2-optin-'));
-  try {
-    // Default run with no evidenceOutPath must write zero files into probeDir.
-    const defaultResult = await runQ2CompatHarness({ evidenceOutPath: '' });
-    assert.equal(defaultResult.evidence.verdict, 'pass');
-    assert.deepEqual(readdirSync(probeDir), []);
-    assert.equal(existsSync(defaultResult.scratchDir), false);
+  const realProbeDir = realpathSync(probeDir);
+  const harnessModuleUrl = new URL('./q2-compat-harness.ts', import.meta.url).href;
+  const runHarnessScript = [
+    `import { runQ2CompatHarness } from ${JSON.stringify(harnessModuleUrl)};`,
+    'const result = await runQ2CompatHarness();',
+    'process.stdout.write(JSON.stringify({ evidence: result.evidence, cleanupRemoved: result.cleanupRemoved, scratchDir: result.scratchDir }));',
+  ].join('\n');
 
-    // Opt-in run writes valid ops-evidence/v1 JSON matching returned evidence.
-    const outPath = join(probeDir, 'evidence.json');
-    const optInResult = await runQ2CompatHarness({ evidenceOutPath: outPath });
-    assert.equal(optInResult.evidence.verdict, 'pass');
+  try {
+    // 1. Default case: OWENLOOP_Q2_EVIDENCE_OUT unset, no evidenceOutPath option,
+    //    isolated cwd + TMPDIR pointing at realProbeDir. Must write zero extra files.
+    const defaultEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      TMPDIR: realProbeDir,
+      TEMP: realProbeDir,
+      TMP: realProbeDir,
+    };
+    delete defaultEnv['OWENLOOP_Q2_EVIDENCE_OUT'];
+
+    const defaultProc = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', runHarnessScript],
+      { cwd: realProbeDir, env: defaultEnv, encoding: 'utf8' },
+    );
+    if (defaultProc.error) throw defaultProc.error;
+    assert.equal(defaultProc.status, 0, `default harness child failed:\n${defaultProc.stderr}`);
+
+    const defaultSummary = JSON.parse(defaultProc.stdout) as {
+      evidence: OpsEvidenceV1;
+      cleanupRemoved: boolean;
+      scratchDir: string;
+    };
+    assert.equal(defaultSummary.evidence.verdict, 'pass');
+    assert.equal(defaultSummary.cleanupRemoved, true);
+    assert.ok(
+      defaultSummary.scratchDir.startsWith(realProbeDir),
+      `expected scratchDir under isolated TMPDIR ${realProbeDir}, got ${defaultSummary.scratchDir}`,
+    );
+    assert.equal(existsSync(defaultSummary.scratchDir), false);
+    assert.deepEqual(
+      readdirSync(realProbeDir),
+      [],
+      'default run must leave zero scratch dirs and zero extra files in cwd/TMPDIR',
+    );
+
+    // 2. Opt-in case: OWENLOOP_Q2_EVIDENCE_OUT set in child env, NO evidenceOutPath option.
+    const outPath = join(realProbeDir, 'evidence.json');
+    const optInEnv: NodeJS.ProcessEnv = {
+      ...defaultEnv,
+      OWENLOOP_Q2_EVIDENCE_OUT: outPath,
+    };
+
+    const optInProc = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', runHarnessScript],
+      { cwd: realProbeDir, env: optInEnv, encoding: 'utf8' },
+    );
+    if (optInProc.error) throw optInProc.error;
+    assert.equal(optInProc.status, 0, `opt-in harness child failed:\n${optInProc.stderr}`);
+
+    const optInSummary = JSON.parse(optInProc.stdout) as {
+      evidence: OpsEvidenceV1;
+      cleanupRemoved: boolean;
+      scratchDir: string;
+    };
+    assert.equal(optInSummary.evidence.verdict, 'pass');
+    assert.equal(optInSummary.cleanupRemoved, true);
+    assert.equal(existsSync(optInSummary.scratchDir), false);
     assert.equal(existsSync(outPath), true);
+    assert.deepEqual(readdirSync(realProbeDir), ['evidence.json']);
 
     const parsed = JSON.parse(readFileSync(outPath, 'utf8')) as OpsEvidenceV1;
     assert.equal(parsed.schema, OPS_EVIDENCE_SCHEMA);
     assert.equal(parsed.sourceKind, JOURNEY_SOURCE_KIND);
-    assert.deepEqual(parsed, optInResult.evidence);
-    assert.equal(existsSync(optInResult.scratchDir), false);
+    assert.deepEqual(parsed, optInSummary.evidence);
   } finally {
-    assert.equal(cleanupScratchDir(probeDir), true);
+    assert.equal(cleanupScratchDir(realProbeDir), true);
   }
 });
 
@@ -229,7 +286,7 @@ test('NC1 (missing reason): assertExactOnceReason rejects empty reasons thread',
   );
 });
 
-test('NC2 (stale reason): assertExactOnceReason rejects prior-version reason and stale open-claim snapshot', () => {
+test('NC2 (stale reason): assertExactOnceReason rejects prior-version and unversioned rejection reasons', () => {
   assert.throws(
     () =>
       assertExactOnceReason({
@@ -249,15 +306,22 @@ test('NC2 (stale reason): assertExactOnceReason rejects prior-version reason and
     /stale/i,
   );
 
-  // Stale open-claim snapshot carries restamped version 2 with empty reasons.
   assert.throws(
     () =>
       assertExactOnceReason({
         expectedText: 'fix tests',
         expectedVersion: 2,
-        reasons: [],
+        reasons: [
+          {
+            at: 1700000000000,
+            action: 'reject',
+            kind: 'judgment',
+            by: 'reviewer',
+            text: 'fix tests',
+          },
+        ],
       }),
-    /missing/i,
+    /stale/i,
   );
 });
 
@@ -324,7 +388,9 @@ test('NC5 (CLI reject missing --text): real bin/owenloop.mjs exits 1 with missin
     assert.equal(createRes.status, 0, createRes.stderr);
     const wf = (JSON.parse(createRes.stdout) as { workflow: string }).workflow;
 
-    const plannerTick = JSON.parse(runRawCli(dbPath, ['tick', wf]).stdout) as {
+    const plannerTickRes = runRawCli(dbPath, ['tick', wf]);
+    assert.equal(plannerTickRes.status, 0, plannerTickRes.stderr);
+    const plannerTick = JSON.parse(plannerTickRes.stdout) as {
       orders: Array<{ run: string; step: string }>;
     };
     const planner = plannerTick.orders.find((o) => o.step === 'planner');
@@ -336,7 +402,9 @@ test('NC5 (CLI reject missing --text): real bin/owenloop.mjs exits 1 with missin
     );
     assert.equal(runRawCli(dbPath, ['close', wf, planner.run]).status, 0);
 
-    const builderTick = JSON.parse(runRawCli(dbPath, ['tick', wf]).stdout) as {
+    const builderTickRes = runRawCli(dbPath, ['tick', wf]);
+    assert.equal(builderTickRes.status, 0, builderTickRes.stderr);
+    const builderTick = JSON.parse(builderTickRes.stdout) as {
       orders: Array<{ run: string; step: string }>;
     };
     const builder = builderTick.orders.find((o) => o.step === 'builder');
