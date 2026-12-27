@@ -302,6 +302,13 @@ async function verifySubmission(
     return invalid(`calls: relayed submission record for artifact '${input.path}' was signed for definition digest '${record.defDigest}', but the verified parent definition pins its calls child at '${relay.childDefDigest}'`);
   }
   const coveredArtifact = relay === undefined ? input.path : relay.childOutcome;
+  const seenArtifacts = new Set<string>();
+  for (const entry of record.produced) {
+    if (seenArtifacts.has(entry.artifact)) {
+      return invalid(`signature: signed submission record contains duplicate produced artifact '${entry.artifact}'`);
+    }
+    seenArtifacts.add(entry.artifact);
+  }
   const produced = record.produced.find((entry) => entry.artifact === coveredArtifact);
   if (produced === undefined) {
     return relay === undefined

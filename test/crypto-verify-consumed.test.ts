@@ -340,3 +340,63 @@ test('submission schema validation runs after DSSE verification', async () => {
   assertFailure(verdict, 'invalid');
   assert.match(verdict.reason, /submission record does not match schema/);
 });
+
+test('duplicate produced[].artifact entries are rejected (matching path and sibling path)', async () => {
+  const memberValue = { item: 'alpha' };
+  const dupTargetRecord = {
+    ...submission(memberValue, { artifact: 'items[0]', version: 1 }),
+    produced: [
+      { artifact: 'items[0]', version: 1, valueDigest: valueDigestHex(memberValue) },
+      { artifact: 'items[0]', version: 1, valueDigest: valueDigestHex({ item: 'smuggled' }) },
+    ],
+  };
+  const dupTargetProof = Buffer.from(envelopeBytes(PAYLOAD_TYPE_SUBMISSION, dupTargetRecord)).toString('utf8');
+  const dupTargetVerdict = await verifyConsumed(
+    input({ path: 'items[0]', value: memberValue, expectedVersion: 1, proof: dupTargetProof }),
+    options,
+  );
+  assertFailure(dupTargetVerdict, 'invalid');
+  assert.match(dupTargetVerdict.reason, /duplicate produced artifact 'items\[0\]'/);
+
+  const dupSiblingRecord = {
+    ...submission(memberValue, { artifact: 'items[0]', version: 1 }),
+    produced: [
+      { artifact: 'items[0]', version: 1, valueDigest: valueDigestHex(memberValue) },
+      { artifact: 'items.sealed', version: 2, valueDigest: valueDigestHex({}) },
+      { artifact: 'items.sealed', version: 2, valueDigest: valueDigestHex({ tampered: true }) },
+    ],
+  };
+  const dupSiblingProof = Buffer.from(envelopeBytes(PAYLOAD_TYPE_SUBMISSION, dupSiblingRecord)).toString('utf8');
+  const dupSiblingVerdict = await verifyConsumed(
+    input({ path: 'items[0]', value: memberValue, expectedVersion: 1, proof: dupSiblingProof }),
+    options,
+  );
+  assertFailure(dupSiblingVerdict, 'invalid');
+  assert.match(dupSiblingVerdict.reason, /duplicate produced artifact 'items\.sealed'/);
+});
+
+test('dual-entry collection submission verifies both member and seal artifacts', async () => {
+  const memberValue = { item: 'final' };
+  const dualRecord = {
+    ...submission(memberValue, { artifact: 'items[2]', version: 1 }),
+    produced: [
+      { artifact: 'items[2]', version: 1, valueDigest: valueDigestHex(memberValue) },
+      { artifact: 'items.sealed', version: 3, valueDigest: valueDigestHex({}) },
+    ],
+  };
+  const dualProof = Buffer.from(envelopeBytes(PAYLOAD_TYPE_SUBMISSION, dualRecord)).toString('utf8');
+
+  const memberVerdict = await verifyConsumed(
+    input({ path: 'items[2]', value: memberValue, expectedVersion: 1, proof: dualProof }),
+    options,
+  );
+  assertKind(memberVerdict, 'verified');
+  if (memberVerdict.kind === 'verified') assert.equal(memberVerdict.version, 1);
+
+  const sealVerdict = await verifyConsumed(
+    input({ path: 'items.sealed', value: {}, expectedVersion: 3, proof: dualProof }),
+    options,
+  );
+  assertKind(sealVerdict, 'verified');
+  if (sealVerdict.kind === 'verified') assert.equal(sealVerdict.version, 3);
+});
