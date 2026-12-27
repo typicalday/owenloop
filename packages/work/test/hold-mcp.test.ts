@@ -15,7 +15,14 @@ import { validModelOrderFields } from '../src/order-definition-binding.ts';
 import { buildDef } from '../../../src/defs.ts';
 import type { SubmissionKeyManager } from '../src/submit-proof.ts';
 import type { HubClient } from '../src/hub/client.ts';
-import type { GetOrderResponse } from '../src/hub/types.ts';
+import {
+  HubError,
+  type CollectionReserveRequest,
+  type CollectionReserveResponse,
+  type CollectionSubmitRequest,
+  type CollectionSubmitResponse,
+  type GetOrderResponse,
+} from '../src/hub/types.ts';
 import type { ToolCallContext, ToolRegistration } from '../src/mcp/server.ts';
 
 // ---- fakes ------------------------------------------------------------------
@@ -28,6 +35,14 @@ interface Call {
 interface HubCfg {
   getOrder?: GetOrderResponse | Error | Array<GetOrderResponse | Error>;
   submit?: { outcome?: string; closed?: boolean } | Error | Array<{ outcome?: string; closed?: boolean } | Error>;
+  reserveCollection?:
+    | Partial<CollectionReserveResponse>
+    | Error
+    | ((req: CollectionReserveRequest, attempt: number) => CollectionReserveResponse | Promise<CollectionReserveResponse>);
+  submitCollection?:
+    | Partial<CollectionSubmitResponse>
+    | Error
+    | ((req: CollectionSubmitRequest, attempt: number) => CollectionSubmitResponse | Promise<CollectionSubmitResponse>);
   reject?: { ok?: boolean; closed?: boolean } | Error;
   ask?: { ok?: boolean; closed?: boolean } | Error;
   putFileArtifact?: Error;
@@ -64,6 +79,8 @@ function mockHub(cfg: HubCfg): { hub: HubClient; calls: Call[] } {
   const calls: Call[] = [];
   let getOrderIdx = 0;
   let submitIdx = 0;
+  let reserveIdx = 0;
+  let submitCollectionIdx = 0;
   const hub = {
     async getOrder(req: unknown) {
       calls.push({ verb: 'get_order', arg: req });
@@ -83,6 +100,48 @@ function mockHub(cfg: HubCfg): { hub: HubClient; calls: Call[] } {
       if (s instanceof Error) throw s;
       return { text: 'ok', outcome: s.outcome, closed: s.closed };
     },
+    ...(cfg.reserveCollection !== undefined
+      ? {
+          async reserveCollection(req: CollectionReserveRequest) {
+            calls.push({ verb: 'reserve_collection', arg: req });
+            const attempt = reserveIdx++;
+            const configured = cfg.reserveCollection!;
+            if (typeof configured === 'function') return configured(req, attempt);
+            if (configured instanceof Error) throw configured;
+            const index = configured.index ?? attempt;
+            const stem = req.path.replace(/\.sealed$/, '');
+            return {
+              text: configured.text ?? 'reserved',
+              ok: true as const,
+              index,
+              memberPath: configured.memberPath ?? `${stem}[${index}]`,
+              sealPath: configured.sealPath ?? req.path,
+              sealVersion: configured.sealVersion ?? 1,
+              replayed: configured.replayed ?? false,
+            };
+          },
+        }
+      : {}),
+    ...(cfg.submitCollection !== undefined
+      ? {
+          async submitCollection(req: CollectionSubmitRequest) {
+            calls.push({ verb: 'submit_collection', arg: req });
+            const attempt = submitCollectionIdx++;
+            const configured = cfg.submitCollection!;
+            if (typeof configured === 'function') return configured(req, attempt);
+            if (configured instanceof Error) throw configured;
+            return {
+              text: configured.text ?? 'ok',
+              outcome: configured.outcome ?? 'green',
+              closed: configured.closed ?? (req.done !== false),
+              conditionApplied: configured.conditionApplied ?? ('collection-reserve-v1' as const),
+              ...(configured.emittedPath !== undefined ? { emittedPath: configured.emittedPath } : {}),
+              ...(configured.sealedPath !== undefined ? { sealedPath: configured.sealedPath } : {}),
+              ...(configured.replayed !== undefined ? { replayed: configured.replayed } : {}),
+            };
+          },
+        }
+      : {}),
     async reject(req: unknown) {
       calls.push({ verb: 'reject', arg: req });
       const s = cfg.reject ?? { ok: true };
@@ -2315,7 +2374,7 @@ test('submit falls back to order.expected_outputs schema when no local StepDef w
   assert.equal(calls.filter((c) => c.verb === 'submit').length, 1);
 });
 
-test('submit skips local schema validation for judge orders and collection member seals', async () => {
+test('submit skips local schema validation for judge orders and enforces member schema pre-reserve for collection seals', async () => {
   // Judge order: value is a verdict envelope, not the judged artifact's schema.
   const judgeResponse = producerOrderResponse();
   judgeResponse.order!.judge = 'result';
@@ -2355,14 +2414,203 @@ test('submit skips local schema validation for judge orders and collection membe
   const sealResponse = producerOrderResponse();
   sealResponse.order!.outputs = ['items.sealed'];
   sealResponse.order!.owes[0]!.path = 'items.sealed';
-  const sealHub = mockHub({ getOrder: sealResponse, submit: { outcome: 'green', closed: true } });
+  sealResponse.order!.owes[0]!.version = 2;
+  const sealHub = mockHub({
+    getOrder: sealResponse,
+    reserveCollection: { index: 0, memberPath: 'items[0]', sealPath: 'items.sealed', sealVersion: 2, replayed: false },
+    submitCollection: { outcome: 'green', closed: true, emittedPath: 'items[0]', sealedPath: 'items.sealed' },
+  });
   const sealMount = createHoldMcp(deps(sealHub.hub, {
+    origin: 'https://hub.example.test',
+    principalKeys: signingKeys(),
+    sshProcess: fakeSshProcess(),
     modelOrderVerifier: async () => ({ ok: true, step: collectionStep }),
   }));
-  const sealRes = await tool(sealMount.tools, 'submit').handler(
+  const badRes = await tool(sealMount.tools, 'submit').handler(
     { path: 'items.sealed', value: { sealed: true } },
     ctx,
   );
-  assert.equal(sealRes.isError, undefined);
-  assert.equal(sealHub.calls.filter((c) => c.verb === 'submit').length, 1);
+  assert.equal(badRes.isError, true);
+  assert.match(parse(badRes).error, /submit schema validation failed/);
+  assert.equal(sealHub.calls.filter((c) => c.verb === 'reserve_collection').length, 0);
+  assert.equal(sealHub.calls.filter((c) => c.verb === 'submit_collection').length, 0);
+  assert.equal(sealHub.calls.filter((c) => c.verb === 'submit').length, 0);
+
+  const okRes = await tool(sealMount.tools, 'submit').handler(
+    { path: 'items.sealed', value: { memberId: 'm-1' } },
+    ctx,
+  );
+  assert.equal(okRes.isError, undefined);
+  assert.equal(sealHub.calls.filter((c) => c.verb === 'reserve_collection').length, 1);
+  assert.equal(sealHub.calls.filter((c) => c.verb === 'submit_collection').length, 1);
+  assert.equal(sealHub.calls.filter((c) => c.verb === 'submit').length, 0);
+});
+
+test('hold mcp collection submit: reserve-sign-submit streaming done:false, closing done:true, retry replay, and fail-closed refusals', async () => {
+  const makeCollectionOrder = (version = 2): GetOrderResponse => ({
+    text: '',
+    workflow: 'wf-canonical',
+    run: 'run1',
+    order: {
+      run: 'run1',
+      workflow: 'wf-canonical',
+      step: 'producer',
+      key: '',
+      defDigest: 'def-digest',
+      inputs: ['seed'],
+      outputs: ['items.sealed'],
+      consumes: { seed: { ok: true } },
+      consumedFingerprint: { seed: 1 },
+      owes: [
+        {
+          path: 'items.sealed',
+          version,
+          judgmentRejects: 0,
+          schemaRejects: 0,
+          reasons: [],
+          schemaAppliesTo: 'member',
+          schema: {
+            type: 'object',
+            required: ['id'],
+            properties: { id: { type: 'string' } },
+          },
+        },
+      ],
+    },
+    lease: { claimed: true },
+  });
+
+  // 1. Streaming done:false (keeps lease alive, single-entry proof) then closing done:true (dual-entry proof)
+  const slotsByKey = new Map<string, number>();
+  let nextSlot = 0;
+  let transientFailed = false;
+  const submittedProofs: Array<{ idempotencyKey: string; proof: string; index: number; done?: boolean }> = [];
+  const { hub, calls } = mockHub({
+    getOrder: makeCollectionOrder(2),
+    reserveCollection: (req) => {
+      const existing = slotsByKey.get(req.idempotencyKey);
+      const index = existing ?? nextSlot++;
+      slotsByKey.set(req.idempotencyKey, index);
+      return {
+        text: 'reserved',
+        ok: true,
+        index,
+        memberPath: `items[${index}]`,
+        sealPath: 'items.sealed',
+        sealVersion: 2,
+        replayed: existing !== undefined,
+      };
+    },
+    submitCollection: (req) => {
+      submittedProofs.push({ idempotencyKey: req.idempotencyKey, proof: req.proof!, index: req.index, done: req.done });
+      if (req.done === false && !transientFailed) {
+        transientFailed = true;
+        throw new HubError(503, 'upstream unavailable');
+      }
+      return {
+        text: 'ok',
+        outcome: 'green',
+        closed: req.done !== false,
+        conditionApplied: 'collection-reserve-v1',
+        emittedPath: `items[${req.index}]`,
+        ...(req.done !== false ? { sealedPath: 'items.sealed' } : {}),
+        replayed: false,
+      };
+    },
+  });
+  const mount = createHoldMcp(deps(hub, {
+    origin: 'https://hub.example.test',
+    now: () => 4242,
+    principalKeys: signingKeys(),
+    sshProcess: fakeSshProcess(),
+    consumedVerifier: async (order) => ({ ok: true, order, warnings: [] }),
+  }));
+  const submit = tool(mount.tools, 'submit');
+
+  // Pre-reserve schema refusal from owes[].schema when schemaAppliesTo === 'member'
+  const schemaBad = await submit.handler({ path: 'items.sealed', value: { wrong: 1 }, done: false }, ctx);
+  assert.equal(schemaBad.isError, true);
+  assert.equal(calls.filter((c) => c.verb === 'reserve_collection').length, 0);
+
+  // First attempt fails transiently on submitCollection; retry replays the identical key, slot index, and proof bytes
+  const firstAttempt = await submit.handler({ path: 'items.sealed', value: { id: 'first' }, done: false }, ctx);
+  assert.equal(firstAttempt.isError, true);
+  const retryAttempt = await submit.handler({ path: 'items.sealed', value: { id: 'first' }, done: false }, ctx);
+  assert.equal(retryAttempt.isError, undefined);
+  assert.equal(parse(retryAttempt).closed, false);
+  assert.equal(submittedProofs.length, 2);
+  assert.equal(submittedProofs[0]!.idempotencyKey, submittedProofs[1]!.idempotencyKey);
+  assert.equal(submittedProofs[0]!.index, 0);
+  assert.equal(submittedProofs[1]!.index, 0);
+  assert.equal(submittedProofs[0]!.proof, submittedProofs[1]!.proof);
+
+  const streamVerified = await dsseVerifySubmission(JSON.parse(submittedProofs[1]!.proof), {
+    async verify() {
+      return { keyid: PUBLIC_KEY.keyid, principal: 'machine', format: 'sshsig' as const };
+    },
+  });
+  const streamRecord = JSON.parse(streamVerified.payloadBytes.toString('utf8')) as {
+    workflow: string;
+    produced: Array<{ artifact: string; version: number; valueDigest: string }>;
+  };
+  assert.equal(streamRecord.workflow, 'wf-canonical');
+  assert.deepEqual(streamRecord.produced, [
+    { artifact: 'items[0]', version: 1, valueDigest: valueDigestHex({ id: 'first' }) },
+  ]);
+
+  // Closing submit done:true emits slot 1 + seals items.sealed@2
+  const closingRes = await submit.handler({ path: 'items.sealed', value: { id: 'second' }, done: true }, ctx);
+  assert.equal(closingRes.isError, undefined);
+  assert.equal(parse(closingRes).closed, true);
+  const closingVerified = await dsseVerifySubmission(JSON.parse(submittedProofs[2]!.proof), {
+    async verify() {
+      return { keyid: PUBLIC_KEY.keyid, principal: 'machine', format: 'sshsig' as const };
+    },
+  });
+  const closingRecord = JSON.parse(closingVerified.payloadBytes.toString('utf8')) as {
+    produced: Array<{ artifact: string; version: number; valueDigest: string }>;
+  };
+  assert.deepEqual(closingRecord.produced, [
+    { artifact: 'items[1]', version: 1, valueDigest: valueDigestHex({ id: 'second' }) },
+    { artifact: 'items.sealed', version: 2, valueDigest: valueDigestHex({}) },
+  ]);
+  assert.equal(calls.filter((c) => c.verb === 'submit').length, 0);
+
+  // 2. HTTP 404 on reserve-v1 fails closed with zero legacy submit calls
+  const oldHub = mockHub({
+    getOrder: makeCollectionOrder(2),
+    reserveCollection: new HubError(404, 'Not Found'),
+    submitCollection: { outcome: 'green', closed: true },
+  });
+  const oldMount = createHoldMcp(deps(oldHub.hub, {
+    origin: 'https://hub.example.test',
+    principalKeys: signingKeys(),
+    sshProcess: fakeSshProcess(),
+    consumedVerifier: async (order) => ({ ok: true, order, warnings: [] }),
+  }));
+  const res404 = await tool(oldMount.tools, 'submit').handler({ path: 'items.sealed', value: { id: 'x' } }, ctx);
+  assert.equal(res404.isError, true);
+  assert.match(parse(res404).error, /HTTP 404/);
+  assert.equal(oldHub.calls.filter((c) => c.verb === 'submit').length, 0);
+
+  // 3. Missing signing key fails closed (no unsigned collection submit)
+  const noKeyHub = mockHub({
+    getOrder: makeCollectionOrder(2),
+    reserveCollection: { index: 0, memberPath: 'items[0]', sealPath: 'items.sealed', sealVersion: 2, replayed: false },
+    submitCollection: { outcome: 'green', closed: true },
+  });
+  const noKeyMount = createHoldMcp(deps(noKeyHub.hub, {
+    origin: 'https://hub.example.test',
+    consumedVerifier: async (order) => ({ ok: true, order, warnings: [] }),
+    principalKeys: {
+      resolveRef: () => null,
+      inspect: async () => ({ exists: false, source: undefined, backend: 'file', publicKey: undefined }),
+      withSigningKey: async () => { throw new Error('must not sign'); },
+    },
+  }));
+  const noKeyRes = await tool(noKeyMount.tools, 'submit').handler({ path: 'items.sealed', value: { id: 'x' } }, ctx);
+  assert.equal(noKeyRes.isError, true);
+  assert.match(parse(noKeyRes).error, /no machine signing key/);
+  assert.equal(noKeyHub.calls.filter((c) => c.verb === 'submit_collection').length, 0);
+  assert.equal(noKeyHub.calls.filter((c) => c.verb === 'submit').length, 0);
 });

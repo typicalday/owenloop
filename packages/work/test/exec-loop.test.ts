@@ -2978,3 +2978,165 @@ test('live command output streaming avoids duplicating full tail on exit and upd
   assert.equal(beatArg.progress?.detail, 'builder (12s)');
   assert.equal(beatArg.progress?.lastActivityAt, 15_000);
 });
+
+test('exec loop collection submit: pre-reserve member schema check, reserve-sign-submit with 429/503 retry replay, and 404 fail-closed', async () => {
+  // 1. Pre-reserve member schema refusal (0 reserve calls, 0 submit calls)
+  {
+    const orderResp = commandOrder({ owes: ['items.sealed'] });
+    orderResp.order!.owes[0]!.schemaAppliesTo = 'member';
+    orderResp.order!.owes[0]!.schema = {
+      type: 'object',
+      required: ['payload'],
+      properties: {
+        payload: {
+          type: 'object',
+          required: ['mustExist'],
+          properties: { mustExist: { type: 'string' } },
+        },
+      },
+    };
+    const fr = fakeRunner();
+    const { hub, calls } = mockHub({ getOrder: [orderResp] });
+    let reserveCalls = 0;
+    hub.reserveCollection = async () => {
+      reserveCalls += 1;
+      throw new Error('must not reserve');
+    };
+    hub.submitCollection = async () => {
+      throw new Error('must not submit');
+    };
+    const loop = createExecLoop(baseOpts(hub, fr.runner, {
+      origin: 'https://hub.example.test',
+      principalKeys: signingKeys(),
+      sshProcess: fakeSshProcess([]),
+    }));
+    const running = loop.run();
+    await macrotaskSleep();
+    fr.resolve(result(0, { payloadLine: '{"wrong":true}' }));
+    assert.equal(await running, 'submit-rejected');
+    assert.equal(reserveCalls, 0);
+    assert.equal(only(calls, 'submit').length, 0);
+  }
+
+  // 2. Happy path + transient 429 on reserve and 503 on submitCollection resending identical key and signed proof bytes
+  {
+    const orderResp = commandOrder({ owes: ['items.sealed'] });
+    orderResp.order!.owes[0]!.version = 3;
+    orderResp.order!.owes[0]!.schemaAppliesTo = 'member';
+    orderResp.order!.owes[0]!.schema = {
+      type: 'object',
+      required: ['kind', 'exitCode'],
+      properties: { kind: { const: 'command-receipt' }, exitCode: { const: 0 } },
+    };
+    const fr = fakeRunner();
+    const { hub, calls } = mockHub({ getOrder: [orderResp] });
+    const reserveKeys: string[] = [];
+    const submitReqs: Array<{ idempotencyKey: string; proof?: string; index: number; expectedVersion: number }> = [];
+    let reserveAttempts = 0;
+    let submitAttempts = 0;
+    hub.reserveCollection = async (req) => {
+      reserveKeys.push(req.idempotencyKey);
+      reserveAttempts += 1;
+      if (reserveAttempts === 1) throw new HubError(429, 'rate limited', 'rate_limited', 1);
+      return {
+        text: 'reserved',
+        ok: true,
+        index: 2,
+        memberPath: 'items[2]',
+        sealPath: 'items.sealed',
+        sealVersion: 3,
+        replayed: false,
+      };
+    };
+    hub.submitCollection = async (req) => {
+      submitReqs.push({
+        idempotencyKey: req.idempotencyKey,
+        proof: req.proof,
+        index: req.index,
+        expectedVersion: req.expectedVersion,
+      });
+      submitAttempts += 1;
+      if (submitAttempts === 1) throw new HubError(503, 'gateway timeout');
+      return {
+        text: 'ok',
+        outcome: 'green',
+        closed: true,
+        conditionApplied: 'collection-reserve-v1',
+        emittedPath: 'items[2]',
+        sealedPath: 'items.sealed',
+        replayed: false,
+      };
+    };
+
+    const sshCalls: Array<{ cmd: string; args: string[]; stdin?: Buffer }> = [];
+    const loop = createExecLoop(baseOpts(hub, fr.runner, {
+      origin: 'https://hub.example.test',
+      principalKeys: signingKeys(),
+      sshProcess: fakeSshProcess(sshCalls),
+    }));
+    const running = loop.run();
+    await macrotaskSleep();
+    fr.resolve(result(0, { payloadLine: '{"ok":true}' }));
+    assert.equal(await running, 'submitted');
+
+    assert.equal(reserveKeys.length, 2);
+    assert.equal(reserveKeys[0], reserveKeys[1]);
+    assert.match(reserveKeys[0]!, /^col1:[0-9a-f]{64}$/);
+    assert.equal(submitReqs.length, 2);
+    assert.equal(submitReqs[0]!.idempotencyKey, reserveKeys[0]);
+    assert.equal(submitReqs[1]!.idempotencyKey, reserveKeys[0]);
+    assert.equal(submitReqs[0]!.proof, submitReqs[1]!.proof);
+    assert.equal(submitReqs[0]!.index, 2);
+    assert.equal(submitReqs[0]!.expectedVersion, 3);
+    assert.equal(only(calls, 'submit').length, 0);
+
+    const verified = await dsseVerifySubmission(JSON.parse(submitReqs[0]!.proof!), {
+      async verify() {
+        return { keyid: PUBLIC_KEY.keyid, principal: 'machine', format: 'sshsig' as const };
+      },
+    });
+    const record = JSON.parse(verified.payloadBytes.toString('utf8')) as {
+      produced: Array<{ artifact: string; version: number; valueDigest: string }>;
+    };
+    assert.equal(record.produced.length, 2);
+    assert.equal(record.produced[0]!.artifact, 'items[2]');
+    assert.equal(record.produced[0]!.version, 1);
+    assert.deepEqual(record.produced[1], {
+      artifact: 'items.sealed',
+      version: 3,
+      valueDigest: valueDigestHex({}),
+    });
+  }
+
+  // 3. HTTP 404 on reserve-v1 or submit/collection-v1 fails closed with zero legacy hub.submit calls
+  for (const stage of ['reserve', 'submit'] as const) {
+    const orderResp = commandOrder({ owes: ['items.sealed'] });
+    const fr = fakeRunner();
+    const { hub, calls } = mockHub({ getOrder: [orderResp] });
+    hub.reserveCollection = async () => {
+      if (stage === 'reserve') throw new HubError(404, 'Not Found');
+      return {
+        text: 'reserved',
+        ok: true,
+        index: 0,
+        memberPath: 'items[0]',
+        sealPath: 'items.sealed',
+        sealVersion: 1,
+        replayed: false,
+      };
+    };
+    hub.submitCollection = async () => {
+      throw new HubError(404, 'Not Found');
+    };
+    const loop = createExecLoop(baseOpts(hub, fr.runner, {
+      origin: 'https://hub.example.test',
+      principalKeys: signingKeys(),
+      sshProcess: fakeSshProcess([]),
+    }));
+    const running = loop.run();
+    await macrotaskSleep();
+    fr.resolve(result(0));
+    assert.equal(await running, 'submit-failed');
+    assert.equal(only(calls, 'submit').length, 0, `${stage} 404 must never fall back to legacy hub.submit`);
+  }
+});

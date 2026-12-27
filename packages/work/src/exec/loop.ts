@@ -49,13 +49,33 @@ import { isExistingDirectory, isWorkdirAllowed } from '../agent/workdir.ts';
 import { sanitizePortableHostText } from '../host/authority.ts';
 import { createLeaseLoop, type LeaseOutcome, type StopOptions } from '../lease/loop.ts';
 import type { HubClient } from '../hub/client.ts';
-import { HubError, type ContactHolder, type GetOrderResponse, type HeartbeatProgress, type OrderPacket, type SubmitRequest } from '../hub/types.ts';
+import {
+  HubError,
+  type CollectionReserveRequest,
+  type CollectionReserveResponse,
+  type CollectionSubmitRequest,
+  type ContactHolder,
+  type GetOrderResponse,
+  type HeartbeatProgress,
+  type OrderPacket,
+  type SubmitRequest,
+} from '../hub/types.ts';
 import type { CommandRunner, CommandResult, RunningCommand } from './runner.ts';
 import type { InstructionResolver } from './instructions.ts';
 import { PAYLOAD_FILE_ENV, PAYLOAD_MAX_BYTES, readPayloadFile, resolvePayload } from './payload.ts';
 import { buildReceipt, type CommandReceipt } from './receipt.ts';
-import { buildSubmitProof, outputVersionForSubmission, type SubmissionKeyManager } from '../submit-proof.ts';
+import {
+  buildCollectionSubmitProof,
+  buildSubmitProof,
+  collectionIdempotencyKey,
+  collectionOwe,
+  outputVersionForSubmission,
+  type CollectionSlot,
+  type SubmissionKeyManager,
+} from '../submit-proof.ts';
 import type { SshProcessAdapter } from '../../../../src/crypto/ssh.ts';
+import { summarizeIssues, validateValue } from '../../../../src/schema.ts';
+import type { JsonSchema } from '../../../../src/types.ts';
 
 /** sha256 of the empty byte string — the hash for a run with no captured output. */
 const EMPTY_HASH = createHash('sha256').digest('hex');
@@ -947,6 +967,303 @@ export function createExecLoop(opts: ExecLoopOptions): ExecLoop {
     if (!commandSucceeded(result)) return escalateCommandFailure(receipt, order, resolvedCommand);
 
     for (const owe of order.owes) {
+      if (collectionOwe(order, owe.path) !== undefined) {
+        if (
+          owe.schema !== undefined
+          && owe.schemaAppliesTo === 'member'
+          && (typeof owe.schema === 'boolean' || (typeof owe.schema === 'object' && owe.schema !== null && !Array.isArray(owe.schema)))
+        ) {
+          const check = validateValue(owe.schema as JsonSchema, receipt);
+          if (!check.valid) {
+            opts.err(
+              `owenloop work exec: schema validation failed for ${workflow}/${runId} ${owe.path}: ${summarizeIssues(check.issues)}`,
+            );
+            lease.stop('submit-rejected');
+            await leasePromise;
+            return 'submit-rejected';
+          }
+        }
+
+        const signingOrigin = opts.origin;
+        if (signingOrigin === undefined) {
+          return failSubmit(owe.path, new Error('collection submit requires a configured signing origin'));
+        }
+        const reserveCollection = hub.reserveCollection?.bind(hub);
+        const submitCollection = hub.submitCollection?.bind(hub);
+        if (reserveCollection === undefined || submitCollection === undefined) {
+          return failSubmit(owe.path, new Error('HubClient does not support collection reserve/submit routes'));
+        }
+
+        const idempotencyKey = collectionIdempotencyKey({
+          workflow: order.workflow,
+          run: order.run,
+          path: owe.path,
+          value: receipt,
+          done: true,
+        });
+        const reserveRequest: CollectionReserveRequest = Object.freeze({
+          workflow,
+          run: runId,
+          path: owe.path,
+          idempotencyKey,
+          holder: opts.holder,
+        });
+
+        const retryStartedAt = opts.now();
+        const monotonicNow = opts.monotonicNow ?? (() => performance.now());
+        const retryStartedElapsed = monotonicNow();
+        let lastElapsed = retryStartedElapsed;
+        const retryRemaining = (): number => {
+          const wall = opts.now();
+          const elapsed = monotonicNow();
+          if (
+            !Number.isFinite(retryStartedAt) || !Number.isFinite(retryStartedElapsed) ||
+            !Number.isFinite(wall) || !Number.isFinite(elapsed) || elapsed < lastElapsed
+          ) return 0;
+          lastElapsed = elapsed;
+          return SUBMIT_RATE_LIMIT_WINDOW_MS - Math.max(0, wall - retryStartedAt, elapsed - retryStartedElapsed);
+        };
+        const unconfirmedReceipt = async (reason: string): Promise<ExecOutcome> => {
+          opts.err(`owenloop work exec: receipt for ${workflow}/${runId} ${owe.path} is unconfirmed: ${reason}`);
+          lease.stop('submit-unconfirmed', { release: false });
+          await leasePromise;
+          return 'submit-failed';
+        };
+
+        let reserved: CollectionReserveResponse;
+        {
+          let rateLimitRetries = 0;
+          let waitingOnRateLimit = false;
+          let gatewayDelay = 1_000;
+          for (;;) {
+            if (signalled || leaseOutcome !== undefined) {
+              const final = await leasePromise!;
+              return mapNoHold(final);
+            }
+            if (waitingOnRateLimit && retryRemaining() <= 0) {
+              return failSubmit(owe.path, new Error('collection reserve retry window exhausted'));
+            }
+            if (opts.hostExecutionGuard !== undefined) {
+              let guardVerdict: { ok: true } | { ok: false; code: string; reason: string };
+              try {
+                guardVerdict = await opts.hostExecutionGuard(order, 'pre-submit');
+              } catch (guardError) {
+                guardVerdict = {
+                  ok: false,
+                  code: 'FENCE_UNREACHABLE',
+                  reason: sanitizePortableHostText(errMsg(guardError)),
+                };
+              }
+              if (signalled || leaseOutcome !== undefined) {
+                const final = await leasePromise!;
+                return mapNoHold(final);
+              }
+              if (!guardVerdict.ok) {
+                const sanitized = sanitizePortableHostText(guardVerdict.reason);
+                opts.err(
+                  `owenloop work exec: host execution guard refused ${workflow}/${runId} at pre-submit (${guardVerdict.code}): ${sanitized}`,
+                );
+                lease.stop('ops-fence-refused', { release: false });
+                await leasePromise;
+                return 'submit-rejected';
+              }
+            }
+            try {
+              reserved = await reserveCollection(reserveRequest);
+              break;
+            } catch (e) {
+              if (!(e instanceof HubError) || (e.status !== 429 && !isTemporaryGatewayStatus(e.status))) {
+                return failSubmit(owe.path, e);
+              }
+              waitingOnRateLimit = e.status === 429;
+              const fallback = waitingOnRateLimit ? SUBMIT_RATE_LIMIT_DELAYS_MS[rateLimitRetries] : gatewayDelay;
+              const baseDelay = e.retryAfterMs ?? fallback;
+              const delay = waitingOnRateLimit ? baseDelay : Math.max(gatewayDelay, baseDelay ?? 0);
+              const remaining = waitingOnRateLimit ? retryRemaining() : 2_147_483_648;
+              if (fallback === undefined || delay === undefined || !Number.isFinite(delay) || delay < 0 || delay >= remaining) {
+                return failSubmit(owe.path, e);
+              }
+              if (waitingOnRateLimit) {
+                rateLimitRetries++;
+              } else {
+                gatewayDelay = Math.min(gatewayDelay * 2, SUBMIT_GATEWAY_MAX_DELAY_MS);
+              }
+              opts.err(
+                `owenloop work exec: collection reserve for ${owe.path} failed: ${formatSubmitError(e)}; ` +
+                  `retrying the same reservation after ${delay}ms`,
+              );
+              const retryLeaseOutcome = await waitForSubmitRetry(delay);
+              if (signalled) {
+                opts.err(`owenloop work exec: signalled while waiting to retry collection reserve for ${owe.path} — no further receipt sent`);
+                await leasePromise;
+                return 'killed';
+              }
+              if (retryLeaseOutcome !== undefined) {
+                opts.err(`owenloop work exec: lease ${retryLeaseOutcome} while waiting to retry collection reserve for ${owe.path} — no further receipt sent`);
+                return mapLeaseDuringRun(retryLeaseOutcome);
+              }
+            }
+          }
+        }
+
+        if (
+          reserved === null
+          || typeof reserved !== 'object'
+          || reserved.ok !== true
+          || typeof reserved.index !== 'number'
+          || typeof reserved.memberPath !== 'string'
+          || typeof reserved.sealPath !== 'string'
+          || typeof reserved.sealVersion !== 'number'
+        ) {
+          return failSubmit(owe.path, new Error('malformed collection reserve-v1 response'));
+        }
+
+        const slot: CollectionSlot = {
+          index: reserved.index,
+          memberPath: reserved.memberPath,
+          sealPath: reserved.sealPath,
+          sealVersion: reserved.sealVersion,
+        };
+        let proof: string;
+        try {
+          const cancellation = new AbortController();
+          signingCancel = cancellation;
+          try {
+            const signing = await prepareWhileHeld(() => buildCollectionSubmitProof({
+              origin: signingOrigin,
+              signal: cancellation.signal,
+              order,
+              path: owe.path,
+              value: receipt,
+              done: true,
+              slot,
+              now: opts.now,
+              ...(opts.principalKeys !== undefined ? { principalKeys: opts.principalKeys } : {}),
+              ...(opts.env !== undefined ? { env: opts.env } : {}),
+              ...(opts.sshProcess !== undefined ? { sshProcess: opts.sshProcess } : {}),
+            }));
+            if (signing.kind === 'lease') return mapNoHold(signing.outcome);
+            proof = signing.value;
+          } finally {
+            if (signingCancel === cancellation) signingCancel = undefined;
+          }
+        } catch (e) {
+          return failSubmit(owe.path, e);
+        }
+
+        const collectionRequest: CollectionSubmitRequest = Object.freeze({
+          workflow,
+          run: runId,
+          path: owe.path,
+          value: receipt,
+          done: true,
+          proof,
+          expectedVersion: slot.sealVersion,
+          index: slot.index,
+          idempotencyKey,
+          holder: opts.holder,
+        });
+
+        let res: Awaited<ReturnType<HubClient['submit']>>;
+        let rateLimitRetries = 0;
+        let waitingOnRateLimit = false;
+        let gatewayDelay = 1_000;
+        let gatewayResultUnconfirmed = false;
+        for (;;) {
+          if (signalled || leaseOutcome !== undefined) {
+            const final = await leasePromise!;
+            return !signalled && gatewayResultUnconfirmed && final === 'completed'
+              ? unconfirmedReceipt('the Hub closed the order before acknowledging submission') : mapNoHold(final);
+          }
+          if (waitingOnRateLimit && retryRemaining() <= 0) {
+            const reason = 'submit retry window exhausted';
+            return gatewayResultUnconfirmed ? unconfirmedReceipt(reason) : failSubmit(owe.path, new Error(reason));
+          }
+          if (opts.hostExecutionGuard !== undefined) {
+            let guardVerdict: { ok: true } | { ok: false; code: string; reason: string };
+            try {
+              guardVerdict = await opts.hostExecutionGuard(order, 'pre-submit');
+            } catch (guardError) {
+              guardVerdict = {
+                ok: false,
+                code: 'FENCE_UNREACHABLE',
+                reason: sanitizePortableHostText(errMsg(guardError)),
+              };
+            }
+            if (signalled || leaseOutcome !== undefined) {
+              const final = await leasePromise!;
+              return !signalled && gatewayResultUnconfirmed && final === 'completed'
+                ? unconfirmedReceipt('the Hub closed the order before acknowledging submission') : mapNoHold(final);
+            }
+            if (!guardVerdict.ok) {
+              const sanitized = sanitizePortableHostText(guardVerdict.reason);
+              opts.err(
+                `owenloop work exec: host execution guard refused ${workflow}/${runId} at pre-submit (${guardVerdict.code}): ${sanitized}`,
+              );
+              lease.stop('ops-fence-refused', { release: false });
+              await leasePromise;
+              return 'submit-rejected';
+            }
+          }
+          try {
+            const acknowledgment = await submitCollection(collectionRequest);
+            if (acknowledgment.conditionApplied !== 'collection-reserve-v1') {
+              return unconfirmedReceipt('the Hub did not acknowledge collection-reserve-v1');
+            }
+            res = acknowledgment;
+            break;
+          } catch (e) {
+            if (!(e instanceof HubError) || (e.status !== 429 && !isTemporaryGatewayStatus(e.status))) {
+              return gatewayResultUnconfirmed ? unconfirmedReceipt(formatSubmitError(e)) : failSubmit(owe.path, e);
+            }
+            waitingOnRateLimit = e.status === 429;
+            if (!waitingOnRateLimit) {
+              gatewayResultUnconfirmed = true;
+            }
+            const fallback = waitingOnRateLimit ? SUBMIT_RATE_LIMIT_DELAYS_MS[rateLimitRetries] : gatewayDelay;
+            const baseDelay = e.retryAfterMs ?? fallback;
+            const delay = waitingOnRateLimit ? baseDelay : Math.max(gatewayDelay, baseDelay ?? 0);
+            const remaining = waitingOnRateLimit ? retryRemaining() : 2_147_483_648;
+            if (fallback === undefined || delay === undefined || !Number.isFinite(delay) || delay < 0 || delay >= remaining) {
+              return gatewayResultUnconfirmed ? unconfirmedReceipt(formatSubmitError(e)) : failSubmit(owe.path, e);
+            }
+            if (waitingOnRateLimit) {
+              rateLimitRetries++;
+            } else {
+              gatewayDelay = Math.min(gatewayDelay * 2, SUBMIT_GATEWAY_MAX_DELAY_MS);
+            }
+            opts.err(
+              `owenloop work exec: submit to ${owe.path} failed: ${formatSubmitError(e)}; ` +
+                `retrying the same receipt after ${delay}ms`,
+            );
+            const retryLeaseOutcome = await waitForSubmitRetry(delay);
+            if (signalled) {
+              opts.err(`owenloop work exec: signalled while waiting to retry submit to ${owe.path} — no further receipt sent`);
+              await leasePromise;
+              return 'killed';
+            }
+            if (retryLeaseOutcome !== undefined) {
+              if (gatewayResultUnconfirmed && retryLeaseOutcome === 'completed') {
+                return unconfirmedReceipt('the Hub closed the order before acknowledging submission');
+              }
+              opts.err(`owenloop work exec: lease ${retryLeaseOutcome} while waiting to retry submit to ${owe.path} — no further receipt sent`);
+              return mapLeaseDuringRun(retryLeaseOutcome);
+            }
+          }
+        }
+
+        const outcome = res.outcome;
+        if (outcome !== 'green' && outcome !== 'submitted') {
+          if (gatewayResultUnconfirmed) return unconfirmedReceipt(`collection submission outcome ${outcome ?? 'unknown'}`);
+          opts.err(`owenloop work exec: submit to ${owe.path} rejected (${outcome ?? 'unknown'}): ${res.text}`);
+          lease.stop('submit-rejected', outcome === 'born-rejected' ? { release: false } : undefined);
+          await leasePromise;
+          return 'submit-rejected';
+        }
+        opts.out(`owenloop work exec: submitted receipt to ${owe.path} (${outcome})`);
+        continue;
+      }
+
       let proof: string | undefined;
       try {
 	const signingOrigin = opts.origin;

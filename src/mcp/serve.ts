@@ -58,6 +58,16 @@ import {
   readStoredCredential,
   resolveEndpoint,
 } from '../hub.ts';
+import { sealStem } from '../paths.ts';
+import { summarizeIssues, validateValue } from '../schema.ts';
+import type { JsonSchema } from '../types.ts';
+import type { OrderPacket } from '../../packages/work/src/hub/types.ts';
+import {
+  buildCollectionSubmitProof,
+  collectionIdempotencyKey,
+  collectionOwe,
+  type CollectionSlot,
+} from '../../packages/work/src/submit-proof.ts';
 import type { Credential, CredentialSlotSelector } from '../hub.ts';
 import type { Order } from '../types.ts';
 import type { SshProcessAdapter } from '../crypto/ssh.ts';
@@ -802,6 +812,120 @@ function buildBaselineTools(deps: McpDeps): ToolRegistration[] {
         additionalProperties: false,
       },
       handler: async (args) => {
+        const workflow = args['workflow'];
+        const run = args['run'];
+        const path = args['path'];
+        const done = args['done'];
+        const stem = typeof path === 'string' ? sealStem(path) : null;
+        if (stem !== null && stem !== '' && typeof workflow === 'string' && typeof run === 'string' && 'value' in args) {
+          const orderRes = await callHub(deps, {
+            method: 'POST',
+            path: '/api/get_order',
+            body: { workflow, run },
+          });
+          if (orderRes.authFailed) return errorText(orderRes.authMessage ?? loginHint(deps.origin));
+          if (!isOk(orderRes.status)) return toolResultFromRest(orderRes);
+          if (!isObject(orderRes.json) || !isObject(orderRes.json['order'])) {
+            return errorText(`collection submit refused: order metadata for ${workflow}/${run} was unavailable`);
+          }
+          const order = orderRes.json['order'] as unknown as OrderPacket;
+          const owed = collectionOwe(order, path as string);
+          if (owed !== undefined) {
+            if (
+              owed.schema !== undefined
+              && owed.schemaAppliesTo === 'member'
+              && (typeof owed.schema === 'boolean' || (typeof owed.schema === 'object' && owed.schema !== null && !Array.isArray(owed.schema)))
+            ) {
+              const check = validateValue(owed.schema as JsonSchema, args['value']);
+              if (!check.valid) {
+                return errorText(`submit schema validation failed for "${path as string}": ${summarizeIssues(check.issues)}`);
+              }
+            }
+
+            const doneFlag = typeof done === 'boolean' ? done : undefined;
+            const idempotencyKey = collectionIdempotencyKey({
+              workflow: order.workflow,
+              run: order.run,
+              path: path as string,
+              value: args['value'],
+              ...(doneFlag !== undefined ? { done: doneFlag } : {}),
+            });
+            const reserveRes = await callHub(deps, {
+              method: 'POST',
+              path: '/api/collection/reserve-v1',
+              body: { workflow, run, path, idempotencyKey },
+            });
+            if (reserveRes.authFailed) return errorText(reserveRes.authMessage ?? loginHint(deps.origin));
+            if (reserveRes.status === 404) {
+              return errorText(
+                `collection reserve-v1 is unavailable on this Hub (HTTP 404); refusing unsigned collection submit for "${path as string}"`,
+              );
+            }
+            if (!isOk(reserveRes.status)) return toolResultFromRest(reserveRes);
+            if (
+              !isObject(reserveRes.json)
+              || reserveRes.json['ok'] !== true
+              || typeof reserveRes.json['index'] !== 'number'
+              || typeof reserveRes.json['memberPath'] !== 'string'
+              || typeof reserveRes.json['sealPath'] !== 'string'
+              || typeof reserveRes.json['sealVersion'] !== 'number'
+            ) {
+              return errorText(`collection submit refused: Hub returned malformed reservation for "${path as string}"`);
+            }
+
+            const slot: CollectionSlot = {
+              index: reserveRes.json['index'],
+              memberPath: reserveRes.json['memberPath'],
+              sealPath: reserveRes.json['sealPath'],
+              sealVersion: reserveRes.json['sealVersion'],
+            };
+            let proof: string;
+            try {
+              proof = await buildCollectionSubmitProof({
+                origin: deps.origin,
+                order,
+                path: path as string,
+                value: args['value'],
+                ...(doneFlag !== undefined ? { done: doneFlag } : {}),
+                slot,
+                now: () => Date.now(),
+                ...(deps.io.principalKeys !== undefined ? { principalKeys: deps.io.principalKeys } : {}),
+                env: deps.io.env,
+                ...(deps.io.sshProcess !== undefined ? { sshProcess: deps.io.sshProcess } : {}),
+              });
+            } catch (e) {
+              return errorText((e as Error).message);
+            }
+
+            const submitRes = await callHub(deps, {
+              method: 'POST',
+              path: '/api/submit/collection-v1',
+              body: {
+                workflow,
+                run,
+                path,
+                value: args['value'],
+                ...(doneFlag !== undefined ? { done: doneFlag } : {}),
+                proof,
+                expectedVersion: slot.sealVersion,
+                index: slot.index,
+                idempotencyKey,
+              },
+            });
+            if (submitRes.authFailed) return errorText(submitRes.authMessage ?? loginHint(deps.origin));
+            if (submitRes.status === 404) {
+              return errorText(
+                `collection submit-v1 is unavailable on this Hub (HTTP 404); refusing unsigned collection submit for "${path as string}"`,
+              );
+            }
+            if (!isOk(submitRes.status)) return toolResultFromRest(submitRes);
+            if (!isObject(submitRes.json) || submitRes.json['conditionApplied'] !== 'collection-reserve-v1') {
+              return errorText(`collection submit refused: Hub did not acknowledge collection-reserve-v1 for "${path as string}"`);
+            }
+            return toolResultFromRest(submitRes);
+          }
+        }
+
         let proof: string | undefined;
         try {
           proof = await signMcpSubmit(deps, args);

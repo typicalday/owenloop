@@ -46,9 +46,17 @@ import { basename, extname } from 'node:path';
 
 import { textResult, type ToolRegistration, type ToolResult, type ToolCallContext } from '../mcp/server.ts';
 import type { HubClient } from '../hub/client.ts';
-import type { ContactHolder, GetOrderResponse, OrderPacket } from '../hub/types.ts';
+import { HubError, type ContactHolder, type GetOrderResponse, type OrderPacket } from '../hub/types.ts';
 import type { StopOptions } from '../lease/loop.ts';
-import { buildSubmitProof, type SubmissionKeyManager } from '../submit-proof.ts';
+import {
+  buildCollectionSubmitProof,
+  buildSubmitProof,
+  collectionIdempotencyKey,
+  collectionOwe,
+  outputVersionForSubmission,
+  type CollectionSlot,
+  type SubmissionKeyManager,
+} from '../submit-proof.ts';
 import { readSubmitValueFile } from '../submit-file.ts';
 import { readContainedFile } from '../contained-path.ts';
 import { normalizeSubmitValue } from '../submit-value.ts';
@@ -140,14 +148,13 @@ function resolveSubmitSchema(
   // Priority 1: locally verified StepDef is authoritative when present.
   if (step !== undefined && Array.isArray(step.produces)) {
     const declared = owedSchema(step, path);
-    if (declared === undefined || declared.appliesTo === 'member') return undefined;
+    if (declared === undefined) return undefined;
     return declared.schema;
   }
 
   // Priority 2: fallback only when no local StepDef was supplied.
   const owed = order.owes.find((entry) => entry.path === path);
   if (owed !== undefined && owed.schema !== undefined) {
-    if (owed.schemaAppliesTo === 'member') return undefined;
     return isJsonSchema(owed.schema) ? owed.schema : undefined;
   }
 
@@ -159,7 +166,6 @@ function resolveSubmitSchema(
   if (Array.isArray(expectedOutputs)) {
     const entry = expectedOutputs.find((item) => item.path === path);
     if (entry !== undefined && entry.schema !== undefined) {
-      if (entry.schemaAppliesTo === 'member') return undefined;
       return isJsonSchema(entry.schema) ? entry.schema : undefined;
     }
   }
@@ -639,6 +645,176 @@ export function createHoldMcp(deps: HoldMcpDeps): HoldMcpMount {
               true,
             );
           }
+        }
+
+        const isCollection = collectionOwe(orderResponse.order, path) !== undefined;
+        if (isCollection) {
+          if (deps.origin === undefined) {
+            return textResult({ error: `collection submit refused: signing origin is not configured for "${path}"` }, true);
+          }
+          if (hub.reserveCollection === undefined || hub.submitCollection === undefined) {
+            return textResult({ error: `collection submit refused: HubClient does not support collection reserve/submit routes for "${path}"` }, true);
+          }
+
+          let submitOrder: OrderPacket = orderResponse.order;
+          if (deps.trustedInputV2) {
+            const fresh = await hub.getOrder({ workflow, run, ...holderReq }, cancellation.signal);
+            const refusedFresh = await gate(fresh, requestRevision, cancellation.signal);
+            if (refusedFresh !== undefined) return refusedFresh;
+            if (fresh.order === null) {
+              return textResult({ error: 'submit order refusal: no bound order packet is available' }, true);
+            }
+            submitOrder = fresh.order;
+            const corrections = await deps.reviewerFeedback?.read(submitOrder, cancellation.signal);
+            if (corrections?.length && (shownCorrections?.revision !== requestRevision ||
+                shownCorrections.digest !== valueDigestHex(corrections))) {
+              return textResult({ error: 'Call get_order and address the signed reviewer corrections before submitting.' }, true);
+            }
+            if (shownCorrections?.revision === requestRevision && !corrections?.length) {
+              return textResult({ error: 'Signed reviewer corrections are unavailable for this assignment.' }, true);
+            }
+          }
+          const beforeReserve = terminalGuard(requestRevision, ctx);
+          if (beforeReserve !== undefined) return beforeReserve;
+          if (deps.hostExecutionGuard !== undefined) {
+            let guardVerdict: { ok: true } | { ok: false; code: string; reason: string };
+            try {
+              guardVerdict = await deps.hostExecutionGuard(submitOrder, 'pre-submit', cancellation.signal);
+            } catch (guardError) {
+              guardVerdict = {
+                ok: false,
+                code: 'FENCE_UNREACHABLE',
+                reason: sanitizePortableHostText(errMsg(guardError)),
+              };
+            }
+            if (!guardVerdict.ok) {
+              const sanitized = sanitizePortableHostText(guardVerdict.reason);
+              deps.err(
+                `owenloop work hold: host execution guard refused submit for ${workflow}/${run} (${guardVerdict.code}): ${sanitized}`,
+              );
+              return textResult({ error: sanitized, code: guardVerdict.code }, true);
+            }
+            const afterHostGuard = terminalGuard(requestRevision, ctx);
+            if (afterHostGuard !== undefined) return afterHostGuard;
+          }
+
+          const doneFlag = typeof done === 'boolean' ? done : undefined;
+          const idempotencyKey = collectionIdempotencyKey({
+            workflow: submitOrder.workflow,
+            run: submitOrder.run,
+            path,
+            value,
+            ...(doneFlag !== undefined ? { done: doneFlag } : {}),
+          });
+
+          let reserved: Awaited<ReturnType<NonNullable<HubClient['reserveCollection']>>>;
+          try {
+            reserved = await hub.reserveCollection(
+              { workflow, run, path, idempotencyKey, ...holderReq },
+              cancellation.signal,
+            );
+          } catch (reserveErr) {
+            if (reserveErr instanceof HubError && reserveErr.status === 404) {
+              return textResult(
+                { error: `collection reserve-v1 is unavailable on this Hub (HTTP 404); refusing unsigned collection submit for "${path}"` },
+                true,
+              );
+            }
+            throw reserveErr;
+          }
+          if (
+            reserved === null
+            || typeof reserved !== 'object'
+            || reserved.ok !== true
+            || typeof reserved.index !== 'number'
+            || typeof reserved.memberPath !== 'string'
+            || typeof reserved.sealPath !== 'string'
+            || typeof reserved.sealVersion !== 'number'
+          ) {
+            return textResult({ error: `collection submit refused: Hub returned malformed reservation for "${path}"` }, true);
+          }
+
+          const afterReserve = terminalGuard(requestRevision, ctx);
+          if (afterReserve !== undefined) return afterReserve;
+
+          const slot: CollectionSlot = {
+            index: reserved.index,
+            memberPath: reserved.memberPath,
+            sealPath: reserved.sealPath,
+            sealVersion: reserved.sealVersion,
+          };
+          const proof = await buildCollectionSubmitProof({
+            origin: deps.origin,
+            order: submitOrder,
+            path,
+            value,
+            ...(doneFlag !== undefined ? { done: doneFlag } : {}),
+            slot,
+            now: deps.now,
+            signal: cancellation.signal,
+            ...(deps.principalKeys !== undefined ? { principalKeys: deps.principalKeys } : {}),
+            ...(deps.env !== undefined ? { env: deps.env } : {}),
+            ...(deps.sshProcess !== undefined ? { sshProcess: deps.sshProcess } : {}),
+          });
+
+          if (deps.trustedInputV2) {
+            const freshAfterSign = await hub.getOrder({ workflow, run, ...holderReq }, cancellation.signal);
+            const refusedFreshAfterSign = await gate(freshAfterSign, requestRevision, cancellation.signal);
+            if (refusedFreshAfterSign !== undefined) return refusedFreshAfterSign;
+            if (freshAfterSign.order !== null) {
+              const freshVer = outputVersionForSubmission(freshAfterSign.order, path);
+              if (freshVer !== slot.sealVersion) {
+                return textResult(
+                  { error: `collection submit refused: owed seal version moved from ${slot.sealVersion} to ${String(freshVer)} during signing` },
+                  true,
+                );
+              }
+            }
+          }
+          const beforeCollectionSubmit = terminalGuard(requestRevision, ctx);
+          if (beforeCollectionSubmit !== undefined) return beforeCollectionSubmit;
+
+          let res: Awaited<ReturnType<NonNullable<HubClient['submitCollection']>>>;
+          try {
+            res = await hub.submitCollection(
+              {
+                workflow,
+                run,
+                path,
+                value,
+                ...(doneFlag !== undefined ? { done: doneFlag } : {}),
+                proof,
+                expectedVersion: slot.sealVersion,
+                index: slot.index,
+                idempotencyKey,
+                ...holderReq,
+              },
+              cancellation.signal,
+            );
+          } catch (submitErr) {
+            if (submitErr instanceof HubError && submitErr.status === 404) {
+              return textResult(
+                { error: `collection submit-v1 is unavailable on this Hub (HTTP 404); refusing unsigned collection submit for "${path}"` },
+                true,
+              );
+            }
+            throw submitErr;
+          }
+          if (res.conditionApplied !== 'collection-reserve-v1') {
+            return textResult(
+              { error: `collection submit refused: Hub did not acknowledge collection-reserve-v1 for "${path}"` },
+              true,
+            );
+          }
+          if (res.closed === true) loop.stop('submitted', { release: false });
+          return textResult({
+            outcome: res.outcome,
+            closed: res.closed ?? false,
+            text: res.text,
+            ...(res.emittedPath !== undefined ? { emittedPath: res.emittedPath } : {}),
+            ...(res.sealedPath !== undefined ? { sealedPath: res.sealedPath } : {}),
+            ...(res.replayed !== undefined ? { replayed: res.replayed } : {}),
+          });
         }
 
         let proof: string | undefined;
