@@ -103,16 +103,17 @@ function makeValidJourney(overrides: Partial<JourneyV1> = {}): JourneyV1 {
     boundary: 'local-cli',
     assertions: [
       {
-        id: 'q2.synthetic',
-        description: 'Synthetic valid assertion',
-        passed: true,
+        assertionId: 'q2.synthetic',
+        kind: 'cli-compat',
+        verdict: 'pass',
+        detail: { summary: 'Synthetic valid assertion' },
       },
     ],
     metrics: [
       {
         metricId: 'q2.stalled_reject_count',
-        version: '1',
-        coverage: 'local-cli:delivery.yaml',
+        version: 1,
+        coverage: 'observed',
         valueInt: 5,
         valueUnit: 'count',
       },
@@ -127,7 +128,7 @@ test('Q2 positive end-to-end CLI flow proves open-claim restamp, unavailable rej
   assert.equal(result.evidence.schema, OPS_EVIDENCE_SCHEMA);
   assert.equal(result.evidence.sourceKind, JOURNEY_SOURCE_KIND);
   assert.equal(result.evidence.verdict, 'pass');
-  assert.equal(result.evidence.coverage, 'local-cli:delivery.yaml');
+  assert.equal(result.evidence.coverage, 'observed');
   assert.ok(
     Number.isInteger(result.evidence.retentionDays) &&
       result.evidence.retentionDays >= 1 &&
@@ -475,8 +476,8 @@ test('NC7 (missing/invalid valueUnit and out-of-range retentionDays): adapter en
             metrics: [
               {
                 metricId: 'q2.bad_unit',
-                version: '1',
-                coverage: 'local-cli:delivery.yaml',
+                version: 1,
+                coverage: 'observed',
                 valueInt: 1,
                 valueUnit: badUnit,
               },
