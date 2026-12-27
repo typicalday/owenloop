@@ -4,7 +4,10 @@ import {
   buildSubmissionRecord,
   createSshSigner,
   signSubmission,
+  valueDigestHex,
+  type SubmissionProducedInput,
 } from '../../../src/crypto/index.ts';
+import { elementPath, sealStem } from '../../../src/paths.ts';
 import type { SshProcessAdapter } from '../../../src/crypto/ssh.ts';
 import type { OrderPacket } from './hub/types.ts';
 
@@ -24,6 +27,163 @@ export interface SubmitProofOptions {
   /** Injectable ssh-keygen seam for hermetic callers and tests. */
   sshProcess?: SshProcessAdapter;
   signal?: AbortSignal;
+}
+
+export interface CollectionSlot {
+  index: number;
+  memberPath: string;
+  sealPath: string;
+  sealVersion: number;
+}
+
+export interface CollectionIdempotencyKeyInput {
+  workflow: string;
+  run: string;
+  path: string;
+  value: unknown;
+  done?: boolean;
+}
+
+export interface CollectionSubmitProofOptions {
+  origin: string;
+  order: OrderPacket;
+  path: string;
+  value: unknown;
+  done?: boolean;
+  slot: CollectionSlot;
+  now: () => number;
+  principalKeys?: SubmissionKeyManager;
+  env?: Record<string, string | undefined>;
+  /** Injectable ssh-keygen seam for hermetic callers and tests. */
+  sshProcess?: SshProcessAdapter;
+  signal?: AbortSignal;
+}
+
+export function collectionOwe(order: OrderPacket, path: string): OrderPacket['owes'][number] | undefined {
+  if (order.judge === path) return undefined;
+  const stem = sealStem(path);
+  if (stem === null || stem === '') return undefined;
+  return order.owes?.find((owed) => owed.path === path);
+}
+
+export function collectionIdempotencyKey(input: CollectionIdempotencyKeyInput): string {
+  const valueDigest = valueDigestHex(input.value);
+  const seal = input.done !== false;
+  return `col1:${valueDigestHex({
+    workflow: input.workflow,
+    run: input.run,
+    path: input.path,
+    valueDigest,
+    seal,
+  })}`;
+}
+
+export function collectionProduced(
+  slot: CollectionSlot,
+  value: unknown,
+  done?: boolean,
+): SubmissionProducedInput[] {
+  if (typeof slot.index !== 'number' || !Number.isSafeInteger(slot.index) || slot.index < 0) {
+    throw new Error(`collection slot index must be a non-negative safe integer (got ${String(slot.index)})`);
+  }
+  const stem = sealStem(slot.sealPath);
+  if (stem === null || stem === '') {
+    throw new Error(`collection slot sealPath '${slot.sealPath}' is not a valid collection seal path`);
+  }
+  const expectedMemberPath = elementPath(stem, slot.index);
+  if (slot.memberPath !== expectedMemberPath) {
+    throw new Error(
+      `collection slot memberPath '${slot.memberPath}' does not match expected '${expectedMemberPath}'`,
+    );
+  }
+  if (typeof slot.sealVersion !== 'number' || !Number.isSafeInteger(slot.sealVersion) || slot.sealVersion < 1) {
+    throw new Error(`collection slot sealVersion must be a positive safe integer (got ${String(slot.sealVersion)})`);
+  }
+
+  const produced: SubmissionProducedInput[] = [
+    { artifact: slot.memberPath, version: 1, value },
+  ];
+  if (done !== false) {
+    produced.push({ artifact: slot.sealPath, version: slot.sealVersion, value: {} });
+  }
+  return produced;
+}
+
+/**
+ * Build and sign one dual-entry submission.v1 envelope for a Hub-reserved
+ * collection slot. Always fails closed by throwing (never returns undefined and
+ * never touches the legacy unsigned warning latch).
+ */
+export async function buildCollectionSubmitProof(opts: CollectionSubmitProofOptions): Promise<string> {
+  opts.signal?.throwIfAborted();
+  const owed = collectionOwe(opts.order, opts.path);
+  if (owed === undefined) {
+    throw new Error(`collection submit proof refused: '${opts.path}' is not an owed collection seal path`);
+  }
+  if (opts.slot.sealPath !== opts.path) {
+    throw new Error(
+      `collection submit proof refused: slot sealPath '${opts.slot.sealPath}' does not match path '${opts.path}'`,
+    );
+  }
+  const expectedVersion = outputVersionForSubmission(opts.order, opts.path);
+  if (expectedVersion === undefined || expectedVersion !== opts.slot.sealVersion) {
+    throw new Error(
+      `collection submit proof refused: order owed version (${String(expectedVersion)}) does not match reserved sealVersion (${String(opts.slot.sealVersion)})`,
+    );
+  }
+
+  let consumedFingerprint: NonNullable<OrderPacket['consumedFingerprint']>;
+  if (opts.order.consumedFingerprint !== undefined) {
+    consumedFingerprint = opts.order.consumedFingerprint;
+  } else if (opts.order.inputs.length > 0 || Object.keys(opts.order.consumes).length > 0) {
+    throw new Error(
+      `collection submit proof refused: order ${opts.order.workflow}/${opts.order.run} omitted its consumed fingerprint`,
+    );
+  } else {
+    consumedFingerprint = {};
+  }
+
+  const produced = collectionProduced(opts.slot, opts.value, opts.done);
+
+  let keys: SubmissionKeyManager;
+  try {
+    keys = opts.principalKeys ?? new PrincipalKeyManager({ env: opts.env ?? process.env });
+  } catch (error) {
+    throw new Error(`collection submit proof refused: machine signing is unavailable (${errorMessage(error)})`, { cause: error });
+  }
+  const ref = keys.resolveRef(opts.origin, 'machine');
+  if (ref === null) {
+    throw new Error(`collection submit proof refused: no machine signing key for ${opts.origin}`);
+  }
+  const inspected = await keys.inspect(ref);
+  opts.signal?.throwIfAborted();
+  if (!inspected.exists || inspected.publicKey === undefined) {
+    throw new Error(`collection submit proof refused: machine signing key for ${opts.origin} is unavailable`);
+  }
+
+  const record = buildSubmissionRecord({
+    run: opts.order.run,
+    workflow: opts.order.workflow,
+    defDigest: opts.order.defDigest,
+    step: opts.order.step,
+    key: opts.order.key,
+    ...(opts.order.index !== undefined ? { index: opts.order.index } : {}),
+    produced,
+    consumedFingerprint,
+    producerKeyId: inspected.publicKey.keyid,
+    timestamp: opts.now(),
+  });
+
+  return keys.withSigningKey(ref, async (keyPath) => {
+    opts.signal?.throwIfAborted();
+    const signer = createSshSigner({
+      namespace: DSSE_SSH_NAMESPACE,
+      signKeyPath: keyPath,
+      ...(opts.sshProcess !== undefined ? { process: opts.sshProcess } : {}),
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    });
+    return signSubmission(record, signer);
+  }, opts.signal);
 }
 
 let warnedUnsigned = false;

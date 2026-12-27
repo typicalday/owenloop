@@ -3441,3 +3441,94 @@ test('U1-currentness: malformed plans and changed verified DefRefs cannot mutate
   assert.deepEqual(dispatchState(store, workflow), tampered);
   store.close();
 });
+
+test('Engine.emit: explicit index writes exact slots and sequential omitted items skip occupied/explicit indices', () => {
+  const { engine, store } = makeEngine([research]);
+  const wf = engine.createInstance('research', { provide: { question: { q: 'slots' } } });
+  const gather = fire(engine, wf, 'gather', 100);
+
+  const first = engine.emit(wf, gather.run, [
+    { value: { id: 'zero' }, index: 0 },
+    { value: { id: 'five' }, index: 5 },
+    { value: { id: 'two' }, index: 2 },
+  ]);
+  assert.equal(first.outcome, 'emitted');
+  assert.deepEqual(first.created, ['gather.source[0]', 'gather.source[5]', 'gather.source[2]']);
+  assert.deepEqual(store.getArtifact(wf, 'gather.source[0]')?.value, { id: 'zero' });
+  assert.deepEqual(store.getArtifact(wf, 'gather.source[2]')?.value, { id: 'two' });
+  assert.deepEqual(store.getArtifact(wf, 'gather.source[5]')?.value, { id: 'five' });
+
+  const mixed = engine.emit(wf, gather.run, [
+    { value: { id: 'auto-1' } },
+    { value: { id: 'explicit-6' }, index: 6 },
+    { value: { id: 'auto-2' } },
+  ]);
+  assert.equal(mixed.outcome, 'emitted');
+  assert.deepEqual(mixed.created, ['gather.source[7]', 'gather.source[6]', 'gather.source[8]']);
+  assert.deepEqual(store.getArtifact(wf, 'gather.source[6]')?.value, { id: 'explicit-6' });
+  assert.deepEqual(store.getArtifact(wf, 'gather.source[7]')?.value, { id: 'auto-1' });
+  assert.deepEqual(store.getArtifact(wf, 'gather.source[8]')?.value, { id: 'auto-2' });
+  store.close();
+});
+
+test('Engine.emit: rejects invalid, duplicate, occupied, retracted, and suffixed explicit indices with zero mutations', () => {
+  const { engine, store } = makeEngine([research]);
+  const wf = engine.createInstance('research', { provide: { question: { q: 'bad-slots' } } });
+  const gather = fire(engine, wf, 'gather', 100);
+
+  assert.equal(engine.emit(wf, gather.run, [{ value: { id: 'a' }, index: 0 }]).outcome, 'emitted');
+  assert.equal(engine.emit(wf, gather.run, [{ value: { id: 'b' }, index: 1 }]).outcome, 'emitted');
+  engine.retract(wf, 'gather.source[1]', 'formatcheck', 'retracted slot');
+
+  // Insert an orphaned suffixed map child at index 4 to verify <stem>[i]* detection.
+  store.putArtifact({
+    workflow: wf,
+    path: 'gather.source[4].formatcheck',
+    producer: 'formatcheck',
+    acceptance: 'green',
+    version: 1,
+    value: { ok: true },
+    fingerprint: {},
+    reasons: [],
+    judgmentRejects: 0,
+    schemaRejects: 0,
+  });
+
+  const beforePaths = () => store.listArtifacts(wf).map((a) => `${a.path}@${a.version}:${a.acceptance}`).sort();
+  const baseline = beforePaths();
+
+  const badIndices = [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1];
+  for (const bad of badIndices) {
+    assert.throws(
+      () => engine.emit(wf, gather.run, [{ value: { id: 'ok' }, index: 10 }, { value: { id: 'bad' }, index: bad }]),
+      /non-negative safe integer/,
+    );
+    assert.deepEqual(beforePaths(), baseline);
+  }
+
+  // In-call duplicate explicit index rolls back the entire call.
+  assert.throws(
+    () => engine.emit(wf, gather.run, [{ value: { id: 'ok' }, index: 10 }, { value: { id: 'dup' }, index: 10 }]),
+    /duplicates explicit index 10/,
+  );
+  assert.deepEqual(beforePaths(), baseline);
+
+  // Already-used bare member, retracted member, and suffixed child all throw with zero mutations.
+  for (const usedIdx of [0, 1, 4]) {
+    assert.throws(
+      () => engine.emit(wf, gather.run, [{ value: { id: 'fresh' }, index: 11 }, { value: { id: 'collision' }, index: usedIdx }]),
+      new RegExp(`index ${usedIdx} is already used`),
+    );
+    assert.deepEqual(beforePaths(), baseline);
+  }
+
+  // Omitted-index emit also skips the suffixed slot at 4 when nextIndex lands on it.
+  const nextAuto = engine.emit(wf, gather.run, [
+    { value: { id: 'two' } },
+    { value: { id: 'three' } },
+    { value: { id: 'skips-four' } },
+  ]);
+  assert.equal(nextAuto.outcome, 'emitted');
+  assert.deepEqual(nextAuto.created, ['gather.source[2]', 'gather.source[3]', 'gather.source[5]']);
+  store.close();
+});

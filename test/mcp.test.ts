@@ -2135,3 +2135,231 @@ test('mcp: all 13 host tools use HUMAN slot without leaking bearer tokens, retur
     }
   }
 });
+
+test('mcp: collection submit validates member schema pre-reserve, reserves-signs-submits with 429 retry replay, and fails closed on missing key or 404', async () => {
+  const collectionOrderJson = {
+    text: '',
+    workflow: 'wf1',
+    run: 'run1',
+    order: {
+      run: 'run1',
+      workflow: 'wf1',
+      step: 'gather',
+      key: '',
+      defDigest: 'def-digest',
+      inputs: ['seed'],
+      outputs: ['items.sealed'],
+      consumes: { seed: { q: 'hi' } },
+      consumedFingerprint: { seed: 1 },
+      owes: [
+        {
+          path: 'items.sealed',
+          version: 2,
+          judgmentRejects: 0,
+          schemaRejects: 0,
+          reasons: [],
+          schemaAppliesTo: 'member',
+          schema: {
+            type: 'object',
+            required: ['title'],
+            properties: { title: { type: 'string' } },
+          },
+        },
+      ],
+    },
+    lease: { claimed: true },
+  };
+
+  // 1. Pre-reserve schema refusal (0 reserve calls), done:false + done:true with 429 retry replay
+  {
+    const reserveBodies: Array<Record<string, unknown>> = [];
+    const submitBodies: Array<Record<string, unknown>> = [];
+    let legacySubmits = 0;
+    let nextIdx = 0;
+    const slotByKey = new Map<string, number>();
+    let submit429Sent = false;
+    const routes: Record<string, RouteHandler> = {
+      'POST /api/stage_enrollment': () => ({ status: 404, json: {} }),
+      'POST /api/get_order': () => ({ status: 200, json: collectionOrderJson }),
+      'POST /api/collection/reserve-v1': (req) => {
+        const body = JSON.parse(req.body ?? '{}') as Record<string, unknown>;
+        reserveBodies.push(body);
+        const key = String(body['idempotencyKey']);
+        const existing = slotByKey.get(key);
+        const index = existing ?? nextIdx++;
+        slotByKey.set(key, index);
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            text: 'reserved',
+            index,
+            memberPath: `items[${index}]`,
+            sealPath: 'items.sealed',
+            sealVersion: 2,
+            replayed: existing !== undefined,
+          },
+        };
+      },
+      'POST /api/submit/collection-v1': (req) => {
+        const body = JSON.parse(req.body ?? '{}') as Record<string, unknown>;
+        submitBodies.push(body);
+        if (!submit429Sent) {
+          submit429Sent = true;
+          return { status: 429, json: { error: 'rate_limited', message: 'slow down' }, headers: { 'retry-after': '0' } };
+        }
+        return {
+          status: 200,
+          json: {
+            text: 'ok',
+            outcome: 'green',
+            closed: body['done'] !== false,
+            conditionApplied: 'collection-reserve-v1',
+            emittedPath: `items[${String(body['index'])}]`,
+            ...(body['done'] !== false ? { sealedPath: 'items.sealed' } : {}),
+            replayed: false,
+          },
+        };
+      },
+      'POST /api/submit': () => {
+        legacySubmits += 1;
+        return { status: 200, json: { text: 'legacy', outcome: 'green' } };
+      },
+    };
+    const { fetch } = routedFetch(routes);
+    const t = makeIo({ fetch, env: { OWENLOOP_MCP_ENROLLMENT: '0' } });
+    seedHuman(t);
+    const mcpIo = t.io as unknown as {
+      principalKeys?: Pick<PrincipalKeyManager, 'inspect' | 'resolveRef' | 'withSigningKey'>;
+      sshProcess?: SshProcessAdapter;
+      sleep?: (ms: number) => Promise<void>;
+    };
+    mcpIo.principalKeys = SIGNING_KEYS;
+    mcpIo.sshProcess = fakeSshProcess();
+    mcpIo.sleep = async () => {};
+
+    const { frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [
+      INIT,
+      call(3, 'submit', { workflow: 'wf1', run: 'run1', path: 'items.sealed', value: { bad: true }, done: false }),
+      call(4, 'submit', { workflow: 'wf1', run: 'run1', path: 'items.sealed', value: { title: 'first' }, done: false }),
+      call(5, 'submit', { workflow: 'wf1', run: 'run1', path: 'items.sealed', value: { title: 'second' }, done: true }),
+    ]);
+
+    const badFrame = frames.find((f) => f.id === 3)!;
+    assert.equal(badFrame.result!.isError, true);
+    assert.match(badFrame.result!.content![0]!.text, /submit schema validation failed/);
+    assert.equal(reserveBodies.length, 2);
+    assert.equal(legacySubmits, 0);
+
+    // Call 4 retried once on HTTP 429 with identical idempotencyKey and signed proof bytes
+    assert.equal(submitBodies.length, 3);
+    const streamSubmits = submitBodies.filter((b) => b['done'] === false);
+    const closeSubmits = submitBodies.filter((b) => b['done'] === true);
+    assert.equal(streamSubmits.length, 2);
+    assert.equal(closeSubmits.length, 1);
+    assert.equal(streamSubmits[0]!['idempotencyKey'], streamSubmits[1]!['idempotencyKey']);
+    assert.equal(streamSubmits[0]!['proof'], streamSubmits[1]!['proof']);
+    assert.equal(streamSubmits[0]!['index'], streamSubmits[1]!['index']);
+    assert.notEqual(streamSubmits[0]!['index'], closeSubmits[0]!['index']);
+
+    const streamVerified = await dsseVerifySubmission(JSON.parse(String(streamSubmits[1]!['proof'])), {
+      async verify() {
+        return { keyid: PUBLIC_KEY.keyid, principal: 'machine', format: 'sshsig' as const };
+      },
+    });
+    const streamRecord = JSON.parse(streamVerified.payloadBytes.toString('utf8')) as {
+      produced: Array<{ artifact: string; version: number }>;
+    };
+    assert.deepEqual(streamRecord.produced.map((p) => [p.artifact, p.version]), [
+      [`items[${String(streamSubmits[0]!['index'])}]`, 1],
+    ]);
+
+    const closeVerified = await dsseVerifySubmission(JSON.parse(String(closeSubmits[0]!['proof'])), {
+      async verify() {
+        return { keyid: PUBLIC_KEY.keyid, principal: 'machine', format: 'sshsig' as const };
+      },
+    });
+    const closeRecord = JSON.parse(closeVerified.payloadBytes.toString('utf8')) as {
+      produced: Array<{ artifact: string; version: number }>;
+    };
+    assert.deepEqual(closeRecord.produced.map((p) => [p.artifact, p.version]), [
+      [`items[${String(closeSubmits[0]!['index'])}]`, 1],
+      ['items.sealed', 2],
+    ]);
+  }
+
+  // 2. Missing machine signing key fails closed (fetches get_order and refuses rather than falling back unsigned)
+  {
+    let legacySubmits = 0;
+    const routes: Record<string, RouteHandler> = {
+      'POST /api/stage_enrollment': () => ({ status: 404, json: {} }),
+      'POST /api/get_order': () => ({ status: 200, json: collectionOrderJson }),
+      'POST /api/collection/reserve-v1': () => ({
+        status: 200,
+        json: {
+          ok: true,
+          text: 'reserved',
+          index: 0,
+          memberPath: 'items[0]',
+          sealPath: 'items.sealed',
+          sealVersion: 2,
+          replayed: false,
+        },
+      }),
+      'POST /api/submit': () => {
+        legacySubmits += 1;
+        return { status: 200, json: { text: 'legacy', outcome: 'green' } };
+      },
+    };
+    const { fetch } = routedFetch(routes);
+    const t = makeIo({ fetch, env: { OWENLOOP_MCP_ENROLLMENT: '0' } });
+    seedHuman(t);
+    const mcpIo = t.io as unknown as {
+      principalKeys?: Pick<PrincipalKeyManager, 'inspect' | 'resolveRef' | 'withSigningKey'>;
+    };
+    mcpIo.principalKeys = {
+      resolveRef: () => null,
+      inspect: async () => ({ exists: false, source: undefined, backend: 'file', publicKey: undefined }),
+      withSigningKey: async () => { throw new Error('must not sign'); },
+    };
+
+    const { frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [
+      INIT,
+      call(3, 'submit', { workflow: 'wf1', run: 'run1', path: 'items.sealed', value: { title: 'first' } }),
+    ]);
+    assert.equal(frames[1]!.result!.isError, true);
+    assert.match(frames[1]!.result!.content![0]!.text, /no machine signing key/);
+    assert.equal(legacySubmits, 0);
+  }
+
+  // 3. HTTP 404 on /api/collection/reserve-v1 fails closed with zero /api/submit fallback
+  {
+    let legacySubmits = 0;
+    const routes: Record<string, RouteHandler> = {
+      'POST /api/stage_enrollment': () => ({ status: 404, json: {} }),
+      'POST /api/get_order': () => ({ status: 200, json: collectionOrderJson }),
+      'POST /api/collection/reserve-v1': () => ({ status: 404, json: { message: 'Not Found' } }),
+      'POST /api/submit': () => {
+        legacySubmits += 1;
+        return { status: 200, json: { text: 'legacy', outcome: 'green' } };
+      },
+    };
+    const { fetch } = routedFetch(routes);
+    const t = makeIo({ fetch, env: { OWENLOOP_MCP_ENROLLMENT: '0' } });
+    seedHuman(t);
+    const mcpIo = t.io as unknown as {
+      principalKeys?: Pick<PrincipalKeyManager, 'inspect' | 'resolveRef' | 'withSigningKey'>;
+      sshProcess?: SshProcessAdapter;
+    };
+    mcpIo.principalKeys = SIGNING_KEYS;
+    mcpIo.sshProcess = fakeSshProcess();
+
+    const { frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [
+      INIT,
+      call(3, 'submit', { workflow: 'wf1', run: 'run1', path: 'items.sealed', value: { title: 'first' } }),
+    ]);
+    assert.equal(frames[1]!.result!.isError, true);
+    assert.match(frames[1]!.result!.content![0]!.text, /HTTP 404/);
+    assert.equal(legacySubmits, 0);
+  }
+});

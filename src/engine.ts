@@ -3494,7 +3494,12 @@ export class Engine {
    * index. CAS'd against the producer's plain inputs; a moved input born-rejects
    * the seal instead of emitting.
    */
-  emit(workflow: string, run: string, items: Array<{ value: Record<string, unknown> }>, options: { stem?: string } = {}): EmitResult {
+  emit(
+    workflow: string,
+    run: string,
+    items: Array<{ value: Record<string, unknown>; index?: number }>,
+    options: { stem?: string } = {},
+  ): EmitResult {
     const def = this.defFor(workflow);
     let stem = '';
     const result = this.store.tx((): EmitResult => {
@@ -3556,11 +3561,47 @@ export class Engine {
         }
       }
 
+      const occupied = new Set<number>();
+      for (const a of arts.values()) {
+        const el = parseElement(a.path);
+        if (el && el.stem === stem) occupied.add(el.index);
+      }
+
+      const explicitIndices = new Set<number>();
+      for (let i = 0; i < items.length; i++) {
+        const idx = items[i]!.index;
+        if (idx === undefined) continue;
+        if (typeof idx !== 'number' || !Number.isSafeInteger(idx) || idx < 0) {
+          throw new Error(`emit item ${i} index must be a non-negative safe integer (got ${String(idx)})`);
+        }
+        if (occupied.has(idx)) {
+          throw new Error(`emit item ${i} index ${idx} is already used for collection '${stem}'`);
+        }
+        if (explicitIndices.has(idx)) {
+          throw new Error(`emit item ${i} duplicates explicit index ${idx} in the same emit call`);
+        }
+        explicitIndices.add(idx);
+      }
+
+      const used = new Set<number>([...occupied, ...explicitIndices]);
       let next = nextIndex(arts, stem);
+      const resolvedIndices: number[] = [];
+      for (const item of items) {
+        if (item.index !== undefined) {
+          resolvedIndices.push(item.index);
+        } else {
+          while (used.has(next)) next++;
+          resolvedIndices.push(next);
+          used.add(next);
+          next++;
+        }
+      }
+
       const fp = computeFingerprint(arts, req);
       const created: string[] = [];
-      for (const item of items) {
-        const p = elementPath(stem, next++);
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]!;
+        const p = elementPath(stem, resolvedIndices[i]!);
         this.store.putArtifact({
           workflow,
           path: p,
@@ -3572,7 +3613,7 @@ export class Engine {
           reasons: [],
           judgmentRejects: 0,
           schemaRejects: 0,
-	}, { action: 'produced', actor: r.step, reason: 'collection item emitted' });
+        }, { action: 'produced', actor: r.step, reason: 'collection item emitted' });
         created.push(p);
       }
       this.settle(workflow, def);

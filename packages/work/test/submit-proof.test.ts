@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { dsseVerifySubmission } from '../../../src/crypto/index.ts';
+import { dsseVerifySubmission, valueDigestHex } from '../../../src/crypto/index.ts';
 import { publicKeyDescriptor } from '../../../src/crypto/keys.ts';
 import { resetSshKeygenProbe } from '../../../src/crypto/ssh.ts';
 import type { SshProcessAdapter } from '../../../src/crypto/ssh.ts';
 import {
+  buildCollectionSubmitProof,
   buildSubmitProof,
+  collectionIdempotencyKey,
+  collectionOwe,
+  collectionProduced,
   resetSubmitProofWarningForTests,
+  type CollectionSlot,
   type SubmissionKeyManager,
 } from '../src/submit-proof.ts';
 import type { OrderPacket } from '../src/hub/types.ts';
@@ -305,4 +310,237 @@ test('buildSubmitProof treats missing HOME as an absent-key fallback', async () 
   assert.equal(proof, undefined);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0]!, /machine signing is unavailable/);
+});
+
+const COLLECTION_ORDER: OrderPacket = {
+  ...ORDER,
+  outputs: ['items.sealed'],
+  owes: [
+    {
+      path: 'items.sealed',
+      version: 2,
+      judgmentRejects: 0,
+      schemaRejects: 0,
+      reasons: [],
+      schemaAppliesTo: 'member',
+    },
+  ],
+};
+
+const COLLECTION_SLOT: CollectionSlot = {
+  index: 3,
+  memberPath: 'items[3]',
+  sealPath: 'items.sealed',
+  sealVersion: 2,
+};
+
+test('collectionOwe matches owed seal paths and ignores plain, judge, and bare .sealed paths', () => {
+  assert.equal(collectionOwe(COLLECTION_ORDER, 'items.sealed')?.path, 'items.sealed');
+  assert.equal(collectionOwe(COLLECTION_ORDER, 'other.sealed'), undefined);
+  assert.equal(collectionOwe(ORDER, 'result'), undefined);
+  assert.equal(collectionOwe({ ...COLLECTION_ORDER, judge: 'items.sealed' }, 'items.sealed'), undefined);
+  assert.equal(
+    collectionOwe({
+      ...COLLECTION_ORDER,
+      outputs: ['.sealed'],
+      owes: [{ path: '.sealed', version: 1, judgmentRejects: 0, schemaRejects: 0, reasons: [] }],
+    }, '.sealed'),
+    undefined,
+  );
+});
+
+test('collectionIdempotencyKey is canonical, prefixed with col1:, and separates done:false from done:true/omitted', () => {
+  const k1 = collectionIdempotencyKey({
+    workflow: 'wf-1',
+    run: 'run-1',
+    path: 'items.sealed',
+    value: { b: 2, a: 1 },
+    done: true,
+  });
+  const k2 = collectionIdempotencyKey({
+    workflow: 'wf-1',
+    run: 'run-1',
+    path: 'items.sealed',
+    value: { a: 1, b: 2 },
+  });
+  const k3 = collectionIdempotencyKey({
+    workflow: 'wf-1',
+    run: 'run-1',
+    path: 'items.sealed',
+    value: { a: 1, b: 2 },
+    done: false,
+  });
+  assert.match(k1, /^col1:[0-9a-f]{64}$/);
+  assert.equal(k1, k2);
+  assert.notEqual(k1, k3);
+});
+
+test('collectionProduced builds single-entry on done:false, dual-entry on done:true/omitted, and rejects invalid slots', () => {
+  const single = collectionProduced(COLLECTION_SLOT, { x: 1 }, false);
+  assert.deepEqual(single, [{ artifact: 'items[3]', version: 1, value: { x: 1 } }]);
+
+  const dualExplicit = collectionProduced(COLLECTION_SLOT, { x: 1 }, true);
+  assert.deepEqual(dualExplicit, [
+    { artifact: 'items[3]', version: 1, value: { x: 1 } },
+    { artifact: 'items.sealed', version: 2, value: {} },
+  ]);
+
+  const dualDefault = collectionProduced(COLLECTION_SLOT, { x: 1 });
+  assert.deepEqual(dualDefault, dualExplicit);
+
+  assert.throws(() => collectionProduced({ ...COLLECTION_SLOT, index: -1 }, { x: 1 }), /non-negative safe integer/);
+  assert.throws(() => collectionProduced({ ...COLLECTION_SLOT, index: 1.5 }, { x: 1 }), /non-negative safe integer/);
+  assert.throws(() => collectionProduced({ ...COLLECTION_SLOT, sealPath: 'items' }, { x: 1 }), /valid collection seal path/);
+  assert.throws(() => collectionProduced({ ...COLLECTION_SLOT, sealPath: '.sealed' }, { x: 1 }), /valid collection seal path/);
+  assert.throws(() => collectionProduced({ ...COLLECTION_SLOT, memberPath: 'items[4]' }, { x: 1 }), /does not match expected/);
+  assert.throws(() => collectionProduced({ ...COLLECTION_SLOT, sealVersion: 0 }, { x: 1 }), /positive safe integer/);
+});
+
+test('buildCollectionSubmitProof signs single-entry (done:false) and dual-entry (done:true/omitted) DSSE envelopes', async () => {
+  const memberValue = { z: 2, a: 'hello' };
+  const streamingProof = await buildCollectionSubmitProof({
+    origin: ORIGIN,
+    order: COLLECTION_ORDER,
+    path: 'items.sealed',
+    value: memberValue,
+    done: false,
+    slot: COLLECTION_SLOT,
+    now: () => 5555,
+    principalKeys: keysFor(),
+    sshProcess: fakeSshProcess([]),
+  });
+  const verifiedStreaming = await dsseVerifySubmission(JSON.parse(streamingProof), {
+    async verify(_bytes, signature) {
+      return signature.toString('utf8') === ARMOR
+        ? { keyid: PUBLIC_KEY.keyid, principal: 'machine', format: 'sshsig' as const }
+        : null;
+    },
+  });
+  const streamingRecord = JSON.parse(verifiedStreaming.payloadBytes.toString('utf8')) as {
+    produced: Array<{ artifact: string; version: number; valueDigest: string }>;
+  };
+  assert.deepEqual(streamingRecord.produced, [
+    { artifact: 'items[3]', version: 1, valueDigest: valueDigestHex(memberValue) },
+  ]);
+
+  const closingProof = await buildCollectionSubmitProof({
+    origin: ORIGIN,
+    order: COLLECTION_ORDER,
+    path: 'items.sealed',
+    value: memberValue,
+    slot: COLLECTION_SLOT,
+    now: () => 5556,
+    principalKeys: keysFor(),
+    sshProcess: fakeSshProcess([]),
+  });
+  const verifiedClosing = await dsseVerifySubmission(JSON.parse(closingProof), {
+    async verify() {
+      return { keyid: PUBLIC_KEY.keyid, principal: 'machine', format: 'sshsig' as const };
+    },
+  });
+  const closingRecord = JSON.parse(verifiedClosing.payloadBytes.toString('utf8')) as {
+    produced: Array<{ artifact: string; version: number; valueDigest: string }>;
+  };
+  assert.deepEqual(closingRecord.produced, [
+    { artifact: 'items[3]', version: 1, valueDigest: valueDigestHex(memberValue) },
+    { artifact: 'items.sealed', version: 2, valueDigest: valueDigestHex({}) },
+  ]);
+});
+
+test('buildCollectionSubmitProof fails closed on all invariant violations without touching warnedUnsigned', async () => {
+  const missingKeyMgr: SubmissionKeyManager = {
+    resolveRef: () => null,
+    inspect: async () => {
+      throw new Error('inspect must not run');
+    },
+    withSigningKey: async () => {
+      throw new Error('withSigningKey must not run');
+    },
+  };
+
+  await assert.rejects(
+    buildCollectionSubmitProof({
+      origin: ORIGIN,
+      order: COLLECTION_ORDER,
+      path: 'items.sealed',
+      value: { a: 1 },
+      slot: COLLECTION_SLOT,
+      now: () => 1,
+      principalKeys: missingKeyMgr,
+    }),
+    /no machine signing key/,
+  );
+
+  await assert.rejects(
+    buildCollectionSubmitProof({
+      origin: ORIGIN,
+      order: { ...COLLECTION_ORDER, consumedFingerprint: undefined },
+      path: 'items.sealed',
+      value: { a: 1 },
+      slot: COLLECTION_SLOT,
+      now: () => 1,
+      principalKeys: keysFor(),
+      sshProcess: fakeSshProcess([]),
+    }),
+    /omitted its consumed fingerprint/,
+  );
+
+  await assert.rejects(
+    buildCollectionSubmitProof({
+      origin: ORIGIN,
+      order: COLLECTION_ORDER,
+      path: 'items.sealed',
+      value: { a: 1 },
+      slot: { ...COLLECTION_SLOT, sealVersion: 9 },
+      now: () => 1,
+      principalKeys: keysFor(),
+      sshProcess: fakeSshProcess([]),
+    }),
+    /does not match reserved sealVersion/,
+  );
+
+  await assert.rejects(
+    buildCollectionSubmitProof({
+      origin: ORIGIN,
+      order: COLLECTION_ORDER,
+      path: 'items.sealed',
+      value: { a: 1 },
+      slot: { ...COLLECTION_SLOT, sealPath: 'other.sealed', memberPath: 'other[3]' },
+      now: () => 1,
+      principalKeys: keysFor(),
+      sshProcess: fakeSshProcess([]),
+    }),
+    /slot sealPath/,
+  );
+
+  await assert.rejects(
+    buildCollectionSubmitProof({
+      origin: ORIGIN,
+      order: COLLECTION_ORDER,
+      path: 'items.sealed',
+      value: { a: 1 },
+      slot: { ...COLLECTION_SLOT, memberPath: 'items[4]' },
+      now: () => 1,
+      principalKeys: keysFor(),
+      sshProcess: fakeSshProcess([]),
+    }),
+    /memberPath/,
+  );
+
+  // Confirm warnedUnsigned latch was not touched by any collection refusal.
+  const warnings: string[] = [];
+  assert.equal(
+    await buildSubmitProof({
+      origin: ORIGIN,
+      order: ORDER,
+      path: 'result',
+      value: { ok: true },
+      version: 5,
+      now: () => 1,
+      warn: (line) => warnings.push(line),
+      principalKeys: missingKeyMgr,
+    }),
+    undefined,
+  );
+  assert.equal(warnings.length, 1);
 });
