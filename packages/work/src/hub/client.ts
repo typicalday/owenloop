@@ -32,6 +32,10 @@ import type {
   AnswerApprovalResponse,
   AskRequest,
   AskResponse,
+  CollectionReserveRequest,
+  CollectionReserveResponse,
+  CollectionSubmitRequest,
+  CollectionSubmitResponse,
   ConditionalSubmitRequest,
   ConditionalSubmitResponse,
   DesiredShiftsResponse,
@@ -108,6 +112,10 @@ export interface HubClient {
   submit(req: SubmitRequest): Promise<SubmitResponse>;
   /** Versioned route only; callers must never fall back to legacy submit. */
   submitConditional?(req: ConditionalSubmitRequest): Promise<ConditionalSubmitResponse>;
+  /** Reserve a collection element slot before signing a dual-entry submission.v1 proof. */
+  reserveCollection?(req: CollectionReserveRequest, signal?: AbortSignal): Promise<CollectionReserveResponse>;
+  /** Submit a collection element (and optional seal) bound to a reserved slot. */
+  submitCollection?(req: CollectionSubmitRequest, signal?: AbortSignal): Promise<CollectionSubmitResponse>;
   reject(req: RejectRequest): Promise<RejectResponse>;
   /**
    * ESCALATION: the worker stops and asks a human about an artifact it OWES.
@@ -327,6 +335,8 @@ export function createHubClient(opts: HubClientOptions): HubClient {
     release: (req) => post<ReleaseResponse>('release', req),
     submit: (req) => post<SubmitResponse>('submit', req),
     submitConditional: (req) => post<ConditionalSubmitResponse>('submit/conditional-v1', req),
+    reserveCollection: (req, signal) => post<CollectionReserveResponse>('collection/reserve-v1', req, signal),
+    submitCollection: (req, signal) => post<CollectionSubmitResponse>('submit/collection-v1', req, signal),
     reject: (req) => post<RejectResponse>('reject', req),
     ask: (req) => post<AskResponse>('ask', req),
     retryArtifact: (req) => post<RetryArtifactResponse>('retry_artifact', req),

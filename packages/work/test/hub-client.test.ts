@@ -863,3 +863,101 @@ test('hub client: listHosts, upsertHostShift, and setHostShiftState wire shapes 
     return true;
   });
 });
+
+test('hub client: reserveCollection and submitCollection routes, payloads, responses, and HTTP 404 HubError', async () => {
+  const captured: Captured[] = [];
+  const reserveClient = client(fakeFetch(captured, {
+    body: {
+      ok: true,
+      text: 'reserved items[0]',
+      index: 0,
+      memberPath: 'items[0]',
+      sealPath: 'items.sealed',
+      sealVersion: 2,
+      replayed: false,
+    },
+  }));
+  const reserved = await reserveClient.reserveCollection!({
+    workflow: 'wf-1',
+    run: 'run-1',
+    path: 'items.sealed',
+    idempotencyKey: 'col1:abc',
+  });
+  assert.equal(reserved.ok, true);
+  assert.equal(reserved.index, 0);
+  assert.equal(reserved.memberPath, 'items[0]');
+  assert.equal(reserved.sealPath, 'items.sealed');
+  assert.equal(reserved.sealVersion, 2);
+  assert.equal(reserved.replayed, false);
+  assert.equal(captured[0]!.method, 'POST');
+  assert.equal(captured[0]!.url, 'https://hub.example/api/collection/reserve-v1');
+  assert.deepEqual(captured[0]!.body, {
+    workflow: 'wf-1',
+    run: 'run-1',
+    path: 'items.sealed',
+    idempotencyKey: 'col1:abc',
+  });
+
+  const submitClient = client(fakeFetch(captured, {
+    body: {
+      text: 'submitted items[0] and sealed items.sealed',
+      outcome: 'green',
+      closed: true,
+      conditionApplied: 'collection-reserve-v1',
+      emittedPath: 'items[0]',
+      sealedPath: 'items.sealed',
+      replayed: false,
+    },
+  }));
+  const submitted = await submitClient.submitCollection!({
+    workflow: 'wf-1',
+    run: 'run-1',
+    path: 'items.sealed',
+    value: { n: 1 },
+    done: true,
+    proof: '{"payloadType":"application/vnd.owenloop.submission.v1+json"}',
+    expectedVersion: 2,
+    index: 0,
+    idempotencyKey: 'col1:abc',
+  });
+  assert.equal(submitted.conditionApplied, 'collection-reserve-v1');
+  assert.equal(submitted.emittedPath, 'items[0]');
+  assert.equal(submitted.sealedPath, 'items.sealed');
+  assert.equal(submitted.closed, true);
+  assert.equal(captured[1]!.method, 'POST');
+  assert.equal(captured[1]!.url, 'https://hub.example/api/submit/collection-v1');
+  assert.deepEqual(captured[1]!.body, {
+    workflow: 'wf-1',
+    run: 'run-1',
+    path: 'items.sealed',
+    value: { n: 1 },
+    done: true,
+    proof: '{"payloadType":"application/vnd.owenloop.submission.v1+json"}',
+    expectedVersion: 2,
+    index: 0,
+    idempotencyKey: 'col1:abc',
+  });
+
+  const olderHub = client(fakeFetch(captured, { status: 404, body: { message: 'Not Found' } }));
+  await assert.rejects(
+    olderHub.reserveCollection!({
+      workflow: 'wf-1',
+      run: 'run-1',
+      path: 'items.sealed',
+      idempotencyKey: 'col1:abc',
+    }),
+    (err: unknown) => err instanceof HubError && err.status === 404,
+  );
+  await assert.rejects(
+    olderHub.submitCollection!({
+      workflow: 'wf-1',
+      run: 'run-1',
+      path: 'items.sealed',
+      value: { n: 1 },
+      expectedVersion: 2,
+      index: 0,
+      idempotencyKey: 'col1:abc',
+    }),
+    (err: unknown) => err instanceof HubError && err.status === 404,
+  );
+});

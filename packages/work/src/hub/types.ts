@@ -537,6 +537,36 @@ export interface ConditionalSubmitResponse extends SubmitResponse {
   repaired?: boolean;
 }
 
+export interface CollectionReserveRequest {
+  workflow: string;
+  run: string;
+  path: string;
+  idempotencyKey: string;
+  holder?: ContactHolder;
+}
+
+export interface CollectionReserveResponse extends HubResponse {
+  ok: true;
+  index: number;
+  memberPath: string;
+  sealPath: string;
+  sealVersion: number;
+  replayed: boolean;
+}
+
+export interface CollectionSubmitRequest extends SubmitRequest {
+  expectedVersion: number;
+  index: number;
+  idempotencyKey: string;
+}
+
+export interface CollectionSubmitResponse extends SubmitResponse {
+  conditionApplied: 'collection-reserve-v1';
+  emittedPath?: string;
+  sealedPath?: string;
+  replayed?: boolean;
+}
+
 // ---- file artifacts ---------------------------------------------------------
 
 /**
