@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.88](https://github.com/typicalday/owenloop/compare/v0.5.87...v0.5.88) (2026-12-27)
+
+
+### Features
+
+* **collection:** implement fail-closed reserve-before-sign dual-entry collection producer proofs ([#511](https://github.com/typicalday/owenloop/issues/511)) ([d43fa61](https://github.com/typicalday/owenloop/commit/d43fa61f7f4bb12d050031730b21fcc473c21bb4))
+* **operations:** align Q2b ops-evidence/v1 adapter and tests with Hub schema ([#509](https://github.com/typicalday/owenloop/issues/509)) ([ea50fd0](https://github.com/typicalday/owenloop/commit/ea50fd0d8db4721629c233de9fb2c6674dd68219))
+
 ## [0.5.87](https://github.com/typicalday/owenloop/compare/v0.5.86...v0.5.87) (2026-12-27)
 
 
