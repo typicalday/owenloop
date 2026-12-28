@@ -10,10 +10,10 @@
  */
 
 import {
+  PAYLOAD_TYPE_ATTESTATION,
   PAYLOAD_TYPE_ENROLLMENT_GRANT,
   PAYLOAD_TYPE_ORIGIN,
   PAYLOAD_TYPE_POLICY_FLOOR,
-  PAYLOAD_TYPE_PR_APPROVAL,
   PAYLOAD_TYPE_PUBLICATION,
   PAYLOAD_TYPE_REVOCATION,
   PAYLOAD_TYPE_SUBMISSION,
@@ -404,34 +404,34 @@ export const ORDER_REASON_FIELDS = {
   requested: 'optional',
 } as const satisfies FieldManifest<Order['owes'][number]['reasons'][number]>;
 
-/** A human-signed pull-request approval bound to an exact commit tree and protected paths. */
-export interface PrApprovalRecord {
-  repository: string;
-  pullRequest: number;
-  baseSha: string;
-  headSha: string;
-  treeSha: string;
-  protectedPaths: string[];
-  reasons: string[];
-  approvedBy: string;
-  attesterKeyId: string;
-  approvedAt: number;
+/** Canonical JSON value allowed inside an open attestation `subject`. */
+export type CanonicalJsonPrimitive = null | boolean | number | string;
+export type CanonicalJsonValue =
+  | CanonicalJsonPrimitive
+  | CanonicalJsonValue[]
+  | { [key: string]: CanonicalJsonValue };
+export type CanonicalJsonObject = Record<string, CanonicalJsonValue>;
+
+/** A domain-agnostic human-signed attestation record carried inside a DSSEv1 envelope. */
+export interface AttestationRecord {
+  kind: string;
+  subject: CanonicalJsonObject;
   workflowId?: string;
+  gate?: string;
+  attester: string;
+  attesterKeyId: string;
+  attestedAt: number;
 }
 
-export const PR_APPROVAL_FIELDS = {
-  repository: 'required',
-  pullRequest: 'required',
-  baseSha: 'required',
-  headSha: 'required',
-  treeSha: 'required',
-  protectedPaths: 'required',
-  reasons: 'required',
-  approvedBy: 'required',
-  attesterKeyId: 'required',
-  approvedAt: 'required',
+export const ATTESTATION_FIELDS = {
+  kind: 'required',
+  subject: 'required',
   workflowId: 'optional',
-} as const satisfies FieldManifest<PrApprovalRecord>;
+  gate: 'optional',
+  attester: 'required',
+  attesterKeyId: 'required',
+  attestedAt: 'required',
+} as const satisfies FieldManifest<AttestationRecord>;
 
 /** Bind every record definition in this package to a frozen DSSE media type. */
 export const RECORD_PAYLOAD_TYPES = {
@@ -441,8 +441,8 @@ export const RECORD_PAYLOAD_TYPES = {
   policyFloor: PAYLOAD_TYPE_POLICY_FLOOR,
   origin: PAYLOAD_TYPE_ORIGIN,
   publication: PAYLOAD_TYPE_PUBLICATION,
-  prApproval: PAYLOAD_TYPE_PR_APPROVAL,
+  attestation: PAYLOAD_TYPE_ATTESTATION,
 } as const satisfies Record<
-  'enrollmentGrant' | 'revocation' | 'submission' | 'policyFloor' | 'origin' | 'publication' | 'prApproval',
+  'enrollmentGrant' | 'revocation' | 'submission' | 'policyFloor' | 'origin' | 'publication' | 'attestation',
   DsseRecordPayloadType
 >;

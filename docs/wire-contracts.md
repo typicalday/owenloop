@@ -50,7 +50,7 @@ The seven bound records defined here use the existing media types:
 | Policy floor | `application/vnd.owenloop.policy-floor.v1+json` |
 | Origin | `application/vnd.owenloop.origin.v1+json` |
 | Publication | `application/vnd.owenloop.publication.v1+json` |
-| PR approval | `application/vnd.owenloop.pr-approval.v1+json` |
+| Attestation | `application/vnd.owenloop.attestation.v1+json` |
 
 Origin is a bound record class, not a label. Its source fields are signed
 content in a separate DSSE envelope, and the hub or another relay cannot write,
@@ -203,35 +203,39 @@ example through `owenloop publish --source '<json>'`), and the signer signs the
 resulting origin record. A remote coordinator stores or relays the signed record
 but never authors, stamps, or completes the origin.
 
-## PR approval record
+## Attestation record
 
-Payload type: `application/vnd.owenloop.pr-approval.v1+json`.
+Payload type: `application/vnd.owenloop.attestation.v1+json`.
 
-A PR approval record is a human-signed approval bound to an exact pull-request
-commit tree and set of protected paths. It carries no in-body `version` field;
-the v1 version is PAE-bound through `payloadType`. The record is serialized with
-`canonicalValueBytes` before DSSEv1 signing under the `owenloop-dsse-v1`
-namespace.
+An attestation record is a domain-agnostic human-signed statement wrapping an
+open domain-defined canonical JSON `subject` inside a closed outer metadata
+envelope (`$id: "urn:owenloop:schema:attestation:v1"`). It carries no in-body
+`version` field; the v1 version is PAE-bound through `payloadType`. The exact
+signed payload bytes are `canonicalValueBytes(record)` (recursively sorted keys,
+compact UTF-8 JSON, at most 256 KiB / 262,144 bytes) signed under the
+`owenloop-dsse-v1` DSSE SSHSIG namespace.
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `repository` | yes | Strict `owner/repo` repository slug (`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`; neither segment may be `.` or `..`). |
-| `pullRequest` | yes | Positive integer pull request number (`>= 1`). |
-| `baseSha` | yes | Lowercase 40-hex (SHA-1) or 64-hex (SHA-256) Git base commit SHA. |
-| `headSha` | yes | Lowercase 40-hex or 64-hex Git head commit SHA. |
-| `treeSha` | yes | Lowercase 40-hex or 64-hex Git tree SHA. |
-| `protectedPaths` | yes | Unique, UTF-16 code-unit sorted relative POSIX paths (may be `[]`); no leading/trailing `/`, `\`, `//`, `.` or `..` segments, or control characters. |
-| `reasons` | yes | Non-empty array of non-blank human approval reasons. |
-| `approvedBy` | yes | Non-blank human principal identifier. |
-| `attesterKeyId` | yes | Signer public-key fingerprint in `SHA256:<unpadded-base64>` form; verified against the authenticated DSSE signer after signature verification. |
-| `approvedAt` | yes | Unix epoch milliseconds (`integer >= 0`) at signing time. |
-| `workflowId` | no | Optional workflow instance identifier (`^wf_[0-9a-f]{24}$`). |
+| `kind` | yes | Domain-namespaced attestation type (e.g. `acme.deploy-approval.v1`). Matches `^[a-z0-9][a-z0-9._-]{1,127}$` and must not start with the reserved `owenloop.` prefix. |
+| `subject` | yes | Arbitrary domain-defined canonical JSON plain object (`Record<string, CanonicalJsonValue>`). Rejects `__proto__`, `constructor`, and `prototype` own keys at every depth, non-finite numbers, and non-JSON values. |
+| `workflowId` | no | Optional workflow instance binding (`^wf_[0-9a-f]{24}$`). |
+| `gate` | no | Optional workflow input/gate binding (non-blank string, max 128 characters, no ASCII control characters). |
+| `attester` | yes | Signing human principal identity (non-blank string, max 256 characters, no ASCII control characters). |
+| `attesterKeyId` | yes | Signer public-key fingerprint in `SHA256:<unpadded-base64>` form (`^SHA256:[A-Za-z0-9+/]{43}$`); verified against the authenticated DSSE signer after signature verification. |
+| `attestedAt` | yes | Unix epoch milliseconds (`safe integer >= 0`) at signing time. |
 
-The v1 PR approval object is closed (`additionalProperties: false`). Verification
-always checks the DSSEv1 cryptographic signature against explicit allowed signer
-keys before parsing or validating the payload JSON, then enforces
-`attesterKeyId === verified.keyid`, canonical sorted unique `protectedPaths`,
-and any expected PR subject fields.
+Digests:
+
+- `payloadDigest`: lowercase 64-hex SHA-256 of `canonicalValueBytes(record)`.
+- `subjectDigest`: lowercase 64-hex SHA-256 of `canonicalValueBytes(record.subject)`.
+
+The outer v1 attestation object is closed (`additionalProperties: false`), while
+`subject` is explicitly open for domain schemas. Verification always checks the
+DSSEv1 cryptographic signature against explicit allowed signer keys before
+parsing or validating payload JSON, enforces the 256 KiB payload size cap before
+`JSON.parse`, enforces exact canonical payload bytes and
+`attesterKeyId === verified.keyid`, and checks any caller-supplied expectations.
 
 ## Enrollment grant
 

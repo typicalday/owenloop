@@ -19,28 +19,28 @@ import {
   DSSE_RECORD_PAYLOAD_TYPES,
   DsseEnvelopeError,
   isDsseRecordPayloadType,
+  PAYLOAD_TYPE_ATTESTATION,
   PAYLOAD_TYPE_ENROLLMENT_GRANT,
   PAYLOAD_TYPE_ORIGIN,
   PAYLOAD_TYPE_POLICY_FLOOR,
-  PAYLOAD_TYPE_PR_APPROVAL,
   PAYLOAD_TYPE_PUBLICATION,
   PAYLOAD_TYPE_REVOCATION,
   PAYLOAD_TYPE_SUBMISSION,
   decodeBase64Strict,
+  dsseSignAttestation,
   dsseSignEnrollmentGrant,
   dsseSignEnvelope,
   dsseSignOrigin,
   dsseSignPolicyFloor,
-  dsseSignPrApproval,
   dsseSignPublication,
   dsseSignRecord,
   dsseSignRevocation,
   dsseSignSubmission,
+  dsseVerifyAttestation,
   dsseVerifyEnrollmentGrant,
   dsseVerifyEnvelope,
   dsseVerifyOrigin,
   dsseVerifyPolicyFloor,
-  dsseVerifyPrApproval,
   dsseVerifyPublication,
   dsseVerifyRecord,
   dsseVerifyRevocation,
@@ -93,7 +93,7 @@ test('payload type constants are the seven signed record classes, versioned', ()
   assert.equal(PAYLOAD_TYPE_POLICY_FLOOR, 'application/vnd.owenloop.policy-floor.v1+json');
   assert.equal(PAYLOAD_TYPE_ORIGIN, 'application/vnd.owenloop.origin.v1+json');
   assert.equal(PAYLOAD_TYPE_PUBLICATION, 'application/vnd.owenloop.publication.v1+json');
-  assert.equal(PAYLOAD_TYPE_PR_APPROVAL, 'application/vnd.owenloop.pr-approval.v1+json');
+  assert.equal(PAYLOAD_TYPE_ATTESTATION, 'application/vnd.owenloop.attestation.v1+json');
   assert.equal(DSSE_VERSION, 'DSSEv1');
   assert.equal(DSSE_SSH_NAMESPACE, 'owenloop-dsse-v1');
   assert.deepEqual(DSSE_RECORD_PAYLOAD_TYPES, [
@@ -103,11 +103,11 @@ test('payload type constants are the seven signed record classes, versioned', ()
     PAYLOAD_TYPE_POLICY_FLOOR,
     PAYLOAD_TYPE_ORIGIN,
     PAYLOAD_TYPE_PUBLICATION,
-    PAYLOAD_TYPE_PR_APPROVAL,
+    PAYLOAD_TYPE_ATTESTATION,
   ]);
   assert.equal(Object.isFrozen(DSSE_RECORD_PAYLOAD_TYPES), true);
   assert.equal(isDsseRecordPayloadType(PAYLOAD_TYPE_ORIGIN), true);
-  assert.equal(isDsseRecordPayloadType(PAYLOAD_TYPE_PR_APPROVAL), true);
+  assert.equal(isDsseRecordPayloadType(PAYLOAD_TYPE_ATTESTATION), true);
   assert.equal(isDsseRecordPayloadType('application/vnd.attacker.evil.v1+json'), false);
 });
 
@@ -430,7 +430,7 @@ test('explicit record-class wrappers bind all seven fixed payload types', async 
     [dsseSignPolicyFloor, dsseVerifyPolicyFloor, PAYLOAD_TYPE_POLICY_FLOOR],
     [dsseSignOrigin, dsseVerifyOrigin, PAYLOAD_TYPE_ORIGIN],
     [dsseSignPublication, dsseVerifyPublication, PAYLOAD_TYPE_PUBLICATION],
-    [dsseSignPrApproval, dsseVerifyPrApproval, PAYLOAD_TYPE_PR_APPROVAL],
+    [dsseSignAttestation, dsseVerifyAttestation, PAYLOAD_TYPE_ATTESTATION],
   ] as const;
   for (const [sign, verify, expected] of cases) {
     const { envelope } = await sign(Buffer.from(expected), signer);
@@ -438,8 +438,8 @@ test('explicit record-class wrappers bind all seven fixed payload types', async 
     const result = await verify(envelope, signer);
     assert.deepEqual(result.payloadBytes, Buffer.from(expected));
   }
-  const { envelope: prEnvelope } = await dsseSignPrApproval(Buffer.from('pr-approval'), signer);
-  await assert.rejects(dsseVerifyPublication(prEnvelope, signer), /payload type mismatch/);
+  const { envelope: attEnvelope } = await dsseSignAttestation(Buffer.from('attestation'), signer);
+  await assert.rejects(dsseVerifyPublication(attEnvelope, signer), /payload type mismatch/);
   const { envelope: pubEnvelope } = await dsseSignPublication(Buffer.from('publication'), signer);
-  await assert.rejects(dsseVerifyPrApproval(pubEnvelope, signer), /payload type mismatch/);
+  await assert.rejects(dsseVerifyAttestation(pubEnvelope, signer), /payload type mismatch/);
 });

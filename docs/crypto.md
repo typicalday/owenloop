@@ -472,7 +472,7 @@ are bound record classes in this package:
 | `PAYLOAD_TYPE_POLICY_FLOOR` | `application/vnd.owenloop.policy-floor.v1+json` |
 | `PAYLOAD_TYPE_ORIGIN` | `application/vnd.owenloop.origin.v1+json` |
 | `PAYLOAD_TYPE_PUBLICATION` | `application/vnd.owenloop.publication.v1+json` |
-| `PAYLOAD_TYPE_PR_APPROVAL` | `application/vnd.owenloop.pr-approval.v1+json` |
+| `PAYLOAD_TYPE_ATTESTATION` | `application/vnd.owenloop.attestation.v1+json` |
 
 `DSSE_RECORD_PAYLOAD_TYPES` is the frozen, exported runtime allow-list, and
 `isDsseRecordPayloadType` is the exported guard. The generic
@@ -480,8 +480,8 @@ are bound record classes in this package:
 runtime: an arbitrary payload-type string, including an empty string or a
 v2/attacker value, is rejected rather than accepted only by the TypeScript
 union. The seven fixed wrappers use their own constants; the publication wrapper
-is `dsseSignPublication` / `dsseVerifyPublication`, and the PR approval wrapper is
-`dsseSignPrApproval` / `dsseVerifyPrApproval`.
+is `dsseSignPublication` / `dsseVerifyPublication`, and the attestation wrapper is
+`dsseSignAttestation` / `dsseVerifyAttestation`.
 
 `dsseVerifyEnvelope` runs a fixed order — Base64 decode → PAE → signature
 verification → payload-type check — and returns the payload bytes **exactly**.
@@ -498,32 +498,40 @@ The record shapes that ride these DSSE envelopes are documented in
 reference for the seven bound record contracts, their schemas, and the versioning
 rule.
 
-## Human-signed PR approvals
+## Human-signed attestations
 
-PR approvals bind an exact pull-request commit tree and set of protected paths
-to an unforgeable local human signature under `PAYLOAD_TYPE_PR_APPROVAL`
-(`application/vnd.owenloop.pr-approval.v1+json`).
+Attestations bind a domain-namespaced `kind`, an open domain-defined canonical
+JSON `subject`, and optional workflow/gate scoping to an unforgeable local human
+signature under `PAYLOAD_TYPE_ATTESTATION`
+(`application/vnd.owenloop.attestation.v1+json`).
 
-- **Human-only fail-closed signing (`signPrApprovalWithHumanKey`).** Signing
+- **Human-only fail-closed signing (`signAttestationWithHumanKey`).** Signing
   accepts only an already-enrolled `human` principal key resolved read-only via
   `resolveRef(origin, 'human')` + `inspect(ref)` (never calling `ensure()` and
   never requiring an org-root grant chain). `machine` and `agent` key refs and
   missing human keys fail closed before `withSigningKey()` is entered.
-- **Canonical record construction (`buildPrApprovalRecord`, `signPrApprovalRecord`).**
-  Every subject field is validated against the closed v1 schema; `protectedPaths`
-  are validated as relative POSIX paths (no leading/trailing `/`, `\`, `//`, `.`
-  or `..` segments, or control characters), deduplicated, and sorted in strict
-  UTF-16 code-unit order before canonical JSON serialization via
-  `canonicalValueBytes`.
-- **Explicit-trust-root verify-before-schema (`verifyPrApproval`).** Verification
+- **Canonical record & subject construction (`validateAttestationSubject`,
+  `buildAttestationRecord`, `signAttestation`).** The outer `AttestationRecord`
+  is closed (`additionalProperties: false`) and rejects the reserved `owenloop.`
+  prefix on `kind`. `validateAttestationSubject` recursively validates and
+  clones `subject` as a canonical JSON plain object, rejecting `__proto__`,
+  `constructor`, and `prototype` own keys, non-finite numbers, non-JSON values,
+  own symbol keys, sparse arrays, non-plain objects, and circular references.
+  Canonical UTF-8 payload bytes (`canonicalValueBytes(record)`) are bounded to
+  `MAX_ATTESTATION_RECORD_BYTES` (256 KiB); `payloadDigest` is SHA-256 of
+  `canonicalValueBytes(record)` and `subjectDigest` is SHA-256 of
+  `canonicalValueBytes(record.subject)`.
+- **Explicit-trust-root verify-before-parse (`verifyAttestation`).** Verification
   requires explicit `allowedSignersText` or Ed25519 `allowedPublicKeys` and never
   reads ambient `~/.owenloop/allowed_signers`. It validates envelope framing via
   `decodeDsseEnvelope` and verifies the DSSEv1 cryptographic signature BEFORE
-  parsing or schema-validating payload JSON, then enforces
-  `record.attesterKeyId === verified.keyid`, canonical sorted unique
-  `protectedPaths`, and every supplied PR subject expectation. It returns the
-  discriminated `PrApprovalVerdict`:
-  `verified { record, attesterKeyId, principal, payloadDigest }` |
+  parsing or schema-validating payload JSON, enforces the 256 KiB payload size
+  cap before `JSON.parse`, enforces closed schema validation,
+  `record.attesterKeyId === verified.keyid`, exact canonical payload byte
+  equality, and optional caller expectations (`kind`, `workflowId`, `gate`,
+  `subjectDigest`, `subject`, `requireWorkflowId`, `forbidWorkflowId`). It
+  returns the discriminated `AttestationVerdict`:
+  `verified { record, attesterKeyId, principal, payloadDigest, subjectDigest }` |
   `unverifiable { reason }` | `invalid { reason }`.
 
 ## The role of `allowed_signers`
