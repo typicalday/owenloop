@@ -55,29 +55,29 @@ export {
   DSSE_SSH_NAMESPACE,
   DSSE_RECORD_PAYLOAD_TYPES,
   isDsseRecordPayloadType,
+  PAYLOAD_TYPE_ATTESTATION,
   PAYLOAD_TYPE_ENROLLMENT_GRANT,
   PAYLOAD_TYPE_POLICY_FLOOR,
   PAYLOAD_TYPE_ORIGIN,
-  PAYLOAD_TYPE_PR_APPROVAL,
   PAYLOAD_TYPE_PUBLICATION,
   PAYLOAD_TYPE_REVOCATION,
   PAYLOAD_TYPE_SUBMISSION,
   DsseEnvelopeError,
   decodeBase64Strict,
+  dsseSignAttestation,
   dsseSignEnrollmentGrant,
   dsseSignEnvelope,
   dsseSignOrigin,
   dsseSignPolicyFloor,
-  dsseSignPrApproval,
   dsseSignPublication,
   dsseSignRecord,
   dsseSignRevocation,
   dsseSignSubmission,
+  dsseVerifyAttestation,
   dsseVerifyEnrollmentGrant,
   dsseVerifyEnvelope,
   dsseVerifyOrigin,
   dsseVerifyPolicyFloor,
-  dsseVerifyPrApproval,
   dsseVerifyPublication,
   dsseVerifyRecord,
   dsseVerifyRevocation,
@@ -89,6 +89,7 @@ export type { DsseEnvelope, DsseRecordPayloadType, DsseSignature, DsseVerifyResu
 
 // ---- wire records ----
 export {
+  ATTESTATION_FIELDS,
   ENROLLMENT_GRANT_FIELDS,
   ENROLLMENT_KEY_FIELDS,
   GRANT_DELEGATION_ALLOWED_FIELDS,
@@ -103,7 +104,6 @@ export {
   ORIGIN_SOURCE_GIT_FIELDS,
   POLICY_FLOOR_FIELDS,
   POLICY_FLOOR_RECORD_FIELDS,
-  PR_APPROVAL_FIELDS,
   PRINCIPAL_REFERENCE_FIELDS,
   PUBLICATION_FIELDS,
   RECORD_PAYLOAD_TYPES,
@@ -112,6 +112,10 @@ export {
   SUBMISSION_PRODUCED_FIELDS,
 } from './records.ts';
 export type {
+  AttestationRecord,
+  CanonicalJsonObject,
+  CanonicalJsonPrimitive,
+  CanonicalJsonValue,
   EnrollmentGrantRecord,
   EnrollmentKeyDescriptor,
   FieldManifest,
@@ -127,7 +131,6 @@ export type {
   OriginSourceGit,
   PolicyFloor,
   PolicyFloorRecord,
-  PrApprovalRecord,
   PrincipalReference,
   PublicationRecord,
   RequiredKeys,
@@ -235,27 +238,27 @@ export { canonicalValueBytes, valueDigestHex } from './canonical.ts';
 export { buildSubmissionRecord, signSubmission } from './submission.ts';
 export type { BuildSubmissionRecordInput, SubmissionProducedInput } from './submission.ts';
 
-// ---- human-signed PR approvals ----
+// ---- human-signed attestations ----
 export {
-  buildPrApprovalRecord,
-  normalizeProtectedPaths,
-  signPrApprovalRecord,
-  signPrApprovalWithHumanKey,
-  validateProtectedPath,
-  verifyPrApproval,
-} from './pr-approval.ts';
+  MAX_ATTESTATION_RECORD_BYTES,
+  buildAttestationRecord,
+  signAttestation,
+  signAttestationWithHumanKey,
+  validateAttestationSubject,
+  verifyAttestation,
+} from './attestation.ts';
 export type {
   AllowedPublicKeyInput,
-  BuildPrApprovalRecordInput,
+  AttestationExpectation,
+  AttestationVerdict,
+  BuildAttestationRecordInput,
   HumanSigningKeyStore,
-  PrApprovalExpectation,
-  PrApprovalVerdict,
-  SignPrApprovalWithHumanKeyInput,
-  SignedPrApproval,
-  SignedPrApprovalWithHumanKey,
-  VerifyPrApprovalInput,
-  VerifyPrApprovalOptions,
-} from './pr-approval.ts';
+  SignAttestationWithHumanKeyInput,
+  SignedAttestation,
+  SignedAttestationWithHumanKey,
+  VerifyAttestationInput,
+  VerifyAttestationOptions,
+} from './attestation.ts';
 
 // ---- WP-D3 consume-side verification ----
 export { verifyConsumed, verifyConsumedArtifact } from './verify-consumed.ts';
