@@ -353,9 +353,11 @@ elsewhere / with `OWENLOOP_NO_KEYCHAIN=1` (see
 backend is chosen once and a keychain-backed read never falls through to the
 file; a corrupt keychain entry reads as absent. The origin is normalized with
 the exported `normalizeOrigin` (invalid or plaintext-remote origins throw,
-exactly as in the CLI), and `ReadStoredCredentialOpts` lets tests and hosts
+exactly as in the CLI), `ReadStoredCredentialOpts` lets tests and hosts
 inject `env` and a `Keychain` backend — whose `get`/`set`/`delete` now take
-`(service, account)`, the account being the slot.
+`(service, account)`, the account being the slot — and the exported
+`KeychainAccessError` (with `reason: KeychainAccessErrorReason`) lets callers
+distinguish Keychain access failures structurally.
 
 `opts` is required, and carries the slot selector: `{ principal: 'human' }` or
 `{ principal: 'agent', account?: string }` (`account` defaults to `'default'`,
@@ -391,14 +393,27 @@ persisting. `login`/`logout` are still the CLI's way to store or remove a
 credential; these exports are the programmatic equivalent for a host embedding
 the engine.
 
-One behaviour to handle: when the user has set `OWENLOOP_CREDENTIAL_COMMAND` (an
-external command that supplies the credential, ahead of both stores — see
-[where the credential lands](cli.md#hub-login--connect--push--logout)),
-`readStoredCredential` consults that command instead of any store, and a failing
-command **throws** rather than returning `null`. So in that mode `null` still
-means "no credential", but an exception means "the configured command could not
-produce one" — surface its message rather than treating it as an empty slot,
-because falling back to a local store is exactly what the setting forbids.
+Two failure behaviours to handle:
+
+- When the user has set `OWENLOOP_CREDENTIAL_COMMAND` (an external command that
+  supplies the credential, ahead of both stores — see
+  [where the credential lands](cli.md#hub-login--connect--push--logout)),
+  `readStoredCredential` consults that command instead of any store, and a
+  failing command **throws** rather than returning `null`. So in that mode
+  `null` still means "no credential", but an exception means "the configured
+  command could not produce one" — surface its message rather than treating it
+  as an empty slot, because falling back to a local store is exactly what the
+  setting forbids.
+- On macOS, `readStoredCredential` throws `KeychainAccessError` (never falling
+  through to the `0600` file store) both when `security` fails with a backend
+  error (`reason: 'backend-failed'`) and when a host sandbox blocks Keychain
+  access on status 44 (`reason: 'sandbox-blocked'`, via
+  `SecKeychainSearchCreateFromAttributes` stderr or `EPERM`/`EACCES` on
+  `$HOME/Library/Keychains` / `login.keychain-db` derived from `opts.env.HOME`).
+  The thrown message is secret-free and, for `sandbox-blocked`, names both
+  supported workarounds (`<origin>/mcp` via OAuth or `OWENLOOP_NO_KEYCHAIN=1`
+  for the `0600` file store) — surface it directly rather than telling the user
+  they are not logged in.
 
 The index also exports the **crypto surface** ([Signing and key
 storage](crypto.md) is the full reference):
