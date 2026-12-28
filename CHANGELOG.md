@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.90](https://github.com/typicalday/owenloop/compare/v0.5.89...v0.5.90) (2026-12-28)
+
+
+### Features
+
+* **crypto,cli:** replace PR approvals with generic owenloop-attestation.v1 ([#515](https://github.com/typicalday/owenloop/issues/515)) ([103a8db](https://github.com/typicalday/owenloop/commit/103a8db8c1bcd1763aca173b9ac1bb7c4ca22ccc))
+
 ## [0.5.89](https://github.com/typicalday/owenloop/compare/v0.5.88...v0.5.89) (2026-12-28)
 
 
