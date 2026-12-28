@@ -140,12 +140,13 @@ import { inspectEnrollmentChain } from './crypto/chain.ts';
 import { enrollmentGrantSchema, revocationSchema } from './schemas/index.ts';
 import { assertEd25519PubText, createSshSigner, SshSignerError } from './crypto/ssh.ts';
 import type { SshProcessAdapter } from './crypto/ssh.ts';
-import { signPrApprovalWithHumanKey, verifyPrApproval } from './crypto/pr-approval.ts';
-import type { PrApprovalExpectation } from './crypto/pr-approval.ts';
+import { signAttestationWithHumanKey, validateAttestationSubject, verifyAttestation } from './crypto/attestation.ts';
+import type { AttestationExpectation } from './crypto/attestation.ts';
 import { publicKeyDescriptor } from './crypto/keys.ts';
 import { DEFAULT_MACHINE_SCOPE, buildEnrollmentGrant } from './crypto/enrollment.ts';
 import { enrollmentRosterStatuses } from './crypto/roster-status.ts';
 import type {
+  CanonicalJsonObject,
   EnrollmentGrantRecord,
   OriginRecord,
   OriginSource,
@@ -1889,39 +1890,20 @@ async function dispatchPublish(io: CliIO, args: Args): Promise<number> {
   return 0;
 }
 
-const APPROVE_PR_USAGE =
-  'usage: owenloop approve-pr --repo <owner/repo> --pr <n> --base <sha> --head <sha> --tree <sha> ' +
-  '--reason <text>... [--protected-path <path>...] [--workflow <wf>] [--output <file>] [--hub <origin>] [--gate <name>]';
+const ATTEST_USAGE =
+  'usage: owenloop attest --kind <domain.kind.v1> (--subject <json> | --subject-file <file|->) ' +
+  '[--workflow <wf_...>] [--gate <name>] [--output <file>] [--hub <origin>]';
 
-const VERIFY_PR_APPROVAL_USAGE =
-  'usage: owenloop verify-pr-approval <approval.dsse|-> ' +
+const VERIFY_ATTESTATION_USAGE =
+  'usage: owenloop verify-attestation <attestation.dsse|-> ' +
   '(--allowed-signers <file> | --allowed-key <pubkey-path|line>)... ' +
-  '[--repo <owner/repo>] [--pr <n>] [--base <sha>] [--head <sha>] [--tree <sha>] [--workflow <wf>] [--protected-path <path>...]';
+  '[--kind <kind>] [--workflow <wf_...>] [--gate <name>] [--subject-digest <sha256>]';
 
 function assertNoMissingOptionValues(args: Args, command: string, usage: string): void {
   if (args.missingOptionValues.size > 0) {
     const flags = [...args.missingOptionValues].map((k) => `--${k}`).join(', ');
     throw new CliError(`owenloop ${command}: missing value for option(s): ${flags} (${usage})`);
   }
-}
-
-function requirePrOption(args: Args, key: string, command: string, usage: string): string {
-  const value = last(args, key);
-  if (value === undefined || value.trim() === '') {
-    throw new CliError(`owenloop ${command}: missing required option --${key} (${usage})`);
-  }
-  return value;
-}
-
-function parsePositivePrNumber(raw: string, command: string, usage: string): number {
-  if (!/^[1-9]\d*$/.test(raw)) {
-    throw new CliError(`owenloop ${command}: invalid --pr '${raw}': expected a positive integer (${usage})`);
-  }
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) {
-    throw new CliError(`owenloop ${command}: invalid --pr '${raw}': integer out of range (${usage})`);
-  }
-  return parsed;
 }
 
 function readRegularFileRefusingSymlink(path: string, label: string, command: string): string {
@@ -1939,30 +1921,58 @@ function readRegularFileRefusingSymlink(path: string, label: string, command: st
 }
 
 /**
- * `owenloop approve-pr` — sign a human PR approval (`owenloop-pr-approval.v1`)
+ * `owenloop attest` — sign a domain-agnostic human attestation (`owenloop-attestation.v1`)
  * with the already-enrolled local human Ed25519 key (never calling `ensure()`).
  * Self-verifies the signed DSSEv1 envelope before writing `--output` atomically
  * or submitting the raw envelope to Hub `POST /api/provide_input` via `--gate`.
  */
-async function dispatchApprovePr(io: CliIO, args: Args): Promise<number> {
+async function dispatchAttest(io: CliIO, args: Args): Promise<number> {
   if (args.positionals.length !== 1) {
-    throw new CliError(`owenloop approve-pr: unexpected positional arguments (${APPROVE_PR_USAGE})`);
+    throw new CliError(`owenloop attest: unexpected positional arguments (${ATTEST_USAGE})`);
   }
-  assertNoMissingOptionValues(args, 'approve-pr', APPROVE_PR_USAGE);
+  assertNoMissingOptionValues(args, 'attest', ATTEST_USAGE);
 
-  const repository = requirePrOption(args, 'repo', 'approve-pr', APPROVE_PR_USAGE);
-  const pullRequest = parsePositivePrNumber(
-    requirePrOption(args, 'pr', 'approve-pr', APPROVE_PR_USAGE),
-    'approve-pr',
-    APPROVE_PR_USAGE,
-  );
-  const baseSha = requirePrOption(args, 'base', 'approve-pr', APPROVE_PR_USAGE);
-  const headSha = requirePrOption(args, 'head', 'approve-pr', APPROVE_PR_USAGE);
-  const treeSha = requirePrOption(args, 'tree', 'approve-pr', APPROVE_PR_USAGE);
-  const protectedPaths = all(args, 'protected-path');
-  const reasons = all(args, 'reason');
-  if (reasons.length === 0) {
-    throw new CliError(`owenloop approve-pr: at least one --reason is required (${APPROVE_PR_USAGE})`);
+  const kind = last(args, 'kind');
+  if (kind === undefined || kind.trim() === '') {
+    throw new CliError(`owenloop attest: missing required option --kind (${ATTEST_USAGE})`);
+  }
+
+  const subjectOpts = all(args, 'subject');
+  const subjectFileOpts = all(args, 'subject-file');
+  if (subjectOpts.length + subjectFileOpts.length !== 1) {
+    throw new CliError(
+      `owenloop attest: supply exactly one of --subject or --subject-file (${ATTEST_USAGE})`,
+    );
+  }
+
+  let subjectRawText: string;
+  if (subjectOpts.length === 1) {
+    subjectRawText = subjectOpts[0]!;
+  } else {
+    const subjectFileArg = subjectFileOpts[0]!;
+    if (subjectFileArg.trim() === '') {
+      throw new CliError(`owenloop attest: --subject-file requires a file path or '-' (${ATTEST_USAGE})`);
+    }
+    subjectRawText =
+      subjectFileArg === '-'
+        ? await (io.readStdin ?? defaultReadStdin)()
+        : readRegularFileRefusingSymlink(resolve(io.cwd, subjectFileArg), 'subject file', 'attest');
+  }
+
+  let parsedSubject: unknown;
+  try {
+    parsedSubject = JSON.parse(subjectRawText) as unknown;
+  } catch (error) {
+    throw new CliError(
+      `owenloop attest: invalid JSON in subject: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  let subject: CanonicalJsonObject;
+  try {
+    subject = validateAttestationSubject(parsedSubject);
+  } catch (error) {
+    throw new CliError(`owenloop attest: ${error instanceof Error ? error.message : String(error)}`);
   }
 
   const workflowId = last(args, 'workflow');
@@ -1970,24 +1980,24 @@ async function dispatchApprovePr(io: CliIO, args: Args): Promise<number> {
     assertWorkflowIdShape(workflowId);
   }
 
+  const gateOpt = last(args, 'gate');
+  if (gateOpt !== undefined) {
+    if (gateOpt.trim() === '') {
+      throw new CliError(`owenloop attest: --gate requires a non-empty input name (${ATTEST_USAGE})`);
+    }
+    if (workflowId === undefined) {
+      throw new CliError(`owenloop attest: --gate requires --workflow <wf_...> (${ATTEST_USAGE})`);
+    }
+  }
+
   const outputOpt = last(args, 'output');
   let outputAbs: string | undefined;
   if (outputOpt !== undefined) {
     if (outputOpt.trim() === '') {
-      throw new CliError(`owenloop approve-pr: --output requires a file path (${APPROVE_PR_USAGE})`);
+      throw new CliError(`owenloop attest: --output requires a file path (${ATTEST_USAGE})`);
     }
     outputAbs = resolve(io.cwd, outputOpt);
-    assertTrustPath(outputAbs, 'output', 'approve-pr');
-  }
-
-  const gateOpt = last(args, 'gate');
-  if (gateOpt !== undefined) {
-    if (gateOpt.trim() === '') {
-      throw new CliError(`owenloop approve-pr: --gate requires a non-empty input name (${APPROVE_PR_USAGE})`);
-    }
-    if (workflowId === undefined) {
-      throw new CliError(`owenloop approve-pr: --gate requires --workflow <wf_...> (${APPROVE_PR_USAGE})`);
-    }
+    assertTrustPath(outputAbs, 'output', 'attest');
   }
 
   const slot: CredentialSlotSelector = { principal: 'human' };
@@ -2004,47 +2014,43 @@ async function dispatchApprovePr(io: CliIO, args: Args): Promise<number> {
   }
 
   const keys = io.principalKeys ?? new PrincipalKeyManager({ env: io.env });
-  const signed = await signPrApprovalWithHumanKey({
+  const signed = await signAttestationWithHumanKey({
     keys,
     origin,
-    repository,
-    pullRequest,
-    baseSha,
-    headSha,
-    treeSha,
-    protectedPaths,
-    reasons,
+    kind,
+    subject,
     ...(workflowId !== undefined ? { workflowId } : {}),
+    ...(gateOpt !== undefined ? { gate: gateOpt } : {}),
     ...(io.sshProcess !== undefined ? { sshProcess: io.sshProcess } : {}),
   });
 
   // Self-verify the signed DSSEv1 envelope before any disk write or Hub POST.
-  const selfVerdict = await verifyPrApproval(
+  const selfVerdict = await verifyAttestation(
     {
       envelope: signed.envelope,
       allowedPublicKeys: [signed.publicKey.openSshPublicKey],
       expected: {
-        repository: signed.record.repository,
-        pullRequest: signed.record.pullRequest,
-        baseSha: signed.record.baseSha,
-        headSha: signed.record.headSha,
-        treeSha: signed.record.treeSha,
-        protectedPaths: signed.record.protectedPaths,
-        ...(signed.record.workflowId !== undefined ? { workflowId: signed.record.workflowId } : {}),
+        kind: signed.record.kind,
+        subjectDigest: signed.subjectDigest,
+        subject: signed.record.subject,
+        ...(signed.record.workflowId !== undefined
+          ? { workflowId: signed.record.workflowId }
+          : { forbidWorkflowId: true }),
+        ...(signed.record.gate !== undefined ? { gate: signed.record.gate } : {}),
       },
     },
     io.sshProcess !== undefined ? { sshProcess: io.sshProcess } : {},
   );
   if (selfVerdict.kind !== 'verified') {
-    throw new CliError(`owenloop approve-pr: self-verification failed (${selfVerdict.kind}): ${selfVerdict.reason}`);
+    throw new CliError(`owenloop attest: self-verification failed (${selfVerdict.kind}): ${selfVerdict.reason}`);
   }
 
   if (outputAbs !== undefined) {
-    assertTrustPath(outputAbs, 'output', 'approve-pr');
+    assertTrustPath(outputAbs, 'output', 'attest');
     try {
       writeTrustFileAtomic(outputAbs, canonicalJsonBytes(signed.envelope), 0o644, io.env);
     } catch (error) {
-      throw new CliError(`owenloop approve-pr: cannot write '${outputAbs}': ${(error as Error).message}`);
+      throw new CliError(`owenloop attest: cannot write '${outputAbs}': ${(error as Error).message}`);
     }
   }
 
@@ -2066,8 +2072,9 @@ async function dispatchApprovePr(io: CliIO, args: Args): Promise<number> {
     envelope: signed.envelope,
     record: signed.record,
     payloadDigest: signed.payloadDigest,
+    subjectDigest: signed.subjectDigest,
     attesterKeyId: signed.record.attesterKeyId,
-    approvedBy: signed.record.approvedBy,
+    attester: signed.record.attester,
     ...(outputAbs !== undefined ? { output: outputAbs } : {}),
     ...(gateOpt !== undefined ? { hub: origin, workflow: workflowId!, provided: gateOpt } : {}),
   });
@@ -2075,15 +2082,17 @@ async function dispatchApprovePr(io: CliIO, args: Args): Promise<number> {
 }
 
 /**
- * `owenloop verify-pr-approval <approval.dsse|->` — verify a signed PR approval
- * DSSEv1 envelope against explicit `--allowed-signers` and/or `--allowed-key`
- * trust inputs (never consulting ambient `~/.owenloop/allowed_signers`) and
- * optional PR subject expectation flags.
+ * `owenloop verify-attestation <attestation.dsse|->` — verify a signed
+ * attestation DSSEv1 envelope against explicit `--allowed-signers` and/or
+ * `--allowed-key` trust inputs (never consulting ambient
+ * `~/.owenloop/allowed_signers`) and optional expectation flags.
  */
-async function dispatchVerifyPrApproval(io: CliIO, args: Args): Promise<number> {
-  assertNoMissingOptionValues(args, 'verify-pr-approval', VERIFY_PR_APPROVAL_USAGE);
+async function dispatchVerifyAttestation(io: CliIO, args: Args): Promise<number> {
+  assertNoMissingOptionValues(args, 'verify-attestation', VERIFY_ATTESTATION_USAGE);
   if (args.positionals.length !== 2) {
-    throw new CliError(`owenloop verify-pr-approval: expected exactly one <approval.dsse|-> argument (${VERIFY_PR_APPROVAL_USAGE})`);
+    throw new CliError(
+      `owenloop verify-attestation: expected exactly one <attestation.dsse|-> argument (${VERIFY_ATTESTATION_USAGE})`,
+    );
   }
 
   const allowedSignersOpts = all(args, 'allowed-signers');
@@ -2097,20 +2106,22 @@ async function dispatchVerifyPrApproval(io: CliIO, args: Args): Promise<number> 
     return 1;
   }
 
-  const target = need(args, 1, 'approval.dsse');
+  const target = need(args, 1, 'attestation.dsse');
   const envelopeText =
     target === '-'
       ? await (io.readStdin ?? defaultReadStdin)()
-      : readRegularFileRefusingSymlink(resolve(io.cwd, target), 'approval file', 'verify-pr-approval');
+      : readRegularFileRefusingSymlink(resolve(io.cwd, target), 'attestation file', 'verify-attestation');
 
   const allowedSignersChunks: string[] = [];
   for (const signersArg of allowedSignersOpts) {
     if (signersArg.trim() === '') {
-      throw new CliError(`owenloop verify-pr-approval: --allowed-signers requires a file path (${VERIFY_PR_APPROVAL_USAGE})`);
+      throw new CliError(
+        `owenloop verify-attestation: --allowed-signers requires a file path (${VERIFY_ATTESTATION_USAGE})`,
+      );
     }
     const signersAbs = resolve(io.cwd, signersArg);
     allowedSignersChunks.push(
-      readRegularFileRefusingSymlink(signersAbs, 'allowed-signers file', 'verify-pr-approval').trimEnd(),
+      readRegularFileRefusingSymlink(signersAbs, 'allowed-signers file', 'verify-attestation').trimEnd(),
     );
   }
   const allowedSignersText = allowedSignersChunks.length > 0 ? `${allowedSignersChunks.join('\n')}\n` : undefined;
@@ -2119,46 +2130,35 @@ async function dispatchVerifyPrApproval(io: CliIO, args: Args): Promise<number> 
   for (const keyArg of allowedKeyOpts) {
     const trimmed = keyArg.trim();
     if (trimmed === '') {
-      throw new CliError(`owenloop verify-pr-approval: --allowed-key requires a public key line or file path (${VERIFY_PR_APPROVAL_USAGE})`);
+      throw new CliError(
+        `owenloop verify-attestation: --allowed-key requires a public key line or file path (${VERIFY_ATTESTATION_USAGE})`,
+      );
     }
     if (trimmed === '-') {
-      throw new CliError(`owenloop verify-pr-approval: --allowed-key does not accept stdin '-' (${VERIFY_PR_APPROVAL_USAGE})`);
+      throw new CliError(
+        `owenloop verify-attestation: --allowed-key does not accept stdin '-' (${VERIFY_ATTESTATION_USAGE})`,
+      );
     }
     if (/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-|sk-ssh-)\S*\s+\S+/.test(trimmed)) {
       allowedPublicKeys.push(keyArg);
     } else {
       const keyAbs = resolve(io.cwd, keyArg);
       allowedPublicKeys.push(
-        readRegularFileRefusingSymlink(keyAbs, '--allowed-key file', 'verify-pr-approval'),
+        readRegularFileRefusingSymlink(keyAbs, '--allowed-key file', 'verify-attestation'),
       );
     }
   }
 
-  const expected: PrApprovalExpectation = {};
+  const expected: AttestationExpectation = {};
   let hasExpected = false;
-  const repoOpt = last(args, 'repo');
-  if (repoOpt !== undefined) {
-    expected.repository = repoOpt;
-    hasExpected = true;
-  }
-  const prOpt = last(args, 'pr');
-  if (prOpt !== undefined) {
-    expected.pullRequest = parsePositivePrNumber(prOpt, 'verify-pr-approval', VERIFY_PR_APPROVAL_USAGE);
-    hasExpected = true;
-  }
-  const baseOpt = last(args, 'base');
-  if (baseOpt !== undefined) {
-    expected.baseSha = baseOpt;
-    hasExpected = true;
-  }
-  const headOpt = last(args, 'head');
-  if (headOpt !== undefined) {
-    expected.headSha = headOpt;
-    hasExpected = true;
-  }
-  const treeOpt = last(args, 'tree');
-  if (treeOpt !== undefined) {
-    expected.treeSha = treeOpt;
+  const kindOpt = last(args, 'kind');
+  if (kindOpt !== undefined) {
+    if (kindOpt.trim() === '') {
+      throw new CliError(
+        `owenloop verify-attestation: --kind requires a non-empty value (${VERIFY_ATTESTATION_USAGE})`,
+      );
+    }
+    expected.kind = kindOpt;
     hasExpected = true;
   }
   const workflowOpt = last(args, 'workflow');
@@ -2167,12 +2167,28 @@ async function dispatchVerifyPrApproval(io: CliIO, args: Args): Promise<number> 
     expected.workflowId = workflowOpt;
     hasExpected = true;
   }
-  if (args.options.has('protected-path')) {
-    expected.protectedPaths = all(args, 'protected-path');
+  const gateOpt = last(args, 'gate');
+  if (gateOpt !== undefined) {
+    if (gateOpt.trim() === '') {
+      throw new CliError(
+        `owenloop verify-attestation: --gate requires a non-empty value (${VERIFY_ATTESTATION_USAGE})`,
+      );
+    }
+    expected.gate = gateOpt;
+    hasExpected = true;
+  }
+  const subjectDigestOpt = last(args, 'subject-digest');
+  if (subjectDigestOpt !== undefined) {
+    if (!/^[0-9a-f]{64}$/.test(subjectDigestOpt)) {
+      throw new CliError(
+        `owenloop verify-attestation: invalid --subject-digest '${subjectDigestOpt}': expected lowercase 64-hex SHA-256 (${VERIFY_ATTESTATION_USAGE})`,
+      );
+    }
+    expected.subjectDigest = subjectDigestOpt;
     hasExpected = true;
   }
 
-  const verdict = await verifyPrApproval(
+  const verdict = await verifyAttestation(
     {
       envelope: envelopeText,
       ...(allowedSignersText !== undefined ? { allowedSignersText } : {}),
@@ -3049,10 +3065,10 @@ ${' '.repeat(41)}dry-run or collect superseded content-addressed store objects
                                          CAS-rollback an operation to a target revision on the hub
   publish <source-dir> [--output <bundle.wnlp>] [--source <json>] [--unsigned] [--hub <origin>]
                                          pack a bundle and sign its canonical digest (signed by default)
-  approve-pr --repo <owner/repo> --pr <n> --base <sha> --head <sha> --tree <sha> --reason <text>... [--protected-path <path>...] [--workflow <wf>] [--output <file>] [--hub <origin>] [--gate <name>]
-                                         sign a human PR approval (DSSEv1) with the local human key; optionally write --output or submit to a Hub --gate
-  verify-pr-approval <approval.dsse|-> (--allowed-signers <file> | --allowed-key <pubkey-path|line>)... [--repo <owner/repo>] [--pr <n>] [--base <sha>] [--head <sha>] [--tree <sha>] [--workflow <wf>] [--protected-path <path>...]
-                                         verify a signed PR approval against explicit allowed signer keys and optional PR expectations
+  attest --kind <domain.kind.v1> (--subject <json> | --subject-file <file|->) [--workflow <wf>] [--gate <name>] [--output <file>] [--hub <origin>]
+                                         sign a human attestation (DSSEv1) with the local human key; optionally write --output or submit to a Hub --gate
+  verify-attestation <attestation.dsse|-> (--allowed-signers <file> | --allowed-key <pubkey-path|line>)... [--kind <kind>] [--workflow <wf>] [--gate <name>] [--subject-digest <sha256>]
+                                         verify a signed attestation against explicit allowed signer keys and optional expectations
   trust init [--force]                  create the local Ed25519 enrollment root
   trust status [--hub <url>]            inspect local org-root, signing keys, grants, and allowed_signers
   trust export [human|machine|agent] [--hub <url>] [--id <principalId>]
@@ -3224,8 +3240,8 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['logout', cmdOpts('hub', 'as')],
   ['connect', cmdOpts('hub', 'as')],
   ['publish', cmdOpts('unsigned', 'output', 'source', 'hub')],
-  ['approve-pr', cmdOpts('repo', 'pr', 'base', 'head', 'tree', 'workflow', 'protected-path', 'reason', 'output', 'hub', 'gate')],
-  ['verify-pr-approval', cmdOpts('allowed-signers', 'allowed-key', 'repo', 'pr', 'base', 'head', 'tree', 'workflow', 'protected-path')],
+  ['attest', cmdOpts('kind', 'subject', 'subject-file', 'workflow', 'gate', 'output', 'hub')],
+  ['verify-attestation', cmdOpts('allowed-signers', 'allowed-key', 'kind', 'workflow', 'gate', 'subject-digest')],
   ['trust', cmdOpts('force', 'key', 'principal', 'preset', 'payload', 'pools', 'labels', 'namespaces', 'delegate', 'signing-key', 'signing-key-fd', 'output', 'reason', 'effective-from', 'relay', 'yes', 'hub', 'id', 'as')],
   ['push', cmdOpts('dry-run', 'force', 'hub', 'as', 'bundle', 'map')],
   ['install', cmdOpts('hub', 'as', 'map', 'accept-defaults', 'dry-run')],
@@ -11474,7 +11490,7 @@ async function runDoctor(io: CliIO, origin: string): Promise<DoctorResult> {
  * Async entry point for Hub commands, worker roles and streamed checker output.
  * Embedded callers can continue to use the synchronous `main` entry point.
  */
-export const ASYNC_COMMANDS = new Set(['add', 'login', 'logout', 'connect', 'publish', 'approve-pr', 'verify-pr-approval', 'trust', 'push', 'install', 'start', 'pending-gates', 'attention', 'cancel', 'provide', 'reject', 'retry', 'instance', 'agent', 'capability', 'catalog', 'interface', 'routing', 'crew', 'roster', 'setup', 'doctor', 'quota', 'enrollments', 'mcp', 'shift', 'host']);
+export const ASYNC_COMMANDS = new Set(['add', 'login', 'logout', 'connect', 'publish', 'attest', 'verify-attestation', 'trust', 'push', 'install', 'start', 'pending-gates', 'attention', 'cancel', 'provide', 'reject', 'retry', 'instance', 'agent', 'capability', 'catalog', 'interface', 'routing', 'crew', 'roster', 'setup', 'doctor', 'quota', 'enrollments', 'mcp', 'shift', 'host']);
 
 export async function mainAsync(argv: string[], customIO?: CliIO): Promise<number> {
   const io = customIO ?? defaultIO();
@@ -11535,10 +11551,10 @@ export async function mainAsync(argv: string[], customIO?: CliIO): Promise<numbe
         return await dispatchConnect(io, args);
       case 'publish':
         return await dispatchPublish(io, args);
-      case 'approve-pr':
-        return await dispatchApprovePr(io, args);
-      case 'verify-pr-approval':
-        return await dispatchVerifyPrApproval(io, args);
+      case 'attest':
+        return await dispatchAttest(io, args);
+      case 'verify-attestation':
+        return await dispatchVerifyAttestation(io, args);
       case 'trust':
         return await dispatchTrust(io, args);
       case 'push':
