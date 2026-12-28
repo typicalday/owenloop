@@ -90,7 +90,7 @@ export const PAYLOAD_TYPE_SUBMISSION = 'application/vnd.owenloop.submission.v1+j
 export const PAYLOAD_TYPE_POLICY_FLOOR = 'application/vnd.owenloop.policy-floor.v1+json';
 export const PAYLOAD_TYPE_ORIGIN = 'application/vnd.owenloop.origin.v1+json';
 export const PAYLOAD_TYPE_PUBLICATION = 'application/vnd.owenloop.publication.v1+json';
-export const PAYLOAD_TYPE_PR_APPROVAL = 'application/vnd.owenloop.pr-approval.v1+json';
+export const PAYLOAD_TYPE_ATTESTATION = 'application/vnd.owenloop.attestation.v1+json';
 
 /** The DSSE SSHSIG namespace used for all owenloop DSSE envelopes. */
 export const DSSE_SSH_NAMESPACE = 'owenloop-dsse-v1';
@@ -301,7 +301,7 @@ export type DsseRecordPayloadType =
   | typeof PAYLOAD_TYPE_POLICY_FLOOR
   | typeof PAYLOAD_TYPE_ORIGIN
   | typeof PAYLOAD_TYPE_PUBLICATION
-  | typeof PAYLOAD_TYPE_PR_APPROVAL;
+  | typeof PAYLOAD_TYPE_ATTESTATION;
 
 /** Runtime copy of the closed record-type set used at dynamic boundaries. */
 export const DSSE_RECORD_PAYLOAD_TYPES = Object.freeze([
@@ -311,7 +311,7 @@ export const DSSE_RECORD_PAYLOAD_TYPES = Object.freeze([
   PAYLOAD_TYPE_POLICY_FLOOR,
   PAYLOAD_TYPE_ORIGIN,
   PAYLOAD_TYPE_PUBLICATION,
-  PAYLOAD_TYPE_PR_APPROVAL,
+  PAYLOAD_TYPE_ATTESTATION,
 ] as const);
 
 /** Check a dynamic value against the seven supported record payload types. */
@@ -388,11 +388,11 @@ export const dsseVerifyPublication = (
   opts?: { threshold?: number },
 ) => dsseVerifyEnvelope(envelope, PAYLOAD_TYPE_PUBLICATION, signer, opts);
 
-/** Fixed PR-approval record wrapper. */
-export const dsseSignPrApproval = (payloadBytes: Buffer, signer: Pick<Signer, 'sign'>) =>
-  dsseSignEnvelope(PAYLOAD_TYPE_PR_APPROVAL, payloadBytes, signer);
-export const dsseVerifyPrApproval = (
+/** Fixed attestation record wrapper. */
+export const dsseSignAttestation = (payloadBytes: Buffer, signer: Pick<Signer, 'sign'>) =>
+  dsseSignEnvelope(PAYLOAD_TYPE_ATTESTATION, payloadBytes, signer);
+export const dsseVerifyAttestation = (
   envelope: unknown,
   signer: Pick<Signer, 'verify'>,
   opts?: { threshold?: number },
-) => dsseVerifyEnvelope(envelope, PAYLOAD_TYPE_PR_APPROVAL, signer, opts);
+) => dsseVerifyEnvelope(envelope, PAYLOAD_TYPE_ATTESTATION, signer, opts);

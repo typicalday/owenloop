@@ -1,0 +1,244 @@
+{
+  "valid": {
+    "kind": "acme.deploy-approval.v1",
+    "subject": {
+      "environment": "production",
+      "release": "2026.12.28-rc1",
+      "checks": ["smoke", "canary"],
+      "approved": true,
+      "rollbackTarget": null,
+      "metrics": {
+        "errorBudgetRemaining": 0.995,
+        "replicas": 3
+      }
+    },
+    "workflowId": "wf_0123456789abcdef01234567",
+    "gate": "prodDeploySignoff",
+    "attester": "usr_owner_1",
+    "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "attestedAt": 1785800000000
+  },
+  "additionalValid": [
+    {
+      "kind": "example.release-signoff.v1",
+      "subject": {},
+      "attester": "owner@example.com",
+      "attesterKeyId": "SHA256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "attestedAt": 0
+    }
+  ],
+  "invalid": [
+    {
+      "name": "unexpected-property",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": { "release": "1.0.0" },
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000,
+        "version": 1
+      },
+      "keyword": "additionalProperties"
+    },
+    {
+      "name": "missing-kind",
+      "value": {
+        "subject": { "release": "1.0.0" },
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "required"
+    },
+    {
+      "name": "missing-subject",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "required"
+    },
+    {
+      "name": "missing-attester",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": {},
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "required"
+    },
+    {
+      "name": "subject-not-object",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": ["not", "an", "object"],
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "type"
+    },
+    {
+      "name": "float-attested-at",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": {},
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 12.5
+      },
+      "keyword": "type"
+    },
+    {
+      "name": "reserved-owenloop-kind",
+      "value": {
+        "kind": "owenloop.internal.v1",
+        "subject": {},
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "not"
+    },
+    {
+      "name": "uppercase-kind",
+      "value": {
+        "kind": "Acme.Deploy.v1",
+        "subject": {},
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "single-char-kind",
+      "value": {
+        "kind": "a",
+        "subject": {},
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "malformed-workflow-id",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": {},
+        "workflowId": "wf_invalid",
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "empty-gate",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": {},
+        "gate": "",
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "minLength"
+    },
+    {
+      "name": "blank-gate",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": {},
+        "gate": "   ",
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "control-char-gate",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": {},
+        "gate": "deploy\ngate",
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "overlong-gate",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": {},
+        "gate": "ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "maxLength"
+    },
+    {
+      "name": "blank-attester",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": {},
+        "attester": "   ",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "control-char-attester",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": {},
+        "attester": "owner\t1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "overlong-attester",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": {},
+        "attester": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "maxLength"
+    },
+    {
+      "name": "bad-attester-key-id",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": {},
+        "attester": "usr_owner_1",
+        "attesterKeyId": "not-a-key-id",
+        "attestedAt": 1785800000000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "negative-attested-at",
+      "value": {
+        "kind": "acme.deploy-approval.v1",
+        "subject": {},
+        "attester": "usr_owner_1",
+        "attesterKeyId": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "attestedAt": -1
+      },
+      "keyword": "minimum"
+    }
+  ]
+}

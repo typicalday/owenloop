@@ -18,6 +18,7 @@ import { test } from 'node:test';
 import type { JsonSchema } from '../src/types.ts';
 import { DSSE_RECORD_PAYLOAD_TYPES } from '../src/crypto/dsse.ts';
 import {
+  ATTESTATION_FIELDS,
   ENROLLMENT_GRANT_FIELDS,
   ENROLLMENT_KEY_FIELDS,
   GRANT_DELEGATION_ALLOWED_FIELDS,
@@ -32,7 +33,6 @@ import {
   ORIGIN_SOURCE_GIT_FIELDS,
   POLICY_FLOOR_FIELDS,
   POLICY_FLOOR_RECORD_FIELDS,
-  PR_APPROVAL_FIELDS,
   PRINCIPAL_REFERENCE_FIELDS,
   PUBLICATION_FIELDS,
   RECORD_PAYLOAD_TYPES,
@@ -41,21 +41,21 @@ import {
   SUBMISSION_PRODUCED_FIELDS,
 } from '../src/crypto/records.ts';
 import {
+  attestationSchema,
   enrollmentGrantSchema,
   orderSchema,
   originSchema,
   policyFloorSchema,
-  prApprovalSchema,
   publicationSchema,
   revocationSchema,
   submissionSchema,
 } from '../src/schemas/index.ts';
 import { validateValue } from '../src/schema.ts';
+import attestationFixtures from './fixtures/wire/attestation.json' with { type: 'json' };
 import enrollmentGrantFixtures from './fixtures/wire/enrollment-grant.json' with { type: 'json' };
 import orderFixtures from './fixtures/wire/order.json' with { type: 'json' };
 import originFixtures from './fixtures/wire/origin.json' with { type: 'json' };
 import policyFloorFixtures from './fixtures/wire/policy-floor.json' with { type: 'json' };
-import prApprovalFixtures from './fixtures/wire/pr-approval.json' with { type: 'json' };
 import publicationFixtures from './fixtures/wire/publication.json' with { type: 'json' };
 import revocationFixtures from './fixtures/wire/revocation.json' with { type: 'json' };
 import submissionFixtures from './fixtures/wire/submission.json' with { type: 'json' };
@@ -120,10 +120,10 @@ const contracts: Contract[] = [
     fixtures: originFixtures as FixtureSet,
   },
   {
-    name: 'pr approval',
-    schema: prApprovalSchema,
-    manifest: PR_APPROVAL_FIELDS,
-    fixtures: prApprovalFixtures as FixtureSet,
+    name: 'attestation',
+    schema: attestationSchema,
+    manifest: ATTESTATION_FIELDS,
+    fixtures: attestationFixtures as FixtureSet,
   },
   {
     name: 'order',
@@ -199,6 +199,9 @@ const OPEN_OBJECT_POINTERS = new Set([
   // mean enumerating a schema dialect inside a wire contract, and every new
   // keyword a def used would be rejected in transit.
   '#/properties/owes/items/properties/schema/oneOf/0',
+  // Domain-defined canonical JSON plain object carried inside the closed outer
+  // `AttestationRecord` envelope (no other wire schema defines top-level `subject`).
+  '#/properties/subject',
 ]);
 
 function escapeJsonPointer(value: string): string {
