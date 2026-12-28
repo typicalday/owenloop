@@ -2378,14 +2378,24 @@ can read (only read) a stored credential through the same backend logic via the
 package's exported `readStoredCredential` — see
 [Embedding](embedding.md#whats-exported).
 
-The macOS `security` adapter treats exit status 44 (`errSecItemNotFound`) as the
-only absence result: lookup returns no credential, and deletion succeeds
-idempotently (running the same deletion again changes nothing). Every other
-numeric status, signal termination, or command-start failure is a fatal backend
-error. Lookup and logout stop at that error; Owenloop neither reports success
-nor falls through to or deletes a file-store credential. Mapped errors name only
-the operation and backend failure class, never the service, account, credential,
-or stdin command.
+The macOS `security` adapter treats exit status 44 (`errSecItemNotFound`) as
+absence only when the macOS Keychain is accessible: lookup returns no
+credential, and deletion succeeds idempotently (running the same deletion again
+changes nothing). When a host sandbox blocks access to `$HOME/Library/Keychains`
+or `login.keychain-db` (`EPERM`/`EACCES`, derived strictly from the caller's
+`env.HOME`) or blocks `com.apple.SecurityServer` Mach IPC (`security` stderr
+reporting `SecKeychainSearchCreateFromAttributes`), Owenloop treats status 44
+as a sandbox block and throws a secret-free `KeychainAccessError`
+(`reason: 'sandbox-blocked'`) naming both supported workarounds: using the
+hosted Remote/Cloud MCP endpoint (`<origin>/mcp` via OAuth), or running
+`OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub <origin>` in a terminal and
+setting `OWENLOOP_NO_KEYCHAIN=1` for the sandboxed MCP host to use the `0600`
+file store. Every other numeric status, signal termination, or command-start
+failure throws a fatal `KeychainAccessError` (`reason: 'backend-failed'`).
+Lookup and logout stop at any `KeychainAccessError`; Owenloop neither reports
+success nor falls through to or deletes a file-store credential. Mapped errors
+never include the service, account, credential, captured stdout/stderr, or
+stdin command.
 
 **Serializing writes (`credentials.lock`).** A store write — a refreshed OAuth
 token, or a `login`/`logout` that stores or deletes a slot — is serialized by the
@@ -3895,7 +3905,12 @@ mutations. The
 server still authenticates each tool call against the resolved origin. When no
 human credential exists at that origin, the first authenticated tool call
 returns `loginHint` with the origin and asks for `owenloop login --hub
-<origin>` before the tool-specific action runs. If a credential does exist at
+<origin>` before the tool-specific action runs. When macOS Keychain access is
+blocked by a host sandbox or fails with a Keychain backend error
+(`KeychainAccessError`), `owenloop mcp` still completes startup cleanly and
+surfaces the `KeychainAccessError` directly on tool calls (including both
+supported workarounds for sandboxed hosts) without appending the misleading
+generic `not logged in` prompt. If a credential does exist at
 an unintended origin and `create_agent` mints there, the stored agent token is
 revocable; explicit `--hub` and `OWENLOOP_HUB` remain available to avoid
 inference. Contrast this with [`agent new`](#agent-new--mint-an-agent-token-into-a-slot),

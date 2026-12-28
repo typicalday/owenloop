@@ -67,7 +67,19 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  chmodSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { owenloopConfigDir } from './config-dir.ts';
@@ -460,49 +472,163 @@ export interface MacosSecurityCommand {
 
 export type MacosSecurityRunner = (command: MacosSecurityCommand) => string;
 
+export type KeychainAccessErrorReason = 'sandbox-blocked' | 'backend-failed';
+
+/**
+ * Typed error thrown when the local Keychain backend cannot be accessed (for
+ * example, when a host sandbox blocks macOS Keychain IPC or Keychain files) or
+ * fails with a backend error. Always strictly secret-free.
+ */
+export class KeychainAccessError extends Error {
+  readonly reason: KeychainAccessErrorReason;
+  readonly operation: string;
+
+  constructor(reason: KeychainAccessErrorReason, operation: string, message: string) {
+    super(message);
+    this.name = 'KeychainAccessError';
+    this.reason = reason;
+    this.operation = operation;
+  }
+}
+
+export type MacosKeychainPathKind = 'dir' | 'file';
+export type MacosKeychainPathProbe = (path: string, kind: MacosKeychainPathKind) => void;
+
+export interface MacosKeychainOpts {
+  /** Caller-supplied env used to derive `$HOME/Library/Keychains` (never `process.env`). */
+  env?: Record<string, string | undefined>;
+  /** Injectable filesystem readability probe for hermetic unit tests. */
+  probeKeychainPath?: MacosKeychainPathProbe;
+}
+
 const runMacosSecurity: MacosSecurityRunner = (command) => {
   if (command.captureStdout === true) {
     return execFileSync('security', command.args, {
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
   }
+  if (command.input === undefined) {
+    execFileSync('security', command.args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    return '';
+  }
   execFileSync('security', command.args, {
-    ...(command.input === undefined ? {} : { input: command.input }),
-    stdio: command.input === undefined ? 'ignore' : ['pipe', 'ignore', 'ignore'],
+    input: command.input,
+    stdio: ['pipe', 'ignore', 'ignore'],
   });
   return '';
 };
 
+function macosSecurityStderr(error: unknown): string {
+  const stderr = (error as { stderr?: unknown } | null)?.stderr;
+  if (typeof stderr === 'string') return stderr;
+  if (Buffer.isBuffer(stderr)) return stderr.toString('utf8');
+  return '';
+}
+
+function isMacosSecuritySubsystemFailure(error: unknown): boolean {
+  return macosSecurityStderr(error).includes('SecKeychainSearchCreateFromAttributes');
+}
+
+function defaultProbeKeychainPath(path: string, kind: MacosKeychainPathKind): void {
+  if (kind === 'dir') {
+    readdirSync(path);
+    return;
+  }
+  accessSync(path, fsConstants.R_OK);
+}
+
+function isMacosKeychainPathBlocked(
+  env: Record<string, string | undefined> | undefined,
+  probePath: MacosKeychainPathProbe,
+): boolean {
+  const rawHome = env?.HOME;
+  const home = typeof rawHome === 'string' && rawHome.trim() !== '' ? rawHome : undefined;
+  if (home === undefined) return false;
+  const keychainsDir = join(home, 'Library', 'Keychains');
+  const isPermissionDenied = (err: unknown): boolean => {
+    const code = (err as { code?: unknown } | null)?.code;
+    return code === 'EPERM' || code === 'EACCES';
+  };
+  try {
+    probePath(keychainsDir, 'dir');
+  } catch (err) {
+    return isPermissionDenied(err);
+  }
+  try {
+    probePath(join(keychainsDir, 'login.keychain-db'), 'file');
+  } catch (err) {
+    return isPermissionDenied(err);
+  }
+  return false;
+}
+
+function formatMacosKeychainBlockedMessage(operation: string, origin?: string): string {
+  const target = origin ?? '<origin>';
+  return (
+    `macOS Keychain ${operation} blocked by host sandbox (unable to access macOS Keychain). ` +
+    `Use the hosted Remote/Cloud MCP endpoint (${target}/mcp via OAuth), or run ` +
+    `\`OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub ${target}\` in a terminal and set ` +
+    `\`OWENLOOP_NO_KEYCHAIN=1\` for the sandboxed MCP host to use the 0600 file store.`
+  );
+}
+
 function macosSecurityFailure(operation: string, error: unknown): never {
-  const detail = error as { status?: unknown; signal?: unknown; code?: unknown };
+  const detail = (error ?? {}) as { status?: unknown; signal?: unknown; code?: unknown };
   if (typeof detail.status === 'number') {
-    throw new Error(`macOS Keychain ${operation} failed: security exited with status ${detail.status}`);
+    throw new KeychainAccessError(
+      'backend-failed',
+      operation,
+      `macOS Keychain ${operation} failed: security exited with status ${detail.status}`,
+    );
   }
   if (typeof detail.signal === 'string') {
-    throw new Error(`macOS Keychain ${operation} failed: security terminated by signal ${detail.signal}`);
+    throw new KeychainAccessError(
+      'backend-failed',
+      operation,
+      `macOS Keychain ${operation} failed: security terminated by signal ${detail.signal}`,
+    );
   }
   const code = typeof detail.code === 'string' ? detail.code : 'unknown error';
-  throw new Error(`macOS Keychain ${operation} failed: security could not be run (${code})`);
+  throw new KeychainAccessError(
+    'backend-failed',
+    operation,
+    `macOS Keychain ${operation} failed: security could not be run (${code})`,
+  );
 }
 
 /**
  * Build the macOS generic-password backend around an injectable `security`
- * command runner. Status 44 (`errSecItemNotFound`) alone means absence. Every
- * other exit, signal, or start failure is a stable, secret-free error.
+ * command runner. Status 44 (`errSecItemNotFound`) means absence only when the
+ * macOS Keychain is accessible; when `security` reports a Keychain-subsystem
+ * failure (`SecKeychainSearchCreateFromAttributes`) or the Keychain paths under
+ * `opts.env.HOME` fail with `EPERM`/`EACCES`, status 44 throws a secret-free
+ * `KeychainAccessError('sandbox-blocked', ...)`. Every other exit, signal, or
+ * start failure throws a stable, secret-free `KeychainAccessError('backend-failed', ...)`.
  */
-export function macosKeychain(runner: MacosSecurityRunner = runMacosSecurity): Keychain {
+export function macosKeychain(runner: MacosSecurityRunner = runMacosSecurity, opts?: MacosKeychainOpts): Keychain {
+  const probe = opts?.probeKeychainPath ?? defaultProbeKeychainPath;
+  const isSandboxBlocked = (error: unknown): boolean =>
+    isMacosSecuritySubsystemFailure(error) || isMacosKeychainPathBlocked(opts?.env, probe);
   return {
     get(service: string, account: string): string | null {
       try {
-	const out = runner({
-	  args: ['find-generic-password', '-s', service, '-a', account, '-w'],
-	  captureStdout: true,
+        const out = runner({
+          args: ['find-generic-password', '-s', service, '-a', account, '-w'],
+          captureStdout: true,
         });
         return out.replace(/\n$/, '');
       } catch (error) {
-	if ((error as { status?: unknown }).status === 44) return null;
-	return macosSecurityFailure('lookup', error);
+        if ((error as { status?: unknown } | null)?.status === 44) {
+          if (isSandboxBlocked(error)) {
+            throw new KeychainAccessError('sandbox-blocked', 'lookup', formatMacosKeychainBlockedMessage('lookup'));
+          }
+          return null;
+        }
+        return macosSecurityFailure('lookup', error);
       }
     },
     set(service: string, account: string, value: string): void {
@@ -513,17 +639,22 @@ export function macosKeychain(runner: MacosSecurityRunner = runMacosSecurity): K
       const sq = (s: string): string => `'${s.replace(/\\/g, '\\\\').replace(/'/g, `'\\''`)}'`;
       const cmd = `add-generic-password -U -s ${sq(service)} -a ${sq(account)} -w ${sq(value)}\n`;
       try {
-	runner({ args: ['-i'], input: cmd });
+        runner({ args: ['-i'], input: cmd });
       } catch (error) {
-	return macosSecurityFailure('write', error);
+        return macosSecurityFailure('write', error);
       }
     },
     delete(service: string, account: string): void {
       try {
-	runner({ args: ['delete-generic-password', '-s', service, '-a', account] });
+        runner({ args: ['delete-generic-password', '-s', service, '-a', account] });
       } catch (error) {
-	if ((error as { status?: unknown }).status === 44) return;
-	return macosSecurityFailure('delete', error);
+        if ((error as { status?: unknown } | null)?.status === 44) {
+          if (isSandboxBlocked(error)) {
+            throw new KeychainAccessError('sandbox-blocked', 'delete', formatMacosKeychainBlockedMessage('delete'));
+          }
+          return;
+        }
+        return macosSecurityFailure('delete', error);
       }
     },
   };
@@ -536,10 +667,13 @@ export function macosKeychain(runner: MacosSecurityRunner = runMacosSecurity): K
  * override is removed. An injected backend remains available on every platform;
  * otherwise only macOS has a platform backend.
  */
-export function resolveLocalKeychain(injected?: Keychain): Keychain | undefined {
+export function resolveLocalKeychain(
+  injected?: Keychain,
+  env?: Record<string, string | undefined>,
+): Keychain | undefined {
   if (injected !== undefined) return injected;
   if (process.platform !== 'darwin') return undefined;
-  return macosKeychain();
+  return macosKeychain(runMacosSecurity, env === undefined ? undefined : { env });
 }
 
 /**
@@ -549,7 +683,7 @@ export function resolveLocalKeychain(injected?: Keychain): Keychain | undefined 
  */
 export function defaultKeychain(env: Record<string, string | undefined>): Keychain | undefined {
   if (env.OWENLOOP_NO_KEYCHAIN === '1') return undefined;
-  return resolveLocalKeychain();
+  return resolveLocalKeychain(undefined, env);
 }
 
 /**
@@ -767,8 +901,9 @@ export type ReadStoredCredentialOpts = CredentialSlotSelector & {
  * **An authoritative backend failure throws instead of returning `null`.** For
  * `OWENLOOP_CREDENTIAL_COMMAND`, a nonzero exit, timeout, empty output, or
  * malformed credential is a loud error naming the origin and slot. For the
- * macOS Keychain, every `security` failure except status 44 is a stable,
- * secret-free error. Neither backend falls through to a stale file entry.
+ * macOS Keychain, sandbox-blocked status 44 and every other `security` failure
+ * throw a stable, secret-free `KeychainAccessError`. Neither backend falls
+ * through to a stale file entry.
  */
 export function readStoredCredential(origin: string, opts: ReadStoredCredentialOpts): Credential | null {
   const env = opts.env ?? process.env;
@@ -782,7 +917,19 @@ export function readStoredCredential(origin: string, opts: ReadStoredCredentialO
     return runCredentialCommand(backend.command, env, key, slot);
   }
   if (backend.kind === 'keychain') {
-    const raw = backend.kc.get(keychainServiceFor(key), slot);
+    let raw: string | null;
+    try {
+      raw = backend.kc.get(keychainServiceFor(key), slot);
+    } catch (error) {
+      if (error instanceof KeychainAccessError && error.reason === 'sandbox-blocked') {
+        throw new KeychainAccessError(
+          'sandbox-blocked',
+          error.operation,
+          formatMacosKeychainBlockedMessage(error.operation, key),
+        );
+      }
+      throw error;
+    }
     if (!raw) return null;
     let decoded: unknown;
     try {

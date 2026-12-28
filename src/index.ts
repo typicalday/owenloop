@@ -174,8 +174,8 @@ export type {
   WorkflowInterfaceClaim,
   WorkflowInterfaceSignature,
 } from './implements.ts';
-export { credentialSlot, hashDefForHub, keychainServiceFor, normalizeOrigin, readStoredCredential } from './hub.ts';
-export type { Credential, CredentialSlotSelector, Keychain, ReadStoredCredentialOpts } from './hub.ts';
+export { KeychainAccessError, credentialSlot, hashDefForHub, keychainServiceFor, normalizeOrigin, readStoredCredential } from './hub.ts';
+export type { Credential, CredentialSlotSelector, Keychain, KeychainAccessErrorReason, ReadStoredCredentialOpts } from './hub.ts';
 export type { DefLoadFailure } from './defs.ts';
 
 export { deleteCredential, ensureFreshOAuth, storeCredential } from './credentials.ts';
