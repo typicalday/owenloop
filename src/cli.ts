@@ -470,6 +470,8 @@ interface Args {
   options: Map<string, string[]>;
   /** Non-boolean options written without `=<value>` or a following value token. */
   missingOptionValues: Set<string>;
+  /** Options written with an explicit `=<value>` assignment (`--flag=...`). */
+  explicitOptionValues: Set<string>;
 }
 
 /**
@@ -510,12 +512,14 @@ const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   'relay',
   'approve',
   'preview-token-stdin',
+  'no-keychain',
 ]);
 
 function parseArgs(argv: string[]): Args {
   const positionals: string[] = [];
   const options = new Map<string, string[]>();
   const missingOptionValues = new Set<string>();
+  const explicitOptionValues = new Set<string>();
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string;
     if (a.startsWith('--')) {
@@ -525,6 +529,7 @@ function parseArgs(argv: string[]): Args {
       if (eq >= 0) {
         val = key.slice(eq + 1);
         key = key.slice(0, eq);
+        explicitOptionValues.add(key);
       } else if (BOOLEAN_FLAGS.has(key)) {
         val = 'true'; // never consume the next token for a known-boolean flag
       } else if (i + 1 < argv.length && !(argv[i + 1] as string).startsWith('--')) {
@@ -540,7 +545,7 @@ function parseArgs(argv: string[]): Args {
       positionals.push(a);
     }
   }
-  return { positionals, options, missingOptionValues };
+  return { positionals, options, missingOptionValues, explicitOptionValues };
 }
 
 const last = (args: Args, key: string): string | undefined => {
@@ -3060,7 +3065,7 @@ ${' '.repeat(41)}dry-run or collect superseded content-addressed store objects
   trust sync [--hub <url>] [--as <slot>] pull hub enrollments, verify against local org-root.pub, and cache locally
   trust allow-signer --key <pubkey-path|line|-> --principal <name>
                                          add a trusted bundle publisher key to allowed_signers
-  login [--hub <url>] [--with-token] [--as <slot>]   authenticate the CLI against a hub, verified via whoami (loopback OAuth, or --with-token from stdin)
+  login [--hub <url>] [--with-token] [--as <slot>] [--no-keychain]   authenticate the CLI against a hub, verified via whoami (loopback OAuth, or --with-token from stdin; --no-keychain uses the 0600 file store)
   logout [--hub <url>] [--as <slot>]     delete the stored credential for a hub in one slot
   connect [--hub <url>] [--as <slot>]    bind this project to a hub and verify the stored credential (whoami)
   push [<defName>...] [--bundle <bundle.wnlp>] [--force] [--dry-run] [--hub <origin>] [--as <slot>] [--map <authored>=<org>]
@@ -3128,7 +3133,7 @@ ${' '.repeat(41)}replace a harness's hub model snapshot (human admin credential)
     roster sync [--hub <url>] [--as agent|agent:<account>]
 ${' '.repeat(41)}refresh the local hub-rosters cache with an agent credential
   enrollments [--hub <url>]               verify the hub's relayed enrollment grants and revocations
-  mcp [--hub <url>]                       serve the hub control plane over stdio MCP (spawned by MCP hosts, not run by humans)
+  mcp [--hub <url>] [--no-keychain]       serve the hub control plane over stdio MCP (spawned by MCP hosts, not run by humans; --no-keychain reads the 0600 file store)
   work <subcommand> [args]                run execution-side shift/hold/exec/agent-run/... commands
   shift start|list|status|add|remove|next|logs|end [args]  run, inspect, tail logs, and update local Unix-socket shift daemons
   host init|start|status|install|uninstall|approve|revoke [args]  run and configure the standing host supervisor and host-policy.json ceiling
@@ -3215,7 +3220,7 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['add', cmdOpts('recover', 'global')],
   ['bundle', cmdOpts('output', 'keep', 'yes', 'global')],
   ['operations', cmdOpts('lock', 'json', 'hub', 'project', 'operation', 'ttl-ms', 'preview-token-file', 'preview-token-stdin', 'preview-id', 'preview-digest', 'approval-id', 'approve', 'expected-previous-revision', 'target-revision', 'expected-current-revision', 'reason', 'idempotency-key', 'host-policy', 'host-bindings', 'capabilities')],
-  ['login', cmdOpts('hub', 'with-token', 'as')],
+  ['login', cmdOpts('hub', 'with-token', 'as', 'no-keychain')],
   ['logout', cmdOpts('hub', 'as')],
   ['connect', cmdOpts('hub', 'as')],
   ['publish', cmdOpts('unsigned', 'output', 'source', 'hub')],
@@ -3244,7 +3249,7 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['quota', cmdOpts('refresh', 'json')],
   ['roster', cmdOpts('hub', 'crew', 'candidate', 'display-name', 'model', 'as', 'resolve')],
   ['enrollments', cmdOpts('hub')],
-  ['mcp', cmdOpts('hub')],
+  ['mcp', cmdOpts('hub', 'no-keychain')],
   ['work', cmdOpts()],
   ['shift', cmdOpts('all', 'origin', 'as', 'name', 'shift', 'scope', 'standalone', 'cap', 'max-agents', 'exec-reserve', 'local-queue-hold', 'disk-floor', 'workflow', 'poll-interval', 'once', 'cache-dir', 'state-dir', 'log-dir', 'log-max-age', 'work-root', 'serve-commands', 'wait')],
   ['host', cmdOpts('policy', 'as', 'origin', 'steps', 'github-auth', 'dry-run')],
@@ -6122,12 +6127,27 @@ async function verifyCredential(
  * `storeCredential`'s own throw kept as the invariant backstop for any other
  * write path.
  */
+function withNoKeychainOverride(io: CliIO, args: Args, command: 'login' | 'mcp'): CliIO {
+  if (args.explicitOptionValues.has('no-keychain')) {
+    throw new CliError(`owenloop ${command}: --no-keychain is a boolean flag and does not take a value`);
+  }
+  if (args.positionals.length > 1) {
+    throw new CliError(`owenloop ${command}: unexpected argument '${args.positionals[1]}'`);
+  }
+  if (!flag(args, 'no-keychain')) return io;
+  return {
+    ...io,
+    env: { ...io.env, OWENLOOP_NO_KEYCHAIN: '1' },
+  };
+}
+
 async function dispatchLogin(io: CliIO, args: Args): Promise<number> {
-  const origin = resolveHub(io, args);
+  const effectiveIo = withNoKeychainOverride(io, args, 'login');
+  const origin = resolveHub(effectiveIo, args);
   const asked = resolveSlot(args);
   const asGiven = last(args, 'as') !== undefined;
 
-  if (externalCredentialCommand(io.env) !== undefined) {
+  if (externalCredentialCommand(effectiveIo.env) !== undefined) {
     throw new CliError(
       'an external credential command is configured (OWENLOOP_CREDENTIAL_COMMAND), so it — not the ' +
         'local store — supplies credentials for this hub; unset it to use `owenloop login`',
@@ -6135,7 +6155,7 @@ async function dispatchLogin(io: CliIO, args: Args): Promise<number> {
   }
 
   if (flag(args, 'with-token')) {
-    const readStdin = io.readStdin ?? defaultReadStdin;
+    const readStdin = effectiveIo.readStdin ?? defaultReadStdin;
     const token = (await readStdin()).trim();
     if (token === '') throw new CliError('no token on stdin (pipe the token in, e.g. `pbpaste | owenloop login --with-token`)');
     let cred: Credential;
@@ -6155,15 +6175,15 @@ async function dispatchLogin(io: CliIO, args: Args): Promise<number> {
       );
     }
     const slot: CredentialSlotSelector = cred.kind === 'agent' ? { principal: 'agent', ...(asked.principal === 'agent' && asked.account !== undefined ? { account: asked.account } : {}) } : { principal: 'human' };
-    const existed = readCredential(io, origin, slot) !== null;
-    const { identity } = await verifyCredential(io, origin, slot, cred); // never store an unverified token
-    const storage = await storeCredential(io, origin, slot, cred);
+    const existed = readCredential(effectiveIo, origin, slot) !== null;
+    const { identity } = await verifyCredential(effectiveIo, origin, slot, cred); // never store an unverified token
+    const storage = await storeCredential(effectiveIo, origin, slot, cred);
     try {
-      writeGlobalConfig(globalConfigPath(workflowHome(io)), { version: 1, hub: origin });
+      writeGlobalConfig(globalConfigPath(workflowHome(effectiveIo)), { version: 1, hub: origin });
     } catch (e) {
-      io.err(`warning: could not write ~/.owenloop/config.json (${(e as Error).message}) — \`owenloop mcp\` will fall back to other origin sources`);
+      effectiveIo.err(`warning: could not write ~/.owenloop/config.json (${(e as Error).message}) — \`owenloop mcp\` will fall back to other origin sources`);
     }
-    print(io, {
+    print(effectiveIo, {
       ok: true,
       hub: origin,
       kind: cred.kind,
@@ -6185,13 +6205,13 @@ async function dispatchLogin(io: CliIO, args: Args): Promise<number> {
       `the loopback OAuth login produces a human credential and cannot be stored in the \`${credentialSlot(asked)}\` slot — drop \`--as\`, or use \`login --with-token\` with an \`olp_\` agent token`,
     );
   }
-  const r = await runLoopbackOAuth(io, origin);
+  const r = await runLoopbackOAuth(effectiveIo, origin);
   try {
-    writeGlobalConfig(globalConfigPath(workflowHome(io)), { version: 1, hub: origin });
+    writeGlobalConfig(globalConfigPath(workflowHome(effectiveIo)), { version: 1, hub: origin });
   } catch (e) {
-    io.err(`warning: could not write ~/.owenloop/config.json (${(e as Error).message}) — \`owenloop mcp\` will fall back to other origin sources`);
+    effectiveIo.err(`warning: could not write ~/.owenloop/config.json (${(e as Error).message}) — \`owenloop mcp\` will fall back to other origin sources`);
   }
-  print(io, {
+  print(effectiveIo, {
     ok: true,
     hub: origin,
     kind: r.cred.kind,
@@ -8256,7 +8276,8 @@ async function dispatchInstance(io: CliIO, args: Args): Promise<number> {
  * `src/mcp/serve.ts`; this stays a two-line dispatch like every other verb.
  */
 async function dispatchMcp(io: CliIO, args: Args): Promise<number> {
-  return runMcpCommand(io, { hubFlag: last(args, 'hub') });
+  const effectiveIo = withNoKeychainOverride(io, args, 'mcp');
+  return runMcpCommand(effectiveIo, { hubFlag: last(args, 'hub') });
 }
 
 /** POST opaque bundle/sidecar bytes with the same one-refresh auth contract as JSON hub calls. */
