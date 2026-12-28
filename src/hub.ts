@@ -571,8 +571,8 @@ function formatMacosKeychainBlockedMessage(operation: string, origin?: string): 
   return (
     `macOS Keychain ${operation} blocked by host sandbox (unable to access macOS Keychain). ` +
     `Use the hosted Remote/Cloud MCP endpoint (${target}/mcp via OAuth), or run ` +
-    `\`OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub ${target}\` in a terminal and set ` +
-    `\`OWENLOOP_NO_KEYCHAIN=1\` for the sandboxed MCP host to use the 0600 file store.`
+    `\`owenloop login --no-keychain --hub ${target}\` in a terminal and pass \`--no-keychain\` ` +
+    `(or set \`OWENLOOP_NO_KEYCHAIN=1\`) to \`owenloop mcp\` to use the 0600 file store.`
   );
 }
 
