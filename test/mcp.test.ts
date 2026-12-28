@@ -41,7 +41,7 @@ import type { SshProcessAdapter } from '../src/crypto/ssh.ts';
 import { mainAsync } from '../src/cli.ts';
 import type { CliIO } from '../src/cli.ts';
 import { storeCredential } from '../src/credentials.ts';
-import { DEFAULT_HUB } from '../src/hub.ts';
+import { DEFAULT_HUB, macosKeychain } from '../src/hub.ts';
 import type { Credential } from '../src/hub.ts';
 import { globalConfigPath, writeGlobalConfig } from '../src/global-config.ts';
 import { resolveMcpOrigin, resolveRepoScope } from '../src/mcp/serve.ts';
@@ -1216,6 +1216,114 @@ test('mcp: with NO stored credential a tool call returns a non-interactive login
   assert.equal(frames[1]!.result!.isError, true);
   assert.match(frames[1]!.result!.content![0]!.text, /owenloop login --hub http:\/\/127\.0\.0\.1:9/);
   assert.equal(t.openedUrls.length, 0, 'the browser was never opened (non-interactive)');
+});
+
+test('mcp: genuine macOS Keychain status-44 absence still returns the standard loginHint', async () => {
+  const throwingFetch = (async () => {
+    throw new Error('network must not be touched on an auth failure');
+  }) as typeof globalThis.fetch;
+  const t = makeIo({ fetch: throwingFetch });
+  t.io.keychain = macosKeychain(
+    () => {
+      throw Object.assign(new Error('not found'), {
+        status: 44,
+        stderr: 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n',
+      });
+    },
+    { env: t.io.env, probeKeychainPath: () => {} },
+  );
+
+  const { code, frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [INIT, call(3, 'whats_next', { workflow: 'wf' })]);
+  assert.equal(code, 0);
+  assert.equal(frames[1]!.result!.isError, true);
+  assert.equal(
+    frames[1]!.result!.content![0]!.text,
+    `not logged in to ${ORIGIN} — run \`owenloop login --hub ${ORIGIN}\` in a terminal, then retry`,
+  );
+  assert.equal(t.openedUrls.length, 0);
+});
+
+test('mcp: sandbox-blocked macOS Keychain (Case B: EPERM on ~/Library/Keychains) starts cleanly and surfaces actionable workarounds without loginHint', async () => {
+  const throwingFetch = (async () => {
+    throw new Error('network must not be touched when Keychain is sandbox-blocked');
+  }) as typeof globalThis.fetch;
+  const t = makeIo({ fetch: throwingFetch });
+  t.io.keychain = macosKeychain(
+    () => {
+      throw Object.assign(new Error('not found'), {
+        status: 44,
+        stdout: 'olp_never_leak_stdout',
+        stderr: 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n',
+      });
+    },
+    {
+      env: t.io.env,
+      probeKeychainPath: () => {
+        throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+      },
+    },
+  );
+
+  const { code, frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [INIT, call(3, 'whats_next', { workflow: 'wf' })]);
+  assert.equal(code, 0);
+  assert.ok(frames[0]!.result?.serverInfo, 'initialize completes cleanly even when Keychain is sandbox-blocked');
+  assert.equal(frames[1]!.result!.isError, true);
+  const text = frames[1]!.result!.content![0]!.text;
+  assert.match(text, /macOS Keychain lookup blocked by host sandbox/);
+  assert.ok(text.includes(`${ORIGIN}/mcp via OAuth`), `expected Remote/Cloud MCP workaround, got: ${text}`);
+  assert.ok(text.includes(`OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub ${ORIGIN}`), `expected NO_KEYCHAIN login workaround, got: ${text}`);
+  assert.ok(text.includes('OWENLOOP_NO_KEYCHAIN=1'), `expected NO_KEYCHAIN host env workaround, got: ${text}`);
+  assert.doesNotMatch(text, /not logged in to/);
+  assert.equal(text.includes('olp_never_leak_stdout'), false);
+  assert.equal(t.openedUrls.length, 0);
+});
+
+test('mcp: sandbox-blocked macOS Keychain (Case A: SecKeychainSearchCreateFromAttributes stderr) surfaces actionable workarounds without loginHint', async () => {
+  const throwingFetch = (async () => {
+    throw new Error('network must not be touched when Keychain is sandbox-blocked');
+  }) as typeof globalThis.fetch;
+  const t = makeIo({ fetch: throwingFetch });
+  t.io.keychain = macosKeychain(
+    () => {
+      throw Object.assign(new Error('not found'), {
+        status: 44,
+        stdout: 'mcpat_never_leak_stdout',
+        stderr: 'security: SecKeychainSearchCreateFromAttributes: One or more parameters passed to a function were not valid.\n',
+      });
+    },
+    { env: t.io.env, probeKeychainPath: () => {} },
+  );
+
+  const { code, frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [INIT, call(3, 'whats_next', { workflow: 'wf' })]);
+  assert.equal(code, 0);
+  assert.ok(frames[0]!.result?.serverInfo, 'initialize completes cleanly even when SecurityServer IPC is blocked');
+  assert.equal(frames[1]!.result!.isError, true);
+  const text = frames[1]!.result!.content![0]!.text;
+  assert.match(text, /macOS Keychain lookup blocked by host sandbox/);
+  assert.ok(text.includes(`${ORIGIN}/mcp via OAuth`));
+  assert.ok(text.includes(`OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub ${ORIGIN}`));
+  assert.doesNotMatch(text, /not logged in to/);
+  assert.equal(text.includes('mcpat_never_leak_stdout'), false);
+  assert.equal(text.includes('SecKeychainSearchCreateFromAttributes'), false);
+  assert.equal(t.openedUrls.length, 0);
+});
+
+test('mcp: non-sandbox KeychainAccessError (backend-failed) surfaces directly without appending loginHint', async () => {
+  const throwingFetch = (async () => {
+    throw new Error('network must not be touched on Keychain backend failure');
+  }) as typeof globalThis.fetch;
+  const t = makeIo({ fetch: throwingFetch });
+  t.io.keychain = macosKeychain(() => {
+    throw Object.assign(new Error('backend secret'), { status: 45 });
+  });
+
+  const { code, frames } = await driveMcp(t, ['mcp', '--hub', ORIGIN], [INIT, call(3, 'whats_next', { workflow: 'wf' })]);
+  assert.equal(code, 0);
+  assert.equal(frames[1]!.result!.isError, true);
+  const text = frames[1]!.result!.content![0]!.text;
+  assert.equal(text, 'macOS Keychain lookup failed: security exited with status 45');
+  assert.doesNotMatch(text, /not logged in to/);
+  assert.equal(t.openedUrls.length, 0);
 });
 
 // ---- refresh exactly once ---------------------------------------------------

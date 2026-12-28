@@ -25,6 +25,7 @@ import {
   credentialFilePath,
   hashDefForHub,
   hubBindingPath,
+  KeychainAccessError,
   listStoredHubOrigins,
   macosKeychain,
   normalizeOrigin,
@@ -33,6 +34,7 @@ import {
   randomState,
   readCredentialFile,
   readHubBinding,
+  readStoredCredential,
   resolveEndpoint,
   writeCredentialFile,
   writeFileAtomic,
@@ -40,6 +42,7 @@ import {
 } from '../src/hub.ts';
 import type { Credential, HubBinding, WorkflowSummary } from '../src/hub.ts';
 import { DefError, hashDef, loadDefsRaw, parseDef } from '../src/defs.ts';
+import { KeychainAccessError as BarrelKeychainAccessError } from '../src/index.ts';
 import { fakeKeychain } from './hubkit.ts';
 
 // ---- origin normalization ----------------------------------------------------
@@ -237,11 +240,363 @@ test('macosKeychain write failures remain secret-free', () => {
   assert.throws(
     () => keychain.set(service, account, credential),
     (error: unknown) =>
-      error instanceof Error
+      error instanceof KeychainAccessError
+      && error.reason === 'backend-failed'
+      && error.operation === 'write'
       && error.message === 'macOS Keychain write failed: security exited with status 1'
       && !error.message.includes(service)
       && !error.message.includes(account)
       && !error.message.includes(credential),
+  );
+});
+
+test('macosKeychain status 44 with accessible, absent, or unconfigured Keychain path still returns null', () => {
+  const fixtureHome = join(tmpdir(), 'owenloop-kc-accessible');
+  const probed: Array<{ path: string; kind: string }> = [];
+  const accessible = macosKeychain(
+    () => {
+      throw Object.assign(new Error('not found'), {
+        status: 44,
+        stderr: 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n',
+      });
+    },
+    {
+      env: { HOME: fixtureHome },
+      probeKeychainPath: (path, kind) => {
+        probed.push({ path, kind });
+      },
+    },
+  );
+  assert.equal(accessible.get('service', 'account'), null);
+  assert.deepEqual(probed, [
+    { path: join(fixtureHome, 'Library', 'Keychains'), kind: 'dir' },
+    { path: join(fixtureHome, 'Library', 'Keychains', 'login.keychain-db'), kind: 'file' },
+  ]);
+
+  // ENOENT / ENOTDIR on the Keychains directory or ENOENT on login.keychain-db is not a sandbox block.
+  for (const code of ['ENOENT', 'ENOTDIR']) {
+    const missingDir = macosKeychain(
+      () => {
+        throw Object.assign(new Error('not found'), { status: 44 });
+      },
+      {
+        env: { HOME: fixtureHome },
+        probeKeychainPath: () => {
+          throw Object.assign(new Error(code), { code });
+        },
+      },
+    );
+    assert.equal(missingDir.get('service', 'account'), null);
+  }
+
+  const missingDb = macosKeychain(
+    () => {
+      throw Object.assign(new Error('not found'), { status: 44 });
+    },
+    {
+      env: { HOME: fixtureHome },
+      probeKeychainPath: (_path, kind) => {
+        if (kind === 'file') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+    },
+  );
+  assert.equal(missingDb.get('service', 'account'), null);
+
+  // Absent or blank env.HOME never consults process.env.HOME or calls probeKeychainPath.
+  for (const env of [undefined, {}, { HOME: '' }, { HOME: '   ' }]) {
+    let probeCalls = 0;
+    const noHome = macosKeychain(
+      () => {
+        throw Object.assign(new Error('not found'), { status: 44 });
+      },
+      {
+        env,
+        probeKeychainPath: () => {
+          probeCalls += 1;
+          throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+        },
+      },
+    );
+    assert.equal(noHome.get('service', 'account'), null);
+    assert.equal(probeCalls, 0);
+  }
+});
+
+test('macosKeychain status 44 with EPERM or EACCES on $HOME/Library/Keychains or login.keychain-db throws sandbox-blocked KeychainAccessError', () => {
+  const fixtureHome = join(tmpdir(), 'owenloop-kc-sandbox-home');
+  for (const code of ['EPERM', 'EACCES'] as const) {
+    const probedPaths: Array<{ path: string; kind: string }> = [];
+    const blockedDir = macosKeychain(
+      () => {
+        throw Object.assign(new Error('not found'), {
+          status: 44,
+          stderr: 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n',
+        });
+      },
+      {
+        env: { HOME: fixtureHome },
+        probeKeychainPath: (path, kind) => {
+          probedPaths.push({ path, kind });
+          throw Object.assign(new Error(`${code} denied`), { code });
+        },
+      },
+    );
+    assert.throws(
+      () => blockedDir.get('service-secret', 'account-secret'),
+      (error: unknown) =>
+        error instanceof KeychainAccessError
+        && error instanceof BarrelKeychainAccessError
+        && error.reason === 'sandbox-blocked'
+        && error.operation === 'lookup'
+        && error.message.includes('macOS Keychain lookup blocked by host sandbox')
+        && error.message.includes('<origin>/mcp via OAuth')
+        && error.message.includes('OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub <origin>')
+        && error.message.includes('OWENLOOP_NO_KEYCHAIN=1')
+        && !error.message.includes('service-secret')
+        && !error.message.includes('account-secret'),
+    );
+    assert.deepEqual(probedPaths, [{ path: join(fixtureHome, 'Library', 'Keychains'), kind: 'dir' }]);
+  }
+
+  for (const code of ['EPERM', 'EACCES'] as const) {
+    const probedPaths: Array<{ path: string; kind: string }> = [];
+    const blockedDb = macosKeychain(
+      () => {
+        throw Object.assign(new Error('not found'), { status: 44 });
+      },
+      {
+        env: { HOME: fixtureHome },
+        probeKeychainPath: (path, kind) => {
+          probedPaths.push({ path, kind });
+          if (kind === 'file') throw Object.assign(new Error(`${code} denied`), { code });
+        },
+      },
+    );
+    assert.throws(
+      () => blockedDb.get('service', 'account'),
+      (error: unknown) =>
+        error instanceof KeychainAccessError
+        && error.reason === 'sandbox-blocked'
+        && error.operation === 'lookup'
+        && error.message.includes('blocked by host sandbox'),
+    );
+    assert.deepEqual(probedPaths, [
+      { path: join(fixtureHome, 'Library', 'Keychains'), kind: 'dir' },
+      { path: join(fixtureHome, 'Library', 'Keychains', 'login.keychain-db'), kind: 'file' },
+    ]);
+  }
+});
+
+test('macosKeychain status 44 with SecKeychainSearchCreateFromAttributes stderr (string or Buffer) throws sandbox-blocked KeychainAccessError even when Keychain path is readable', () => {
+  const fixtureHome = join(tmpdir(), 'owenloop-kc-mach-denied');
+  const stderrText =
+    'security: SecKeychainSearchCreateFromAttributes: One or more parameters passed to a function were not valid.\n';
+
+  for (const stderr of [stderrText, Buffer.from(stderrText, 'utf8')]) {
+    const blocked = macosKeychain(
+      () => {
+        throw Object.assign(new Error('not found'), { status: 44, stderr });
+      },
+      {
+        env: { HOME: fixtureHome },
+        probeKeychainPath: () => {
+          // Path is readable — Case A (Mach IPC denied) must still be caught via stderr.
+        },
+      },
+    );
+    assert.throws(
+      () => blocked.get('service-secret', 'account-secret'),
+      (error: unknown) =>
+        error instanceof KeychainAccessError
+        && error.reason === 'sandbox-blocked'
+        && error.operation === 'lookup'
+        && error.message.includes('macOS Keychain lookup blocked by host sandbox')
+        && error.message.includes('<origin>/mcp via OAuth')
+        && error.message.includes('OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub <origin>')
+        && !error.message.includes('SecKeychainSearchCreateFromAttributes')
+        && !error.message.includes('service-secret')
+        && !error.message.includes('account-secret'),
+    );
+  }
+});
+
+test('macosKeychain sandbox-blocked errors never leak stdout, stderr, message, service, or account secrets', () => {
+  const secretStdout = 'olp_super_secret_stdout_token';
+  const secretStderr = 'SecKeychainSearchCreateFromAttributes leaked_stderr_secret_xyz';
+  const secretMessage = 'wrapper_error_secret_abc';
+  const service = 'service_secret_123';
+  const account = 'account_secret_456';
+
+  const blockedCaseA = macosKeychain(() => {
+    throw Object.assign(new Error(secretMessage), {
+      status: 44,
+      stdout: secretStdout,
+      stderr: secretStderr,
+    });
+  });
+
+  assert.throws(
+    () => blockedCaseA.get(service, account),
+    (error: unknown) => {
+      assert.ok(error instanceof KeychainAccessError);
+      assert.equal(error.reason, 'sandbox-blocked');
+      for (const secret of [secretStdout, secretStderr, 'leaked_stderr_secret_xyz', secretMessage, service, account]) {
+        assert.equal(error.message.includes(secret), false, `error must not leak ${secret}`);
+      }
+      return true;
+    },
+  );
+
+  const blockedCaseB = macosKeychain(
+    () => {
+      throw Object.assign(new Error(secretMessage), {
+        status: 44,
+        stdout: secretStdout,
+        stderr: 'SecKeychainSearchCopyNext leaked_case_b_secret',
+      });
+    },
+    {
+      env: { HOME: join(tmpdir(), 'owenloop-kc-secret-hygiene') },
+      probeKeychainPath: () => {
+        throw Object.assign(new Error('eperm_secret_detail'), { code: 'EPERM' });
+      },
+    },
+  );
+
+  assert.throws(
+    () => blockedCaseB.get(service, account),
+    (error: unknown) => {
+      assert.ok(error instanceof KeychainAccessError);
+      assert.equal(error.reason, 'sandbox-blocked');
+      for (const secret of [secretStdout, 'leaked_case_b_secret', 'eperm_secret_detail', secretMessage, service, account]) {
+        assert.equal(error.message.includes(secret), false, `error must not leak ${secret}`);
+      }
+      return true;
+    },
+  );
+});
+
+test('readStoredCredential enriches sandbox-blocked KeychainAccessError with normalized origin and never falls back to file store (REL-6)', () => {
+  const home = mkdtempSync(join(tmpdir(), 'owenloop-kc-rel6-'));
+  const env = { HOME: home };
+  const origin = 'https://hub.example.com/';
+  const normalized = 'https://hub.example.com';
+  const fileCred: Credential = { kind: 'oauth-pasted', accessToken: 'mcpat_file_store_secret' };
+  writeCredentialFile(credentialFilePath(env), {
+    version: 2,
+    hubs: { [normalized]: { human: fileCred } },
+  });
+
+  // Case A (SecurityServer Mach IPC denied) throws with normalized origin, never returns file credential.
+  const caseAKeychain = macosKeychain(
+    () => {
+      throw Object.assign(new Error('not found'), {
+        status: 44,
+        stderr: 'security: SecKeychainSearchCreateFromAttributes: One or more parameters passed to a function were not valid.\n',
+      });
+    },
+    { env, probeKeychainPath: () => {} },
+  );
+  assert.throws(
+    () => readStoredCredential(origin, { principal: 'human', env, keychain: caseAKeychain }),
+    (error: unknown) =>
+      error instanceof KeychainAccessError
+      && error.reason === 'sandbox-blocked'
+      && error.operation === 'lookup'
+      && error.message.includes(`${normalized}/mcp via OAuth`)
+      && error.message.includes(`OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub ${normalized}`)
+      && !error.message.includes('<origin>')
+      && !error.message.includes('mcpat_file_store_secret'),
+  );
+
+  // Case B ($HOME/Library/Keychains EPERM) throws with normalized origin, never returns file credential.
+  const caseBKeychain = macosKeychain(
+    () => {
+      throw Object.assign(new Error('not found'), { status: 44 });
+    },
+    {
+      env,
+      probeKeychainPath: () => {
+        throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+      },
+    },
+  );
+  assert.throws(
+    () => readStoredCredential(origin, { principal: 'human', env, keychain: caseBKeychain }),
+    (error: unknown) =>
+      error instanceof KeychainAccessError
+      && error.reason === 'sandbox-blocked'
+      && error.operation === 'lookup'
+      && error.message.includes(`${normalized}/mcp via OAuth`)
+      && error.message.includes(`OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub ${normalized}`)
+      && !error.message.includes('<origin>')
+      && !error.message.includes('mcpat_file_store_secret'),
+  );
+
+  // Genuine status-44 absence still returns null and never falls back to the file store (REL-6).
+  const genuineMissKeychain = macosKeychain(
+    () => {
+      throw Object.assign(new Error('not found'), {
+        status: 44,
+        stderr: 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n',
+      });
+    },
+    { env, probeKeychainPath: () => {} },
+  );
+  assert.equal(readStoredCredential(origin, { principal: 'human', env, keychain: genuineMissKeychain }), null);
+});
+
+test('macosKeychain delete fails closed on sandbox-blocked status 44 while remaining idempotent on genuine absence', () => {
+  const fixtureHome = join(tmpdir(), 'owenloop-kc-delete');
+  const genuineMiss = macosKeychain(
+    () => {
+      throw Object.assign(new Error('not found'), {
+        status: 44,
+        stderr: 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n',
+      });
+    },
+    { env: { HOME: fixtureHome }, probeKeychainPath: () => {} },
+  );
+  assert.doesNotThrow(() => genuineMiss.delete('service', 'account'));
+
+  const blockedCaseA = macosKeychain(
+    () => {
+      throw Object.assign(new Error('not found'), {
+        status: 44,
+        stderr: 'security: SecKeychainSearchCreateFromAttributes: One or more parameters passed to a function were not valid.\n',
+      });
+    },
+    { env: { HOME: fixtureHome }, probeKeychainPath: () => {} },
+  );
+  assert.throws(
+    () => blockedCaseA.delete('service-secret', 'account-secret'),
+    (error: unknown) =>
+      error instanceof KeychainAccessError
+      && error.reason === 'sandbox-blocked'
+      && error.operation === 'delete'
+      && error.message.includes('macOS Keychain delete blocked by host sandbox')
+      && !error.message.includes('service-secret')
+      && !error.message.includes('account-secret'),
+  );
+
+  const blockedCaseB = macosKeychain(
+    () => {
+      throw Object.assign(new Error('not found'), { status: 44 });
+    },
+    {
+      env: { HOME: fixtureHome },
+      probeKeychainPath: () => {
+        throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+      },
+    },
+  );
+  assert.throws(
+    () => blockedCaseB.delete('service-secret', 'account-secret'),
+    (error: unknown) =>
+      error instanceof KeychainAccessError
+      && error.reason === 'sandbox-blocked'
+      && error.operation === 'delete'
+      && error.message.includes('macOS Keychain delete blocked by host sandbox'),
   );
 });
 
