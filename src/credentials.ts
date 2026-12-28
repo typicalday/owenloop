@@ -220,7 +220,7 @@ export async function storeCredential(
 function deleteCredentialUnlocked(io: CredentialIO, origin: string, slot: CredentialSlotSelector): boolean {
   const account = credentialSlot(slot);
   let removed = false;
-  const kc = resolveLocalKeychain(io.keychain);
+  const kc = resolveLocalKeychain(io.keychain, io.env);
   const service = keychainServiceFor(origin);
   if (kc && kc.get(service, account) !== null) {
     kc.delete(service, account);
