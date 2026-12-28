@@ -451,6 +451,38 @@ test('COMMAND_OPTIONS covers exactly the commands USAGE advertises', () => {
   assert.deepEqual([...tableKeys].sort(), [...advertised].sort());
 });
 
+test('USAGE, --help, and COMMAND_OPTIONS advertise --no-keychain on login and mcp only', async () => {
+  assert.equal(COMMAND_OPTIONS.get('login')?.has('no-keychain'), true);
+  assert.equal(COMMAND_OPTIONS.get('mcp')?.has('no-keychain'), true);
+
+  const loginLine = USAGE.split('\n').find((line) => line.startsWith('  login '));
+  const mcpLine = USAGE.split('\n').find((line) => line.startsWith('  mcp '));
+  assert.ok(loginLine?.includes('--no-keychain'), `USAGE login line should advertise --no-keychain: ${loginLine}`);
+  assert.ok(mcpLine?.includes('--no-keychain'), `USAGE mcp line should advertise --no-keychain: ${mcpLine}`);
+
+  const { run } = makeCli();
+  const help = run('--help');
+  assert.equal(help.code, 0);
+  const helpLoginLine = help.out.split('\n').find((line) => line.startsWith('  login '));
+  const helpMcpLine = help.out.split('\n').find((line) => line.startsWith('  mcp '));
+  assert.ok(helpLoginLine?.includes('--no-keychain'), `help output login line should document --no-keychain: ${helpLoginLine}`);
+  assert.ok(helpMcpLine?.includes('--no-keychain'), `help output mcp line should document --no-keychain: ${helpMcpLine}`);
+
+  for (const cmd of ['logout', 'push', 'connect'] as const) {
+    assert.equal(COMMAND_OPTIONS.get(cmd)?.has('no-keychain'), false, `${cmd} must not allow --no-keychain`);
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await mainAsync([cmd, '--no-keychain'], {
+      cwd: tmpdir(),
+      env: {},
+      out: (line) => out.push(line),
+      err: (line) => err.push(line),
+    });
+    assert.equal(code, 1, `${cmd} --no-keychain should exit 1`);
+    assert.match(err.join('\n'), /unknown option --no-keychain/);
+  }
+});
+
 test('roster show prints all four layers, cache age, shadowing, and degraded absence reasons', async () => {
   const home = mkdtempSync(join(tmpdir(), 'owenloop-roster-cli-'));
   try {

@@ -41,7 +41,7 @@ import type { SshProcessAdapter } from '../src/crypto/ssh.ts';
 import { mainAsync } from '../src/cli.ts';
 import type { CliIO } from '../src/cli.ts';
 import { storeCredential } from '../src/credentials.ts';
-import { DEFAULT_HUB, macosKeychain } from '../src/hub.ts';
+import { credentialFilePath, DEFAULT_HUB, macosKeychain, writeCredentialFile } from '../src/hub.ts';
 import type { Credential } from '../src/hub.ts';
 import { globalConfigPath, writeGlobalConfig } from '../src/global-config.ts';
 import { resolveMcpOrigin, resolveRepoScope } from '../src/mcp/serve.ts';
@@ -1271,7 +1271,8 @@ test('mcp: sandbox-blocked macOS Keychain (Case B: EPERM on ~/Library/Keychains)
   const text = frames[1]!.result!.content![0]!.text;
   assert.match(text, /macOS Keychain lookup blocked by host sandbox/);
   assert.ok(text.includes(`${ORIGIN}/mcp via OAuth`), `expected Remote/Cloud MCP workaround, got: ${text}`);
-  assert.ok(text.includes(`OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub ${ORIGIN}`), `expected NO_KEYCHAIN login workaround, got: ${text}`);
+  assert.ok(text.includes(`owenloop login --no-keychain --hub ${ORIGIN}`), `expected --no-keychain login workaround, got: ${text}`);
+  assert.ok(text.includes('`--no-keychain`'), `expected --no-keychain flag workaround, got: ${text}`);
   assert.ok(text.includes('OWENLOOP_NO_KEYCHAIN=1'), `expected NO_KEYCHAIN host env workaround, got: ${text}`);
   assert.doesNotMatch(text, /not logged in to/);
   assert.equal(text.includes('olp_never_leak_stdout'), false);
@@ -1301,11 +1302,128 @@ test('mcp: sandbox-blocked macOS Keychain (Case A: SecKeychainSearchCreateFromAt
   const text = frames[1]!.result!.content![0]!.text;
   assert.match(text, /macOS Keychain lookup blocked by host sandbox/);
   assert.ok(text.includes(`${ORIGIN}/mcp via OAuth`));
-  assert.ok(text.includes(`OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub ${ORIGIN}`));
+  assert.ok(text.includes(`owenloop login --no-keychain --hub ${ORIGIN}`));
+  assert.ok(text.includes('`--no-keychain`'));
+  assert.ok(text.includes('OWENLOOP_NO_KEYCHAIN=1'));
   assert.doesNotMatch(text, /not logged in to/);
   assert.equal(text.includes('mcpat_never_leak_stdout'), false);
   assert.equal(text.includes('SecKeychainSearchCreateFromAttributes'), false);
   assert.equal(t.openedUrls.length, 0);
+});
+
+test('mcp --no-keychain: reads 0600 file store over sandbox-blocked or populated Keychain without mutating caller io.env', async () => {
+  for (const argv of [
+    ['mcp', '--no-keychain', '--hub', ORIGIN],
+    ['mcp', '--hub', ORIGIN, '--no-keychain'],
+  ]) {
+    const { fetch, calls } = routedFetch({
+      'POST /api/whats_next': () => ({ status: 200, json: { status: 'idle', orders: [] } }),
+    });
+    const t = makeIo({ fetch, env: { OWENLOOP_MCP_ENROLLMENT: '0' } });
+    writeCredentialFile(credentialFilePath(t.io.env), {
+      version: 2,
+      hubs: { [ORIGIN]: { human: { kind: 'oauth-pasted', accessToken: 'mcpat_file_human' } } },
+    });
+    t.io.keychain = macosKeychain(
+      () => {
+        throw Object.assign(new Error('not found'), {
+          status: 44,
+          stderr: 'security: SecKeychainSearchCreateFromAttributes: One or more parameters passed to a function were not valid.\n',
+        });
+      },
+      { env: t.io.env, probeKeychainPath: () => {} },
+    );
+
+    const { code, frames } = await driveMcp(t, argv, [INIT, call(3, 'whats_next', { workflow: 'wf' })]);
+    assert.equal(code, 0, t.err.join('\n'));
+    assert.equal(frames[1]!.result!.isError, undefined, `expected success for ${argv.join(' ')}: ${frames[1]!.result!.content?.[0]?.text}`);
+    const req = calls.find((c) => c.pathname === '/api/whats_next')!;
+    assert.equal(req.authorization, 'Bearer mcpat_file_human');
+    assert.equal(t.io.env.OWENLOOP_NO_KEYCHAIN, undefined, 'caller io.env must remain unmutated');
+  }
+
+  // Also verify populated fake Keychain with a different token is ignored when --no-keychain is passed.
+  const { fetch, calls } = routedFetch({
+    'POST /api/whats_next': () => ({ status: 200, json: { status: 'idle', orders: [] } }),
+  });
+  const t = makeIo({ fetch, env: { OWENLOOP_MCP_ENROLLMENT: '0', OWENLOOP_NO_KEYCHAIN: '0' } });
+  seedHuman(t, ORIGIN, { kind: 'oauth-pasted', accessToken: 'mcpat_keychain_ignored' });
+  writeCredentialFile(credentialFilePath(t.io.env), {
+    version: 2,
+    hubs: { [ORIGIN]: { human: { kind: 'oauth-pasted', accessToken: 'mcpat_file_wins' } } },
+  });
+
+  const { code, frames } = await driveMcp(t, ['mcp', '--no-keychain', '--hub', ORIGIN], [INIT, call(3, 'whats_next', { workflow: 'wf' })]);
+  assert.equal(code, 0, t.err.join('\n'));
+  assert.equal(frames[1]!.result!.isError, undefined);
+  assert.equal(calls.find((c) => c.pathname === '/api/whats_next')!.authorization, 'Bearer mcpat_file_wins');
+  assert.equal(t.io.env.OWENLOOP_NO_KEYCHAIN, '0', 'caller io.env must remain unmutated');
+});
+
+test('mcp --no-keychain: infers single hub from the 0600 file store without --hub or config.json', async () => {
+  const inferredOrigin = 'http://127.0.0.1:19';
+  const { fetch, calls } = routedFetch({
+    'POST /api/whats_next': () => ({ status: 200, json: { status: 'idle', orders: [] } }),
+  });
+  const t = makeIo({ fetch, env: { OWENLOOP_MCP_ENROLLMENT: '0' } });
+  writeCredentialFile(credentialFilePath(t.io.env), {
+    version: 2,
+    hubs: { [inferredOrigin]: { human: { kind: 'oauth-pasted', accessToken: 'mcpat_inferred_file' } } },
+  });
+
+  const { code, frames } = await driveMcp(t, ['mcp', '--no-keychain'], [INIT, call(3, 'whats_next', { workflow: 'wf' })]);
+  assert.equal(code, 0, t.err.join('\n'));
+  assert.equal(frames[1]!.result!.isError, undefined);
+  const req = calls.find((c) => c.pathname === '/api/whats_next')!;
+  assert.equal(req.url, `${inferredOrigin}/api/whats_next`);
+  assert.equal(req.authorization, 'Bearer mcpat_inferred_file');
+  assert.equal(t.io.env.OWENLOOP_NO_KEYCHAIN, undefined);
+});
+
+test('mcp --no-keychain: empty file store never falls back to a populated Keychain (REL-6)', async () => {
+  const { fetch, calls } = routedFetch({
+    'POST /api/whats_next': () => ({ status: 200, json: { status: 'idle', orders: [] } }),
+  });
+  const t = makeIo({ fetch, env: { OWENLOOP_MCP_ENROLLMENT: '0' } });
+  seedHuman(t, ORIGIN, { kind: 'oauth-pasted', accessToken: 'mcpat_keychain_only' });
+
+  const { code, frames } = await driveMcp(t, ['mcp', '--no-keychain', '--hub', ORIGIN], [INIT, call(3, 'whats_next', { workflow: 'wf' })]);
+  assert.equal(code, 0, t.err.join('\n'));
+  assert.equal(frames[1]!.result!.isError, true);
+  assert.equal(
+    frames[1]!.result!.content![0]!.text,
+    `not logged in to ${ORIGIN} — run \`owenloop login --hub ${ORIGIN}\` in a terminal, then retry`,
+  );
+  assert.equal(calls.length, 0, 'keychain credential must never be consulted under --no-keychain');
+});
+
+test('mcp: rejects --no-keychain=<value> and stray positional arguments before starting server', async () => {
+  const badArgvs = [
+    ['mcp', '--no-keychain=false', '--hub', ORIGIN],
+    ['mcp', '--no-keychain=true', '--hub', ORIGIN],
+    ['mcp', '--no-keychain=1', '--hub', ORIGIN],
+    ['mcp', '--no-keychain=foo', '--hub', ORIGIN],
+    ['mcp', '--no-keychain=', '--hub', ORIGIN],
+    ['mcp', '--no-keychain', 'extra', '--hub', ORIGIN],
+  ];
+
+  for (const argv of badArgvs) {
+    let fetchCalls = 0;
+    const countingFetch = (async () => {
+      fetchCalls += 1;
+      throw new Error('fetch must not be called on rejected mcp args');
+    }) as typeof globalThis.fetch;
+    const t = makeIo({ fetch: countingFetch });
+    const code = await mainAsync(argv, t.io);
+    assert.equal(code, 1, `expected exit 1 for ${argv.join(' ')}`);
+    assert.match(
+      t.err.join('\n'),
+      /--no-keychain is a boolean flag and does not take a value|unexpected argument 'extra'/,
+      `unexpected stderr for ${argv.join(' ')}: ${t.err.join('\n')}`,
+    );
+    assert.equal(fetchCalls, 0);
+    assert.equal(t.out.length, 0);
+  }
 });
 
 test('mcp: non-sandbox KeychainAccessError (backend-failed) surfaces directly without appending loginHint', async () => {

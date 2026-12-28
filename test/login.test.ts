@@ -114,6 +114,97 @@ test('login: OWENLOOP_NO_KEYCHAIN forces the 0600 file fallback', async () => {
   assert.equal(t.store.size, 0, 'nothing written to the keychain when NO_KEYCHAIN=1');
 });
 
+test('login --no-keychain: loopback OAuth stores in the 0600 file backend without mutating caller io.env', async () => {
+  const { fetch } = loginRoutes();
+  const t = makeIo({ fetch, onOpenUrl: driveCallback() });
+
+  const code = await mainAsync(['login', '--no-keychain', '--hub', HUB], t.io);
+  assert.equal(code, 0, t.err.join('\n'));
+  assert.equal(JSON.parse(t.out.join('\n')).storage, 'file');
+
+  const path = credentialFilePath(t.io.env);
+  const file = readCredentialFile(path);
+  assert.equal(file.hubs[ORIGIN]?.human?.accessToken, 'mcpat_access');
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  assert.equal(t.store.size, 0, 'nothing written to the keychain when --no-keychain is passed');
+  assert.equal(t.io.env.OWENLOOP_NO_KEYCHAIN, undefined, 'caller io.env must remain unmutated');
+});
+
+test('login --no-keychain --with-token: stores token in 0600 file backend regardless of flag order and overrides OWENLOOP_NO_KEYCHAIN=0', async () => {
+  for (const argv of [
+    ['login', '--no-keychain', '--hub', HUB, '--with-token'],
+    ['login', '--hub', HUB, '--with-token', '--no-keychain'],
+  ]) {
+    const { fetch } = routedFetch({
+      'GET /api/whoami': () => ({ status: 200, json: WHOAMI_BODY }),
+    });
+    const t = makeIo({ fetch, env: { OWENLOOP_NO_KEYCHAIN: '0' }, stdin: 'olp_file_agent_tok\n' });
+
+    const code = await mainAsync(argv, t.io);
+    assert.equal(code, 0, t.err.join('\n'));
+    const parsed = JSON.parse(t.out.join('\n'));
+    assert.equal(parsed.storage, 'file');
+    assert.equal(parsed.kind, 'agent');
+
+    const path = credentialFilePath(t.io.env);
+    const file = readCredentialFile(path);
+    assert.equal(file.hubs[ORIGIN]?.['agent:default']?.accessToken, 'olp_file_agent_tok');
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.equal(t.store.size, 0, 'keychain remains empty');
+    assert.equal(t.io.env.OWENLOOP_NO_KEYCHAIN, '0', 'caller io.env must remain unmutated');
+  }
+});
+
+test('login --no-keychain: still refuses when OWENLOOP_CREDENTIAL_COMMAND is configured (REL-6)', async () => {
+  const { fetch, calls } = routedFetch({
+    'GET /api/whoami': () => ({ status: 200, json: WHOAMI_BODY }),
+  });
+  const t = makeIo({
+    fetch,
+    env: { OWENLOOP_CREDENTIAL_COMMAND: 'my-helper --hub prod' },
+    stdin: 'olp_tok',
+    onOpenUrl: driveCallback(),
+  });
+
+  const code = await mainAsync(['login', '--no-keychain', '--hub', HUB, '--with-token'], t.io);
+  assert.equal(code, 1);
+  assert.match(t.err.join('\n'), /OWENLOOP_CREDENTIAL_COMMAND/);
+  assert.match(t.err.join('\n'), /unset it to use `owenloop login`/);
+  assert.equal(calls.length, 0);
+  assert.equal(t.openedUrls.length, 0);
+  assert.equal(t.store.size, 0);
+  assert.deepEqual(readCredentialFile(credentialFilePath(t.io.env)).hubs, {});
+  assert.equal(t.io.env.OWENLOOP_NO_KEYCHAIN, undefined);
+});
+
+test('login: rejects --no-keychain=<value> and stray positional arguments before any side effects', async () => {
+  const badArgvs = [
+    ['login', '--no-keychain=false', '--hub', HUB],
+    ['login', '--no-keychain=true', '--hub', HUB],
+    ['login', '--no-keychain=1', '--hub', HUB],
+    ['login', '--no-keychain=0', '--hub', HUB],
+    ['login', '--no-keychain=foo', '--hub', HUB],
+    ['login', '--no-keychain=', '--hub', HUB],
+    ['login', '--no-keychain', 'extra', '--hub', HUB],
+  ];
+
+  for (const argv of badArgvs) {
+    const { fetch, calls } = loginRoutes();
+    const t = makeIo({ fetch, onOpenUrl: driveCallback() });
+    const code = await mainAsync(argv, t.io);
+    assert.equal(code, 1, `expected exit 1 for ${argv.join(' ')}`);
+    assert.match(
+      t.err.join('\n'),
+      /--no-keychain is a boolean flag and does not take a value|unexpected argument 'extra'/,
+      `unexpected stderr for ${argv.join(' ')}: ${t.err.join('\n')}`,
+    );
+    assert.equal(calls.length, 0, `no network call for ${argv.join(' ')}`);
+    assert.equal(t.openedUrls.length, 0, `no browser open for ${argv.join(' ')}`);
+    assert.equal(t.store.size, 0, `no keychain write for ${argv.join(' ')}`);
+    assert.deepEqual(readCredentialFile(credentialFilePath(t.io.env)).hubs, {});
+  }
+});
+
 test('login: a state mismatch on the callback aborts, storing nothing', async () => {
   const { fetch } = loginRoutes();
   const t = makeIo({ fetch, onOpenUrl: driveCallback(() => ({ code: 'auth-code-1', state: 'WRONG' })) });

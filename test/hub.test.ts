@@ -350,7 +350,8 @@ test('macosKeychain status 44 with EPERM or EACCES on $HOME/Library/Keychains or
         && error.operation === 'lookup'
         && error.message.includes('macOS Keychain lookup blocked by host sandbox')
         && error.message.includes('<origin>/mcp via OAuth')
-        && error.message.includes('OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub <origin>')
+        && error.message.includes('owenloop login --no-keychain --hub <origin>')
+        && error.message.includes('`--no-keychain`')
         && error.message.includes('OWENLOOP_NO_KEYCHAIN=1')
         && !error.message.includes('service-secret')
         && !error.message.includes('account-secret'),
@@ -412,7 +413,9 @@ test('macosKeychain status 44 with SecKeychainSearchCreateFromAttributes stderr 
         && error.operation === 'lookup'
         && error.message.includes('macOS Keychain lookup blocked by host sandbox')
         && error.message.includes('<origin>/mcp via OAuth')
-        && error.message.includes('OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub <origin>')
+        && error.message.includes('owenloop login --no-keychain --hub <origin>')
+        && error.message.includes('`--no-keychain`')
+        && error.message.includes('OWENLOOP_NO_KEYCHAIN=1')
         && !error.message.includes('SecKeychainSearchCreateFromAttributes')
         && !error.message.includes('service-secret')
         && !error.message.includes('account-secret'),
@@ -504,7 +507,9 @@ test('readStoredCredential enriches sandbox-blocked KeychainAccessError with nor
       && error.reason === 'sandbox-blocked'
       && error.operation === 'lookup'
       && error.message.includes(`${normalized}/mcp via OAuth`)
-      && error.message.includes(`OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub ${normalized}`)
+      && error.message.includes(`owenloop login --no-keychain --hub ${normalized}`)
+      && error.message.includes('`--no-keychain`')
+      && error.message.includes('OWENLOOP_NO_KEYCHAIN=1')
       && !error.message.includes('<origin>')
       && !error.message.includes('mcpat_file_store_secret'),
   );
@@ -528,7 +533,9 @@ test('readStoredCredential enriches sandbox-blocked KeychainAccessError with nor
       && error.reason === 'sandbox-blocked'
       && error.operation === 'lookup'
       && error.message.includes(`${normalized}/mcp via OAuth`)
-      && error.message.includes(`OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub ${normalized}`)
+      && error.message.includes(`owenloop login --no-keychain --hub ${normalized}`)
+      && error.message.includes('`--no-keychain`')
+      && error.message.includes('OWENLOOP_NO_KEYCHAIN=1')
       && !error.message.includes('<origin>')
       && !error.message.includes('mcpat_file_store_secret'),
   );
