@@ -26,7 +26,7 @@ every command, as above. `--help` on any command (or bare `-h`/`help`)
 prints this usage and exits 0 without doing any work.
 
 Boolean flags (`--force`, `--dry-run`, `--all`, `--open`, `--terminal`,
-`--recursive`, `--with-token`, `--shallow`, `--assume-provided`,
+`--recursive`, `--with-token`, `--no-keychain`, `--shallow`, `--assume-provided`,
 `--strict-inputs`, `--unsigned`, `--verbose`, `--yes`, and the bare `--now` on `reap`) never take a
 following value — the next token is always a positional or the next `--flag`,
 never consumed as this flag's argument. Use `--flag=value` (e.g. `--now=<ms>`
@@ -80,7 +80,7 @@ require stronger evidence under their own explicit policies.
 | `operations plan <dir> --project <p> --operation <op> [--lock <relPath>] [--hub <url>] [--ttl-ms <ms>] [--preview-token-file <path>] [--host-policy <path> --host-bindings <path>] [--capabilities <a,b>] [--json]` | stage a K03 operations bundle on the hub, run optional Host preflight, and print a portable preview plan without echoing `previewToken` — see [Operations (`operations/v1`)](#operations-operationsv1) |
 | `operations apply --project <p> --operation <op> --preview-id <id> --preview-digest <sha256:...> --expected-previous-revision <rev\|null> (--approve \| --approval-id <id>) [--preview-token-file <path> \| --preview-token-stdin] [--idempotency-key <key>] [--host-policy <path> --host-bindings <path>] [--capabilities <a,b>] [--hub <url>] [--json]` | approve (when `--approve`) and CAS-activate a previewed K03 operation revision using a deterministic idempotency key — see [Operations (`operations/v1`)](#operations-operationsv1) |
 | `operations rollback --project <p> --operation <op> --target-revision <rev> --expected-current-revision <rev> [--reason <text>] [--hub <url>] [--json]` | CAS-rollback an active K03 operation to a prior target revision on the hub — see [Operations (`operations/v1`)](#operations-operationsv1) |
-| `login [--hub <url>] [--with-token] [--as <slot>]` | authenticate the CLI against a hub — loopback OAuth, or `--with-token` from stdin — see [Hub](#hub-login--connect--push--logout) |
+| `login [--hub <url>] [--with-token] [--as <slot>] [--no-keychain]` | authenticate the CLI against a hub — loopback OAuth, or `--with-token` from stdin (`--no-keychain` uses the `0600` file store) — see [Hub](#hub-login--connect--push--logout) |
 | `connect [--hub <url>] [--as <slot>]` | verify a resolved hub credential and record an optional per-project override in `.owenloop/hub.json` |
 | `push [<defName>...] [--bundle <bundle.wnlp>] [--force] [--map <authored>=<org>] [--dry-run] [--hub <url>] [--as <slot>]` | publish local workflow defs, or exact bundle-backed defs, to the safely resolved hub (idempotent against the hub's own def hashes) |
 | `install <owner>/<repo>[@ref] [<defName>...] [--map <authored>=<org>] [--accept-defaults] [--dry-run] [--hub <url>] [--as <slot>]` | publish an OUTSIDE repo's defs to your hub under SCOPED capabilities (`<defName>.<capability>` by default) — records the mapping BEFORE it publishes, and never writes into local `workflows/` — see below |
@@ -118,7 +118,7 @@ require stronger evidence under their own explicit policies.
 | `roster registry [--hub <url>]` | read the hub's known harnesses, models, and efforts (human credential) |
 | `roster registry put <harness> [--model <model>:<effort,effort…>]… [--display-name <text>] [--hub <url>]` | replace one harness's full hub model snapshot (human admin credential); omit every `--model` to clear it |
 | `roster sync [--hub <url>] [--as agent\|agent:<account>]` | refresh the local hub-roster cache explicitly with the same agent credential a shift uses |
-| `mcp [--hub <url>]` | serve the hub control plane to a local MCP host over stdio — spawned by MCP hosts, not run by humans — see [`mcp`](#mcp--stdio-control-plane-server-for-mcp-hosts) |
+| `mcp [--hub <url>] [--no-keychain]` | serve the hub control plane to a local MCP host over stdio — spawned by MCP hosts, not run by humans (`--no-keychain` reads the `0600` file store) — see [`mcp`](#mcp--stdio-control-plane-server-for-mcp-hosts) |
 | `shift start <crew...>`, `shift list`, `shift status`, `shift add`, `shift remove`, `shift next`, `shift end` | run, inspect, update, and end local Unix-socket shift daemons — see [`shift`](#shift--foreground-daemon-and-client) |
 | `work <subcommand> [options]` | run the execution-side CLI companion — see [`work`](#work--execution-side-cli-companion) |
 | `util modifier-init --default <value>` | choose a modifier from rejection feedback, the order hint, or a default; intended for command steps |
@@ -2361,19 +2361,27 @@ empty `agent:ci` fails rather than quietly pushing as you. `logout` without
 **Where the credential lands.** On macOS it goes into the login **Keychain**
 (`security`, service `owenloop:<hub origin>`, one item per slot, with the slot
 name as the account) with the secret fed over stdin, never on the command line.
-Elsewhere — or with `OWENLOOP_NO_KEYCHAIN=1` — it falls back to a `0600` file at
-`<config>/credentials.json` (see [the config-directory ladder](#config-dir)) inside
-a `0700` directory, keyed `hubs[origin][slot]`. Either way the token is never
-written into the repo or a `.env`. `login`'s JSON reports `storage: "keychain" |
-"file"` and `kind`, and prints **no token value** to stdout/stderr. A credential
-stored by an earlier release used a different keying and is **not** read; there
-is deliberately no migration, so re-run `owenloop login`.
+Elsewhere — or with `--no-keychain` (equivalent to `OWENLOOP_NO_KEYCHAIN=1`) —
+it uses a `0600` file at `<config>/credentials.json` (by default
+`~/.owenloop/credentials.json`; see [the config-directory ladder](#config-dir))
+inside a `0700` directory, keyed `hubs[origin][slot]`. `--no-keychain` is a
+strict boolean flag and rejects explicit values (`--no-keychain=...`) as well as
+unexpected positional arguments. Either way the token is never written into the
+repo or a `.env`. `login`'s JSON reports `storage: "keychain" | "file"` and
+`kind`, and prints **no token value** to stdout/stderr. A credential stored by
+an earlier release used a different keying and is **not** read; there is
+deliberately no migration, so re-run `owenloop login`.
 
-The backend is chosen once from your platform and env and then used for every
-read and write — a keychain-backed CLI never silently drops to the file store.
-If the keychain write fails (locked or unavailable), `login` errors out instead
-of writing the secret elsewhere: unlock the keychain, or set
-`OWENLOOP_NO_KEYCHAIN=1` to select the file store up front. Programmatic hosts
+The backend is chosen once from your platform, flags, and env (`external` via
+`OWENLOOP_CREDENTIAL_COMMAND` → `keychain` → `file`) and then used for every
+read and write — a keychain-backed CLI never silently drops to the file store,
+and `OWENLOOP_CREDENTIAL_COMMAND` still wins over `--no-keychain` (refusing
+`login` before any network call). Keeping the `0600` `~/.owenloop/credentials.json`
+file store separate from macOS Keychain also avoids OAuth refresh-token
+collisions when a sandboxed MCP host cannot access Keychain. If the keychain
+write fails (locked or unavailable), `login` errors out instead of writing the
+secret elsewhere: unlock the keychain, or pass `--no-keychain` (or set
+`OWENLOOP_NO_KEYCHAIN=1`) to select the file store up front. Programmatic hosts
 can read (only read) a stored credential through the same backend logic via the
 package's exported `readStoredCredential` — see
 [Embedding](embedding.md#whats-exported).
@@ -2387,10 +2395,10 @@ or `login.keychain-db` (`EPERM`/`EACCES`, derived strictly from the caller's
 reporting `SecKeychainSearchCreateFromAttributes`), Owenloop treats status 44
 as a sandbox block and throws a secret-free `KeychainAccessError`
 (`reason: 'sandbox-blocked'`) naming both supported workarounds: using the
-hosted Remote/Cloud MCP endpoint (`<origin>/mcp` via OAuth), or running
-`OWENLOOP_NO_KEYCHAIN=1 owenloop login --hub <origin>` in a terminal and
-setting `OWENLOOP_NO_KEYCHAIN=1` for the sandboxed MCP host to use the `0600`
-file store. Every other numeric status, signal termination, or command-start
+hosted Remote/Cloud MCP endpoint (`<origin>/mcp` via OAuth) first, or running
+`owenloop login --no-keychain --hub <origin>` in a terminal and passing
+`--no-keychain` (or setting `OWENLOOP_NO_KEYCHAIN=1`) to `owenloop mcp` to use
+the `0600` file store. Every other numeric status, signal termination, or command-start
 failure throws a fatal `KeychainAccessError` (`reason: 'backend-failed'`).
 Lookup and logout stop at any `KeychainAccessError`; Owenloop neither reports
 success nor falls through to or deletes a file-store credential. Mapped errors
@@ -3847,6 +3855,33 @@ loopback listener. If no human credential is stored, a tool call returns an
 error telling you to run `owenloop login --hub <origin>` in a terminal and retry
 (see [Authentication and secrets](#authentication-and-secrets) below).
 
+### Sandboxed MCP hosts: Cloud/Remote MCP vs. local `--no-keychain`
+
+For sandboxed desktop and web MCP hosts — including the **Gemini macOS app**,
+**Claude Desktop / `claude.ai`**, and **ChatGPT** — where macOS Seatbelt
+(`sandbox-exec`) blocks `~/Library/Keychains` or Keychain IPC, **Cloud/Remote
+MCP (`https://api.owenloop.com/mcp`, Streamable HTTP + OAuth 2.1)** is the
+recommended primary setup. It authenticates directly via OAuth 2.1 and requires
+neither macOS Keychain access nor local credential files.
+
+If you specifically need Local `stdio` MCP (`owenloop mcp`) inside a
+Keychain-blocking sandbox (including single-command-line host UIs that do not
+provide an `env` map), opt into the `0600` file credential store on both
+commands:
+
+```sh
+owenloop login --no-keychain --hub https://api.owenloop.com
+owenloop mcp --no-keychain --hub https://api.owenloop.com
+```
+
+Passing `--no-keychain` is equivalent to setting `OWENLOOP_NO_KEYCHAIN=1` (it is
+a strict boolean flag that rejects `=<value>` forms and stray positional
+arguments). It follows the same backend precedence ladder (`external` via
+`OWENLOOP_CREDENTIAL_COMMAND` → `keychain` → `file`) with no silent
+Keychain↔file fallback, and stores credentials in a separate `0600`
+`~/.owenloop/credentials.json` file so sandboxed MCP sessions do not collide
+with rotating OAuth refresh tokens stored in macOS Keychain.
+
 ### Plugin/CLI version alignment
 
 The shipped Claude Code and Codex plugins launch `owenloop mcp` from `PATH` and
@@ -4130,6 +4165,7 @@ interactively.
 | variable | effect |
 |---|---|
 | `OWENLOOP_HUB` | development override for the hub origin (rung 2, above `~/.owenloop/config.json`) |
+| `OWENLOOP_NO_KEYCHAIN` | `1` selects the `0600` `~/.owenloop/credentials.json` file store instead of macOS Keychain (equivalent to passing `--no-keychain` to `owenloop mcp`; `OWENLOOP_CREDENTIAL_COMMAND` still takes precedence) |
 | `OWENLOOP_MCP_ENROLLMENT` | `1` forces `stage_enrollment` on, `0` off; unset = probe the hub |
 | `OWENLOOP_MCP_PROBE_TIMEOUT_MS` | deadline for the `stage_enrollment` capability probe (default `3000`) |
 | `OWENLOOP_HUB_TIMEOUT_MS` | per-request hub timeout (shared with the other hub commands) |

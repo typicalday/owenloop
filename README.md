@@ -537,7 +537,8 @@ is spelled out there.
 
 Publishing your defs to a hosted hub instead? `owenloop login` authenticates
 the CLI (loopback OAuth, or a pasted token via `--with-token`; the credential
-goes into the macOS Keychain or a `0600` file, never the repo, and is verified
+goes into the macOS Keychain or, with `--no-keychain` / `OWENLOOP_NO_KEYCHAIN=1`,
+a `0600` `~/.owenloop/credentials.json` file — never the repo — and is verified
 against the hub before it's ever stored), `owenloop connect` binds the project
 to a hub, and `owenloop push` publishes your defs. Use `owenloop push --bundle
 <bundle.wnlp>` after `owenloop publish` when execution must be pinned to the
@@ -572,10 +573,21 @@ repaired by the existing non-fatal `owenloop setup` convergence flow. See
 [`setup`](docs/cli.md#setup--onboard-a-machine) and
 [`doctor`](docs/cli.md#doctor--check-a-machines-install) in `docs/cli.md`.
 
-Driving the hub from an MCP host instead? `owenloop mcp` serves the hub control
-plane to a local MCP host over stdio — MCP hosts spawn it, you
-don't run it yourself — authenticating as your logged-in human credential and
-never surfacing a token to the model. See the
+Driving the hub from an MCP host instead? For sandboxed desktop and web MCP
+hosts (such as the Gemini macOS app, Claude Desktop/`claude.ai`, and ChatGPT)
+where macOS Seatbelt blocks `~/Library/Keychains`, **Cloud/Remote MCP**
+(`https://api.owenloop.com/mcp`, Streamable HTTP + OAuth 2.1) is the
+recommended primary setup — it works out of the box with no Keychain or local
+credential file. For local MCP hosts that spawn a stdio server (Claude Code,
+Codex, or other stdio clients), `owenloop mcp` serves the hub control plane
+over stdio — MCP hosts spawn it, you don't run it yourself — authenticating as
+your logged-in human credential and never surfacing a token to the model. If
+you specifically need Local `stdio` MCP inside a Keychain-blocking sandbox, opt
+into the file store with `owenloop login --no-keychain --hub <origin>` and
+configure the host to run `owenloop mcp --no-keychain --hub <origin>`
+(equivalent to `OWENLOOP_NO_KEYCHAIN=1`, without needing a host `env` map; the
+separate `0600` `~/.owenloop/credentials.json` store avoids OAuth refresh-token
+collisions with Keychain). See the
 [`mcp`](docs/cli.md#mcp--stdio-control-plane-server-for-mcp-hosts) section in `docs/cli.md`.
 
 ---
