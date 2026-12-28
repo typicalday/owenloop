@@ -53,6 +53,7 @@ import {
 import type { CredentialIO } from '../credentials.ts';
 import {
   DEFAULT_HUB,
+  KeychainAccessError,
   listStoredHubOrigins,
   normalizeOrigin,
   readStoredCredential,
@@ -212,6 +213,17 @@ function loginHint(origin: string): string {
   return `not logged in to ${origin} — run \`owenloop login --hub ${origin}\` in a terminal, then retry`;
 }
 
+/**
+ * Format an authentication or credential-store error for an MCP tool result.
+ * `KeychainAccessError` already carries its own complete, secret-free guidance
+ * (for example, when a host sandbox blocks macOS Keychain), so we never append
+ * the contradictory "not logged in" hint.
+ */
+function authErrorMessage(origin: string, error: unknown): string {
+  if (error instanceof KeychainAccessError) return error.message;
+  return `${(error as Error).message}\n${loginHint(origin)}`;
+}
+
 interface HubCall {
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   path: string;
@@ -295,8 +307,8 @@ async function callHub(deps: McpDeps, req: HubCall): Promise<HubCallResult> {
   try {
     cred = readStoredCredential(origin, { principal: 'human', env: io.env, keychain: io.keychain });
   } catch (e) {
-    // External-command backend failing to supply a credential is an auth failure.
-    return { status: 0, json: undefined, authFailed: true, authMessage: `${(e as Error).message}\n${loginHint(origin)}` };
+    // Keychain sandbox/backend failures or external-command failures are auth failures.
+    return { status: 0, json: undefined, authFailed: true, authMessage: authErrorMessage(origin, e) };
   }
   if (cred === null) {
     return { status: 0, json: undefined, authFailed: true, authMessage: loginHint(origin) };
@@ -306,7 +318,7 @@ async function callHub(deps: McpDeps, req: HubCall): Promise<HubCallResult> {
   try {
     current = await ensureFreshOAuth(io, origin, HUMAN, cred);
   } catch (e) {
-    return { status: 0, json: undefined, authFailed: true, authMessage: `${(e as Error).message}\n${loginHint(origin)}` };
+    return { status: 0, json: undefined, authFailed: true, authMessage: authErrorMessage(origin, e) };
   }
 
   const fetchOnce = async (c: Credential): Promise<Response> => {
@@ -332,7 +344,7 @@ async function callHub(deps: McpDeps, req: HubCall): Promise<HubCallResult> {
     try {
       current = await refreshOAuth(io, origin, HUMAN, current as Extract<Credential, { kind: 'oauth' }>);
     } catch (e) {
-      return { status: 401, json: undefined, authFailed: true, authMessage: `${(e as Error).message}\n${loginHint(origin)}` };
+      return { status: 401, json: undefined, authFailed: true, authMessage: authErrorMessage(origin, e) };
     }
     res = await fetchOnce(current);
   }
