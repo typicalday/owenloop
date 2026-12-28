@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.89](https://github.com/typicalday/owenloop/compare/v0.5.88...v0.5.89) (2026-12-28)
+
+
+### Features
+
+* **cli,hub,docs:** add --no-keychain flag to login/mcp and document Cloud MCP for sandboxed hosts ([#514](https://github.com/typicalday/owenloop/issues/514)) ([93930c9](https://github.com/typicalday/owenloop/commit/93930c940e426bceb0f48d2088998e5cbbd77691))
+
+
+### Bug Fixes
+
+* **hub,mcp:** distinguish sandbox-blocked macOS Keychain access from missing credentials ([#512](https://github.com/typicalday/owenloop/issues/512)) ([923e1fa](https://github.com/typicalday/owenloop/commit/923e1fa5c946ce2b6d7fd1574fa863bd6b7c7f4c))
+
 ## [0.5.88](https://github.com/typicalday/owenloop/compare/v0.5.87...v0.5.88) (2026-12-27)
 
 
