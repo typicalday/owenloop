@@ -23,6 +23,8 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
+  readFileSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
@@ -33,7 +35,12 @@ import type { Roster } from '../agent/capability-model.ts';
 import type { DesiredShift, ObservedShiftReport } from '../hub/types.ts';
 import { resolveOwenloopBin } from '../owenloop-bin.ts';
 import { requestShift, ShiftClientError, shiftSocketPath } from '../shift/client.ts';
-import { isShiftError, type ShiftStatus } from '../shift/protocol.ts';
+import {
+  isShiftError,
+  type ShiftRequest,
+  type ShiftResponse,
+  type ShiftStatus,
+} from '../shift/protocol.ts';
 import { hostManagedShiftsRoot, hostShiftDir } from '../shift/state.ts';
 import { normalizeScopes, scopesWidenedOrCleared } from '../shift/scopes.ts';
 import { sanitizePortableHostText, type HostAuthorityBundle } from './authority.ts';
@@ -732,16 +739,34 @@ export interface DefaultReconcilerOptions {
   githubAuth?: HostGithubAuthMode;
   execGhAuthToken?: ExecGhAuthTokenFn;
   ghAuthTimeoutMs?: number;
+  request?: typeof requestShift;
+  verifyManagedShiftPid?: (pid: number, stateDir: string) => Promise<boolean>;
+  findManagedShiftPid?: (stateDir: string) => Promise<number | undefined>;
+  signalPid?: (pid: number, signal: NodeJS.Signals) => void;
+  spawnChild?: typeof spawn;
   err?: (line: string) => void;
+}
+
+interface ControlTokenCandidate {
+  kind: 'active' | 'pending';
+  token: string;
 }
 
 function hostControlTokenPath(baseStateDir: string, id6: string): string {
   return join(resolve(baseStateDir), 'h-control', `${id6}.token`);
 }
 
-function writeHostControlToken(baseStateDir: string, id6: string, token: string): void {
-  const tokenPath = hostControlTokenPath(baseStateDir, id6);
-  const dir = dirname(tokenPath);
+function hostPendingControlTokenPath(baseStateDir: string, id6: string): string {
+  return join(resolve(baseStateDir), 'h-control', `${id6}.token.pending`);
+}
+
+function socketId6(socketPath: string): string | undefined {
+  const id6 = dirname(resolve(socketPath)).split(/[/\\]/).pop();
+  return id6 !== undefined && id6 !== '' ? id6 : undefined;
+}
+
+function writeSecureTokenFile(targetPath: string, token: string): void {
+  const dir = dirname(targetPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   const tmpPath = join(dir, `.token.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
@@ -753,7 +778,7 @@ function writeHostControlToken(baseStateDir: string, id6: string, token: string)
     closeSync(fd);
     fd = undefined;
     chmodSync(tmpPath, 0o600);
-    renameSync(tmpPath, tokenPath);
+    renameSync(tmpPath, targetPath);
   } catch (error) {
     if (fd !== undefined) {
       try {
@@ -771,25 +796,273 @@ function writeHostControlToken(baseStateDir: string, id6: string, token: string)
   }
 }
 
-function readHostControlTokenForSocket(baseStateDir: string, socketPath: string): string | undefined {
-  const id6 = dirname(resolve(socketPath)).split(/[/\\]/).pop();
-  if (id6 === undefined || id6 === '') return undefined;
-  const tokenPath = hostControlTokenPath(baseStateDir, id6);
+function stagePendingHostControlToken(baseStateDir: string, id6: string, token: string): void {
+  writeSecureTokenFile(hostPendingControlTokenPath(baseStateDir, id6), token);
+}
+
+function promotePendingHostControlToken(baseStateDir: string, id6: string): void {
+  renameSync(
+    hostPendingControlTokenPath(baseStateDir, id6),
+    hostControlTokenPath(baseStateDir, id6),
+  );
+}
+
+function removePendingHostControlToken(baseStateDir: string, id6: string): void {
   try {
-    const token = readSecureLocalFile(tokenPath, 'shift control token').text.trim();
+    unlinkSync(hostPendingControlTokenPath(baseStateDir, id6));
+  } catch {
+    // ignore ENOENT
+  }
+}
+
+function removeAllHostControlTokensForSocket(baseStateDir: string, socketPath: string): void {
+  const id6 = socketId6(socketPath);
+  if (id6 === undefined) return;
+  for (const tokenPath of [
+    hostControlTokenPath(baseStateDir, id6),
+    hostPendingControlTokenPath(baseStateDir, id6),
+  ]) {
+    try {
+      unlinkSync(tokenPath);
+    } catch {
+      // ignore ENOENT
+    }
+  }
+}
+
+function readSecureControlToken(tokenPath: string, label: string): string | undefined {
+  try {
+    const token = readSecureLocalFile(tokenPath, label).text.trim();
     return token.length > 0 ? token : undefined;
   } catch {
     return undefined;
   }
 }
 
-function removeHostControlTokenForSocket(baseStateDir: string, socketPath: string): void {
-  const id6 = dirname(resolve(socketPath)).split(/[/\\]/).pop();
-  if (id6 === undefined || id6 === '') return;
+function readHostControlTokenCandidates(
+  baseStateDir: string,
+  socketPath: string,
+): { id6: string | undefined; candidates: ControlTokenCandidate[]; hasPendingFile: boolean } {
+  const id6 = socketId6(socketPath);
+  if (id6 === undefined) {
+    return { id6: undefined, candidates: [], hasPendingFile: false };
+  }
+  const activePath = hostControlTokenPath(baseStateDir, id6);
+  const pendingPath = hostPendingControlTokenPath(baseStateDir, id6);
+  const hasPendingFile = existsSync(pendingPath);
+  const activeToken = readSecureControlToken(activePath, 'shift control token');
+  const pendingToken = readSecureControlToken(pendingPath, 'pending shift control token');
+  const candidates: ControlTokenCandidate[] = [];
+  if (activeToken !== undefined) {
+    candidates.push({ kind: 'active', token: activeToken });
+  }
+  if (pendingToken !== undefined && pendingToken !== activeToken) {
+    candidates.push({ kind: 'pending', token: pendingToken });
+  }
+  return { id6, candidates, hasPendingFile };
+}
+
+function isInvalidControlTokenError(message: string): boolean {
+  return /invalid supervisor control token/i.test(message);
+}
+
+function isPlausibleTargetPid(pid: unknown): pid is number {
+  return typeof pid === 'number' && Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+}
+
+function canonicalizePath(path: string): string {
+  const resolved = resolve(path);
   try {
-    unlinkSync(hostControlTokenPath(baseStateDir, id6));
+    return realpathSync(resolved);
   } catch {
-    // ignore ENOENT
+    return resolved;
+  }
+}
+
+function stateDirMatchSet(stateDir: string): Set<string> {
+  const variants = new Set<string>();
+  const resolved = resolve(stateDir);
+  const canonical = canonicalizePath(resolved);
+  variants.add(resolved);
+  variants.add(canonical);
+  // macOS `/tmp` -> `/private/tmp` and `/var` -> `/private/var` symlinks:
+  // allow matching either form only when it resolves to the same canonical directory.
+  if (canonical.startsWith('/private/tmp/') || canonical === '/private/tmp') {
+    const alias = canonical.slice('/private'.length);
+    if (canonicalizePath(alias) === canonical) variants.add(alias);
+  } else if (canonical.startsWith('/private/var/') || canonical === '/private/var') {
+    const alias = canonical.slice('/private'.length);
+    if (canonicalizePath(alias) === canonical) variants.add(alias);
+  }
+  return variants;
+}
+
+function matchesShiftStartArgv(
+  argv: readonly string[],
+  expectedStateDirs: ReadonlySet<string>,
+): boolean {
+  let hasShiftStart = false;
+  for (let i = 0; i + 1 < argv.length; i++) {
+    if (argv[i] === 'shift' && argv[i + 1] === 'start') {
+      hasShiftStart = true;
+      break;
+    }
+  }
+  if (!hasShiftStart) return false;
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    let candidateDir: string | undefined;
+    if (token === '--state-dir' && i + 1 < argv.length) {
+      candidateDir = argv[i + 1]!;
+    } else if (token.startsWith('--state-dir=')) {
+      candidateDir = token.slice('--state-dir='.length);
+    }
+    if (candidateDir !== undefined && candidateDir.length > 0) {
+      if (
+        expectedStateDirs.has(resolve(candidateDir)) ||
+        expectedStateDirs.has(canonicalizePath(candidateDir))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function matchesShiftStartCommandLine(
+  commandLine: string,
+  expectedStateDirs: ReadonlySet<string>,
+): boolean {
+  if (!/\bshift\s+start\b/.test(commandLine)) return false;
+  for (const dir of expectedStateDirs) {
+    const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(`--state-dir(?:=|\\s+)${escaped}(?:\\s|$)`);
+    if (pattern.test(commandLine)) return true;
+  }
+  return false;
+}
+
+function execPs(args: string[], maxBuffer: number): Promise<string> {
+  return new Promise<string>((resolvePromise, reject) => {
+    execFile(
+      'ps',
+      args,
+      {
+        timeout: 2_000,
+        maxBuffer,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (error !== null) {
+          reject(error);
+          return;
+        }
+        resolvePromise(typeof stdout === 'string' ? stdout : '');
+      },
+    );
+  });
+}
+
+function readLinuxProcRealUid(pid: number): number | undefined {
+  try {
+    const statusText = readFileSync(`/proc/${pid}/status`, 'utf8');
+    const match = /^Uid:\s+(\d+)/m.exec(statusText);
+    if (match === null) return undefined;
+    const uid = Number(match[1]);
+    return Number.isInteger(uid) ? uid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readLinuxProcArgv(pid: number): string[] | undefined {
+  try {
+    const raw = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    if (raw.length === 0) return undefined;
+    const parts = raw.split('\0');
+    while (parts.length > 0 && parts[parts.length - 1] === '') {
+      parts.pop();
+    }
+    return parts.length > 0 ? parts : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function defaultVerifyManagedShiftPid(pid: number, stateDir: string): Promise<boolean> {
+  if (!isPlausibleTargetPid(pid)) return false;
+  const myUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  if (myUid === undefined) return false;
+  const expectedStateDirs = stateDirMatchSet(stateDir);
+
+  if (process.platform === 'linux') {
+    const procUid = readLinuxProcRealUid(pid);
+    if (procUid !== myUid) return false;
+    const argv = readLinuxProcArgv(pid);
+    if (argv === undefined) return false;
+    return matchesShiftStartArgv(argv, expectedStateDirs);
+  }
+
+  try {
+    const stdout = await execPs(['-p', String(pid), '-o', 'uid=,command='], 64 * 1024);
+    const line = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0);
+    if (line === undefined) return false;
+    const match = /^(\d+)\s+(.+)$/.exec(line);
+    if (match === null) return false;
+    const procUid = Number(match[1]);
+    if (!Number.isInteger(procUid) || procUid !== myUid) return false;
+    return matchesShiftStartCommandLine(match[2]!, expectedStateDirs);
+  } catch {
+    return false;
+  }
+}
+
+async function defaultFindManagedShiftPid(stateDir: string): Promise<number | undefined> {
+  const myUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  if (myUid === undefined) return undefined;
+  const expectedStateDirs = stateDirMatchSet(stateDir);
+  const matches: number[] = [];
+
+  if (process.platform === 'linux') {
+    let entries: string[];
+    try {
+      entries = readdirSync('/proc');
+    } catch {
+      return undefined;
+    }
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (!isPlausibleTargetPid(pid)) continue;
+      if (readLinuxProcRealUid(pid) !== myUid) continue;
+      const argv = readLinuxProcArgv(pid);
+      if (argv !== undefined && matchesShiftStartArgv(argv, expectedStateDirs)) {
+        matches.push(pid);
+      }
+    }
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  try {
+    const stdout = await execPs(['-eo', 'pid=,uid=,command='], 4 * 1024 * 1024);
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.length === 0) continue;
+      const match = /^(\d+)\s+(\d+)\s+(.+)$/.exec(line);
+      if (match === null) continue;
+      const pid = Number(match[1]);
+      const procUid = Number(match[2]);
+      if (!isPlausibleTargetPid(pid) || !Number.isInteger(procUid) || procUid !== myUid) continue;
+      if (matchesShiftStartCommandLine(match[3]!, expectedStateDirs)) {
+        matches.push(pid);
+      }
+    }
+    return matches.length === 1 ? matches[0] : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -832,6 +1105,68 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
   const baseEnv = opts.env ?? process.env;
   const spawnTimeoutMs = opts.spawnTimeoutMs ?? 15_000;
   const socketTimeoutMs = opts.socketTimeoutMs ?? 5_000;
+  const request = opts.request ?? requestShift;
+  const verifyManagedShiftPid = opts.verifyManagedShiftPid ?? defaultVerifyManagedShiftPid;
+  const findManagedShiftPid = opts.findManagedShiftPid ?? defaultFindManagedShiftPid;
+  const signalPid =
+    opts.signalPid ??
+    ((pid: number, signal: NodeJS.Signals): void => {
+      process.kill(pid, signal);
+    });
+  const spawnChild = opts.spawnChild ?? spawn;
+
+  const requestWithControlTokenFallback = async (
+    socketPath: string,
+    buildRequest: (controlToken: string | undefined) => ShiftRequest,
+  ): Promise<{ response: ShiftResponse; tokenRejected: boolean }> => {
+    const { id6, candidates, hasPendingFile } = readHostControlTokenCandidates(
+      opts.baseStateDir,
+      socketPath,
+    );
+    if (candidates.length === 0) {
+      const response = await request(socketPath, buildRequest(undefined), {
+        timeoutMs: socketTimeoutMs,
+      });
+      return {
+        response,
+        tokenRejected: isShiftError(response) && isInvalidControlTokenError(response.error),
+      };
+    }
+
+    let lastResponse: ShiftResponse | undefined;
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i]!;
+      const response = await request(socketPath, buildRequest(candidate.token), {
+        timeoutMs: socketTimeoutMs,
+      });
+      if (!isShiftError(response)) {
+        if (id6 !== undefined) {
+          if (candidate.kind === 'pending') {
+            try {
+              promotePendingHostControlToken(opts.baseStateDir, id6);
+            } catch (error) {
+              opts.err?.(
+                `host reconciler: failed to promote pending control token for '${id6}': ${errMsg(error)}`,
+              );
+            }
+          } else if (hasPendingFile) {
+            removePendingHostControlToken(opts.baseStateDir, id6);
+          }
+        }
+        return { response, tokenRejected: false };
+      }
+      lastResponse = response;
+      const rejected = isInvalidControlTokenError(response.error);
+      if (rejected && i + 1 < candidates.length) {
+        continue;
+      }
+      return { response, tokenRejected: rejected };
+    }
+    return {
+      response: lastResponse ?? { error: 'control request failed' },
+      tokenRejected: false,
+    };
+  };
 
   return {
     policy: opts.policy,
@@ -851,83 +1186,101 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
     async spawnShift(params) {
       const id6 = deriveHostShiftId6(params.shift.id);
       const controlToken = randomBytes(32).toString('hex');
-      writeHostControlToken(opts.baseStateDir, id6, controlToken);
+      stagePendingHostControlToken(opts.baseStateDir, id6, controlToken);
 
-      const args = buildManagedShiftSpawnArgs(bin, params, opts);
+      try {
+        const args = buildManagedShiftSpawnArgs(bin, params, opts);
 
-      const resolvedGithubEnv = await resolveManagedShiftGithubEnv(
-        baseEnv,
-        opts.githubAuth ?? 'env',
-        {
-          ...(opts.execGhAuthToken !== undefined ? { execGhAuthToken: opts.execGhAuthToken } : {}),
-          ...(opts.err !== undefined ? { err: opts.err } : {}),
-          ...(opts.ghAuthTimeoutMs !== undefined ? { timeoutMs: opts.ghAuthTimeoutMs } : {}),
-        },
-      );
-      const childEnv: NodeJS.ProcessEnv = {
-        ...resolvedGithubEnv,
-        [HOST_POLICY_SNAPSHOT_ENV]: params.snapshotPath,
-        [HOST_SHIFT_CONTROL_TOKEN_ENV]: controlToken,
-      };
-      // Ensure stateDir exists and launch the managed child shift with cwd = stateDir
-      // so relative socket paths (`shift.sock` / `shift.sock.lock`) always stay well
-      // under macOS's 104-byte Unix-domain socket limit regardless of baseStateDir depth.
-      mkdirSync(params.stateDir, { recursive: true, mode: 0o700 });
-      const child = spawn(process.execPath, args, {
-        cwd: params.stateDir,
-        detached: true,
-        stdio: 'ignore',
-        env: childEnv,
-      });
-      let earlyExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
-      let spawnError: Error | undefined;
-      child.once('error', (error) => {
-        spawnError = error;
-      });
-      child.once('exit', (code, signal) => {
-        earlyExit = { code, signal };
-      });
-      child.unref();
+        const resolvedGithubEnv = await resolveManagedShiftGithubEnv(
+          baseEnv,
+          opts.githubAuth ?? 'env',
+          {
+            ...(opts.execGhAuthToken !== undefined ? { execGhAuthToken: opts.execGhAuthToken } : {}),
+            ...(opts.err !== undefined ? { err: opts.err } : {}),
+            ...(opts.ghAuthTimeoutMs !== undefined ? { timeoutMs: opts.ghAuthTimeoutMs } : {}),
+          },
+        );
+        const childEnv: NodeJS.ProcessEnv = {
+          ...resolvedGithubEnv,
+          [HOST_POLICY_SNAPSHOT_ENV]: params.snapshotPath,
+          [HOST_SHIFT_CONTROL_TOKEN_ENV]: controlToken,
+        };
+        // Ensure stateDir exists and launch the managed child shift with cwd = stateDir
+        // so relative socket paths (`shift.sock` / `shift.sock.lock`) always stay well
+        // under macOS's 104-byte Unix-domain socket limit regardless of baseStateDir depth.
+        mkdirSync(params.stateDir, { recursive: true, mode: 0o700 });
+        const child = spawnChild(process.execPath, args, {
+          cwd: params.stateDir,
+          detached: true,
+          stdio: 'ignore',
+          env: childEnv,
+        });
+        let earlyExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+        let spawnError: Error | undefined;
+        child.once('error', (error) => {
+          spawnError = error;
+        });
+        child.once('exit', (code, signal) => {
+          earlyExit = { code, signal };
+        });
+        child.unref();
 
-      const deadline = Date.now() + spawnTimeoutMs;
-      while (Date.now() < deadline) {
-        if (spawnError !== undefined) {
-          throw new Error(`failed to spawn child shift '${params.shift.name}': ${spawnError.message}`);
-        }
-        if (earlyExit !== undefined) {
-          throw new Error(
-            `child shift '${params.shift.name}' exited before socket ready (code=${String(earlyExit.code)}, signal=${String(earlyExit.signal)})`,
-          );
-        }
-        try {
-          const response = await requestShift(params.socketPath, { op: 'status' }, { timeoutMs: 1_000 });
-          if (!isShiftError(response) && 'in_flight' in response && 'serve_crews' in response) {
-            return response;
+        const checkChildHealth = (): void => {
+          if (spawnError !== undefined) {
+            throw new Error(`failed to spawn child shift '${params.shift.name}': ${spawnError.message}`);
           }
-        } catch {
-          // Socket not ready yet; keep polling until deadline.
+          if (earlyExit !== undefined) {
+            throw new Error(
+              `child shift '${params.shift.name}' exited before socket ready (code=${String(earlyExit.code)}, signal=${String(earlyExit.signal)})`,
+            );
+          }
+        };
+
+        const deadline = Date.now() + spawnTimeoutMs;
+        while (Date.now() < deadline) {
+          checkChildHealth();
+          if (child.pid === undefined) {
+            await new Promise<void>((r) => setTimeout(r, 10));
+            checkChildHealth();
+            if (child.pid === undefined) {
+              throw new Error(`failed to spawn child shift '${params.shift.name}': missing child PID`);
+            }
+          }
+          try {
+            const response = await request(params.socketPath, { op: 'status' }, { timeoutMs: 1_000 });
+            if (
+              !isShiftError(response) &&
+              'in_flight' in response &&
+              'serve_crews' in response &&
+              typeof response.pid === 'number' &&
+              response.pid === child.pid
+            ) {
+              promotePendingHostControlToken(opts.baseStateDir, id6);
+              return response;
+            }
+          } catch {
+            // Socket not ready yet; keep polling until deadline.
+          }
+          await new Promise<void>((r) => setTimeout(r, 50));
         }
-        await new Promise<void>((r) => setTimeout(r, 50));
+        throw new Error(
+          `timed out waiting for child shift '${params.shift.name}' socket at ${params.socketPath}`,
+        );
+      } catch (error) {
+        removePendingHostControlToken(opts.baseStateDir, id6);
+        throw error;
       }
-      throw new Error(
-        `timed out waiting for child shift '${params.shift.name}' socket at ${params.socketPath}`,
-      );
     },
     async reconfigureShift(socketPath, params) {
-      const controlToken = readHostControlTokenForSocket(opts.baseStateDir, socketPath);
-      const response = await requestShift(
-        socketPath,
-        {
-          op: 'reconfigure',
-          revision: params.revision,
-          crews: params.crews,
-          ...(params.scopes !== undefined ? { scopes: params.scopes } : {}),
-          ...(params.maxConcurrentAgents !== undefined ? { maxConcurrentAgents: params.maxConcurrentAgents } : {}),
-          ...(params.dispatchCap !== undefined ? { dispatchCap: params.dispatchCap } : {}),
-          ...(controlToken !== undefined ? { controlToken } : {}),
-        },
-        { timeoutMs: socketTimeoutMs },
-      );
+      const { response } = await requestWithControlTokenFallback(socketPath, (controlToken) => ({
+        op: 'reconfigure',
+        revision: params.revision,
+        crews: params.crews,
+        ...(params.scopes !== undefined ? { scopes: params.scopes } : {}),
+        ...(params.maxConcurrentAgents !== undefined ? { maxConcurrentAgents: params.maxConcurrentAgents } : {}),
+        ...(params.dispatchCap !== undefined ? { dispatchCap: params.dispatchCap } : {}),
+        ...(controlToken !== undefined ? { controlToken } : {}),
+      }));
       if (isShiftError(response)) {
         throw new Error(`reconfigure failed: ${response.error}`);
       }
@@ -937,16 +1290,11 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
       return response;
     },
     async drainShift(socketPath, revision) {
-      const controlToken = readHostControlTokenForSocket(opts.baseStateDir, socketPath);
-      const response = await requestShift(
-        socketPath,
-        {
-          op: 'drain',
-          ...(revision !== undefined ? { revision } : {}),
-          ...(controlToken !== undefined ? { controlToken } : {}),
-        },
-        { timeoutMs: socketTimeoutMs },
-      );
+      const { response } = await requestWithControlTokenFallback(socketPath, (controlToken) => ({
+        op: 'drain',
+        ...(revision !== undefined ? { revision } : {}),
+        ...(controlToken !== undefined ? { controlToken } : {}),
+      }));
       if (isShiftError(response)) {
         throw new Error(`drain failed: ${response.error}`);
       }
@@ -956,37 +1304,112 @@ export function createDefaultReconcilerDeps(opts: DefaultReconcilerOptions): Rec
       return response;
     },
     async endShift(socketPath) {
-      const controlToken = readHostControlTokenForSocket(opts.baseStateDir, socketPath);
+      let tokenRejectedError: string | undefined;
       try {
-        const response = await requestShift(
+        const { response, tokenRejected } = await requestWithControlTokenFallback(
           socketPath,
-          { op: 'end', ...(controlToken !== undefined ? { controlToken } : {}) },
-          { timeoutMs: socketTimeoutMs },
+          (controlToken) => ({
+            op: 'end',
+            ...(controlToken !== undefined ? { controlToken } : {}),
+          }),
         );
         if (isShiftError(response)) {
-          throw new Error(`end failed: ${response.error}`);
+          if (tokenRejected) {
+            tokenRejectedError = response.error;
+          } else {
+            throw new Error(`end failed: ${response.error}`);
+          }
         }
       } catch (error) {
         if (error instanceof ShiftClientError && error.absent) {
-          removeHostControlTokenForSocket(opts.baseStateDir, socketPath);
+          removeAllHostControlTokensForSocket(opts.baseStateDir, socketPath);
           return;
         }
         throw error;
       }
+
+      const waitForSocketClose = async (): Promise<boolean> => {
+        const closeDeadline = Date.now() + Math.min(socketTimeoutMs, 5_000);
+        while (Date.now() < closeDeadline) {
+          try {
+            await request(socketPath, { op: 'status' }, { timeoutMs: 250 });
+          } catch (error) {
+            if (error instanceof ShiftClientError && error.absent) {
+              return true;
+            }
+          }
+          await new Promise<void>((r) => setTimeout(r, 25));
+        }
+        return false;
+      };
+
+      if (tokenRejectedError !== undefined) {
+        let statusResp: ShiftResponse;
+        try {
+          statusResp = await request(
+            socketPath,
+            { op: 'status' },
+            { timeoutMs: Math.min(socketTimeoutMs, 2_000) },
+          );
+        } catch (error) {
+          if (error instanceof ShiftClientError && error.absent) {
+            removeAllHostControlTokensForSocket(opts.baseStateDir, socketPath);
+            return;
+          }
+          throw new Error(`end failed: ${tokenRejectedError}`);
+        }
+        if (
+          isShiftError(statusResp) ||
+          !('in_flight' in statusResp && 'serve_crews' in statusResp)
+        ) {
+          throw new Error(`end failed: ${tokenRejectedError}`);
+        }
+
+        const stateDir = dirname(resolve(socketPath));
+        let targetPid: number | undefined;
+        if (statusResp.pid !== undefined) {
+          if (
+            !isPlausibleTargetPid(statusResp.pid) ||
+            !(await verifyManagedShiftPid(statusResp.pid, stateDir))
+          ) {
+            throw new Error(`end failed: ${tokenRejectedError}`);
+          }
+          targetPid = statusResp.pid;
+        } else {
+          // Pre-upgrade 0.5.91 child shifts omit `status.pid`; recover only on a unique verified match.
+          const foundPid = await findManagedShiftPid(stateDir);
+          if (!isPlausibleTargetPid(foundPid)) {
+            throw new Error(`end failed: ${tokenRejectedError}`);
+          }
+          targetPid = foundPid;
+        }
+
+        opts.err?.(
+          `host reconciler: control token rejected for shift at ${stateDir}; recovering via SIGTERM to verified pid ${targetPid}`,
+        );
+        try {
+          signalPid(targetPid, 'SIGTERM');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ESRCH') {
+            throw new Error(`end failed: failed to signal shift pid ${targetPid}: ${errMsg(error)}`);
+          }
+        }
+
+        const closed = await waitForSocketClose();
+        if (!closed) {
+          throw new Error(
+            'end failed: timed out waiting for child shift socket to close after SIGTERM recovery',
+          );
+        }
+        removeAllHostControlTokensForSocket(opts.baseStateDir, socketPath);
+        return;
+      }
+
       // Wait briefly for the shutting-down shift daemon to close its socket so
       // an immediate respawn into the same `h/<id6>` directory never races with
       // the dying process.
-      const closeDeadline = Date.now() + Math.min(socketTimeoutMs, 5_000);
-      while (Date.now() < closeDeadline) {
-        try {
-          await requestShift(socketPath, { op: 'status' }, { timeoutMs: 250 });
-        } catch {
-          removeHostControlTokenForSocket(opts.baseStateDir, socketPath);
-          return;
-        }
-        await new Promise<void>((r) => setTimeout(r, 25));
-      }
-      removeHostControlTokenForSocket(opts.baseStateDir, socketPath);
+      await waitForSocketClose();
+      removeAllHostControlTokensForSocket(opts.baseStateDir, socketPath);
     },
   };
 }
