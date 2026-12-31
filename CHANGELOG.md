@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.92](https://github.com/typicalday/owenloop/compare/v0.5.91...v0.5.92) (2026-12-31)
+
+
+### Bug Fixes
+
+* **work:** prevent host reconciler control-token lockout and add self-healing ([#519](https://github.com/typicalday/owenloop/issues/519)) ([c189558](https://github.com/typicalday/owenloop/commit/c18955848d31f80bbd88281641f6bdf4a8e0ab31))
+
 ## [0.5.91](https://github.com/typicalday/owenloop/compare/v0.5.90...v0.5.91) (2026-12-31)
 
 
