@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.91](https://github.com/typicalday/owenloop/compare/v0.5.90...v0.5.91) (2026-12-31)
+
+
+### Features
+
+* **hub,cli:** add generalized Hub coordination client, CLI, tests, and editorial example ([#517](https://github.com/typicalday/owenloop/issues/517)) ([57edaa6](https://github.com/typicalday/owenloop/commit/57edaa61a5c16a810ce21bd60db3bf23d12d95b7))
+
 ## [0.5.90](https://github.com/typicalday/owenloop/compare/v0.5.89...v0.5.90) (2026-12-28)
 
 
