@@ -47,7 +47,7 @@ import {
   haltObservedHostShifts,
   reconcileDesiredShifts,
   sanitizeReconcilerErrorForHub,
-  type ObservedChildShift,
+  type LiveObservedChildShift,
   type ReconcilerDeps,
 } from '../src/host/reconciler.ts';
 import { defaultHostResourceBindingsPath } from '../src/host/resource-bindings.ts';
@@ -771,7 +771,7 @@ test('T05 FC-3: offline start safe wait, reconnect envelope re-post, live shiftC
       getToken: async () => TEST_BEARER,
     });
 
-    const runningShifts = new Map<string, ObservedChildShift>();
+    const runningShifts = new Map<string, LiveObservedChildShift>();
     let spawnCount = 0;
     let reconfigureCount = 0;
     let endCount = 0;

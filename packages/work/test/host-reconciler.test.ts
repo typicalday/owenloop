@@ -6,7 +6,7 @@ import type { HostPolicy } from '../src/host/policy.ts';
 import {
   buildManagedShiftSpawnArgs,
   reconcileDesiredShifts,
-  type ObservedChildShift,
+  type LiveObservedChildShift,
   type ReconcilerDeps,
 } from '../src/host/reconciler.ts';
 import {
@@ -69,7 +69,7 @@ test('host reconciler: converges desired shifts idempotently across revisions', 
   const events: string[] = [];
   const snapshotsWritten: Array<{ shiftId: string; revision: number }> = [];
 
-  const live = new Map<string, ObservedChildShift>();
+  const live = new Map<string, LiveObservedChildShift>();
   const deps: ReconcilerDeps = {
     policy,
     baseStateDir: '/tmp/base',
@@ -380,7 +380,7 @@ test('host loop: wake cursor change refreshes rosters and desired shifts and 429
 test('host reconciler: detects same-revision snapshot policy drift and respawns on boot-invariant changes', async () => {
   const basePolicy = samplePolicy();
   const persisted = new Map<string, ManagedShiftPolicySnapshot>();
-  const live = new Map<string, ObservedChildShift>();
+  const live = new Map<string, LiveObservedChildShift>();
   const events: string[] = [];
 
   const makeDeps = (policy: HostPolicy): ReconcilerDeps => ({
@@ -1053,7 +1053,7 @@ test('host validator and reconciler thread optional scopes through validation, d
   const reconfigCalls: Array<{ revision: number; crews: string[]; scopes?: string[] }> = [];
   const endedSockets: string[] = [];
   const persisted = new Map<string, ManagedShiftPolicySnapshot>();
-  const live = new Map<string, ObservedChildShift>();
+  const live = new Map<string, LiveObservedChildShift>();
 
   const deps: ReconcilerDeps = {
     policy,
@@ -1176,7 +1176,7 @@ test('host reconciler: allowCommandLane true with execReserve on equal caps conv
     maxConcurrentAgents: 4,
     dispatchCap: 4,
   };
-  const live = new Map<string, ObservedChildShift>();
+  const live = new Map<string, LiveObservedChildShift>();
   const persisted = new Map<string, ManagedShiftPolicySnapshot>();
   const events: string[] = [];
 

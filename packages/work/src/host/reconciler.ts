@@ -55,12 +55,30 @@ import {
 } from './snapshot.ts';
 import { deriveHostShiftId6, validateDesiredShifts } from './validator.ts';
 
-export interface ObservedChildShift {
+export interface LiveObservedChildShift {
   /** 6-hex directory name under `<baseStateDir>/h/<id6>`. */
   id6: string;
   stateDir: string;
   socketPath: string;
+  reachable?: true;
   status: ShiftStatus;
+}
+
+export interface UnreachableObservedChildShift {
+  /** 6-hex directory name under `<baseStateDir>/h/<id6>`. */
+  id6: string;
+  stateDir: string;
+  socketPath: string;
+  reachable: false;
+  error: string;
+}
+
+export type ObservedChildShift = LiveObservedChildShift | UnreachableObservedChildShift;
+
+export function isObservedShiftUnreachable(
+  obs: ObservedChildShift,
+): obs is UnreachableObservedChildShift {
+  return obs.reachable === false;
 }
 
 export interface SpawnManagedShiftParams {
@@ -109,6 +127,9 @@ function errMsg(error: unknown): string {
  */
 export function sanitizeReconcilerErrorForHub(error: unknown): string {
   const raw = errMsg(error);
+  if (/child shift unreachable/i.test(raw)) {
+    return 'reconcile_failed: child shift temporarily unreachable';
+  }
   if (/timed out waiting for child shift/i.test(raw)) {
     return 'reconcile_failed: child shift startup timed out';
   }
@@ -210,7 +231,9 @@ export async function reconcileDesiredShifts(
           claimedId6.add(id6);
           const running = observedById6.get(id6);
           if (running !== undefined) {
-            appliedRevision = running.status.applied_revision ?? 0;
+            appliedRevision = isObservedShiftUnreachable(running)
+              ? 0
+              : (running.status.applied_revision ?? 0);
             try {
               await deps.endShift(running.socketPath);
             } catch (error) {
@@ -256,6 +279,19 @@ export async function reconcileDesiredShifts(
       });
 
     try {
+      if (obs !== undefined && isObservedShiftUnreachable(obs)) {
+        err(`host reconciler: shift '${shift.id}' is temporarily unreachable: ${obs.error}`);
+        reports.push({
+          id: shift.id,
+          observedState: 'error',
+          appliedRevision: 0,
+          activeAgents: 0,
+          inFlight: 0,
+          error: sanitizeReconcilerErrorForHub(new Error(`child shift unreachable: ${obs.error}`)),
+          updatedAt: new Date(now()).toISOString(),
+        });
+        continue;
+      }
       if (shift.desiredState === 'running') {
         if (obs === undefined) {
           const snapshotPath = deps.writeSnapshot(buildSnapshot());
@@ -457,12 +493,13 @@ export async function reconcileDesiredShifts(
       }
     } catch (error) {
       err(`host reconciler: shift '${shift.id}' failed: ${errMsg(error)}`);
+      const liveObs = obs !== undefined && !isObservedShiftUnreachable(obs) ? obs : undefined;
       reports.push({
         id: shift.id,
         observedState: 'error',
-        appliedRevision: obs?.status.applied_revision ?? 0,
-        activeAgents: obs !== undefined ? countActiveAgents(obs.status) : 0,
-        inFlight: obs !== undefined ? countInFlight(obs.status) : 0,
+        appliedRevision: liveObs?.status.applied_revision ?? 0,
+        activeAgents: liveObs !== undefined ? countActiveAgents(liveObs.status) : 0,
+        inFlight: liveObs !== undefined ? countInFlight(liveObs.status) : 0,
         error: sanitizeReconcilerErrorForHub(error),
         updatedAt: new Date(now()).toISOString(),
       });
@@ -522,11 +559,19 @@ export async function haltObservedHostShifts(
   }
 }
 
-/** Discover live host-managed child shifts under `<baseStateDir>/h/*`. */
+export interface DiscoverObservedHostShiftsOptions {
+  request?: typeof requestShift;
+  retryDelayMs?: number;
+}
+
+/** Discover live or temporarily unreachable host-managed child shifts under `<baseStateDir>/h/*`. */
 export async function discoverObservedHostShifts(
   baseStateDir: string,
   timeoutMs = 2_000,
+  options: DiscoverObservedHostShiftsOptions = {},
 ): Promise<ObservedChildShift[]> {
+  const request = options.request ?? requestShift;
+  const retryDelayMs = options.retryDelayMs ?? 100;
   const root = hostManagedShiftsRoot(baseStateDir);
   if (!existsSync(root)) return [];
   let entries;
@@ -544,19 +589,46 @@ export async function discoverObservedHostShifts(
     const stateDir = join(root, entry.name);
     const socketPath = shiftSocketPath(stateDir);
     if (!existsSync(socketPath)) continue;
-    try {
-      const response = await requestShift(socketPath, { op: 'status' }, { timeoutMs });
-      if (isShiftError(response)) continue;
-      if ('in_flight' in response && 'serve_crews' in response) {
-        found.push({
-          id6: entry.name,
-          stateDir,
-          socketPath,
-          status: response,
-        });
+
+    let resolved: ObservedChildShift | undefined;
+    let absent = false;
+    let lastError = 'status probe failed';
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await request(socketPath, { op: 'status' }, { timeoutMs });
+        if (!isShiftError(response) && 'in_flight' in response && 'serve_crews' in response) {
+          resolved = {
+            id6: entry.name,
+            stateDir,
+            socketPath,
+            status: response,
+          };
+          break;
+        }
+        lastError = isShiftError(response) ? response.error : 'unexpected status response shape';
+      } catch (error) {
+        if (error instanceof ShiftClientError && error.absent) {
+          absent = true;
+          break;
+        }
+        lastError = errMsg(error);
       }
-    } catch {
-      // Stale or dead child shift socket — skip.
+      if (attempt === 0 && retryDelayMs > 0) {
+        await new Promise<void>((r) => setTimeout(r, retryDelayMs));
+      }
+    }
+
+    if (resolved !== undefined) {
+      found.push(resolved);
+    } else if (!absent) {
+      found.push({
+        id6: entry.name,
+        stateDir,
+        socketPath,
+        reachable: false,
+        error: lastError,
+      });
     }
   }
   return found;
