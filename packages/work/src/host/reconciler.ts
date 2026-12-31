@@ -963,6 +963,32 @@ function execPs(args: string[], maxBuffer: number): Promise<string> {
   });
 }
 
+function execPgrepShiftStart(myUid: number): Promise<string> {
+  return new Promise<string>((resolvePromise, reject) => {
+    execFile(
+      'pgrep',
+      ['-U', String(myUid), '-lf', 'shift start'],
+      {
+        timeout: 2_000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (error !== null) {
+          // pgrep exits 1 when zero processes match the pattern.
+          if ((error as { code?: unknown }).code === 1) {
+            resolvePromise('');
+            return;
+          }
+          reject(error);
+          return;
+        }
+        resolvePromise(typeof stdout === 'string' ? stdout : '');
+      },
+    );
+  });
+}
+
 function readLinuxProcRealUid(pid: number): number | undefined {
   try {
     const statusText = readFileSync(`/proc/${pid}/status`, 'utf8');
@@ -1004,7 +1030,7 @@ async function defaultVerifyManagedShiftPid(pid: number, stateDir: string): Prom
   }
 
   try {
-    const stdout = await execPs(['-p', String(pid), '-o', 'uid=,command='], 64 * 1024);
+    const stdout = await execPs(['-ww', '-p', String(pid), '-o', 'uid=,command='], 64 * 1024);
     const line = stdout
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -1016,7 +1042,23 @@ async function defaultVerifyManagedShiftPid(pid: number, stateDir: string): Prom
     if (!Number.isInteger(procUid) || procUid !== myUid) return false;
     return matchesShiftStartCommandLine(match[2]!, expectedStateDirs);
   } catch {
-    return false;
+    // On macOS, `/bin/ps` is setuid-root and fails with EPERM inside sandbox-exec;
+    // fall back to non-setuid `pgrep -U <uid> -lf` which enforces real-UID ownership.
+    try {
+      const stdout = await execPgrepShiftStart(myUid);
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (line.length === 0) continue;
+        const match = /^(\d+)\s+(.+)$/.exec(line);
+        if (match === null) continue;
+        if (Number(match[1]) === pid) {
+          return matchesShiftStartCommandLine(match[2]!, expectedStateDirs);
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -1047,7 +1089,7 @@ async function defaultFindManagedShiftPid(stateDir: string): Promise<number | un
   }
 
   try {
-    const stdout = await execPs(['-eo', 'pid=,uid=,command='], 4 * 1024 * 1024);
+    const stdout = await execPs(['-ww', '-eo', 'pid=,uid=,command='], 4 * 1024 * 1024);
     for (const rawLine of stdout.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (line.length === 0) continue;
@@ -1062,7 +1104,24 @@ async function defaultFindManagedShiftPid(stateDir: string): Promise<number | un
     }
     return matches.length === 1 ? matches[0] : undefined;
   } catch {
-    return undefined;
+    // Fallback for sandboxed macOS where setuid `/bin/ps` is blocked by EPERM.
+    try {
+      const stdout = await execPgrepShiftStart(myUid);
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (line.length === 0) continue;
+        const match = /^(\d+)\s+(.+)$/.exec(line);
+        if (match === null) continue;
+        const pid = Number(match[1]);
+        if (!isPlausibleTargetPid(pid)) continue;
+        if (matchesShiftStartCommandLine(match[2]!, expectedStateDirs)) {
+          matches.push(pid);
+        }
+      }
+      return matches.length === 1 ? matches[0] : undefined;
+    } catch {
+      return undefined;
+    }
   }
 }
 

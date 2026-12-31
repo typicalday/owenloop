@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import type { ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
   chmodSync,
@@ -1965,6 +1965,130 @@ test('endShift self-heals mismatched token via verified-PID SIGTERM, refuses inv
     );
     assert.equal(existsSync(activeTokenPath), true);
   } finally {
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('endShift default OS PID verification falls back to pgrep when ps is blocked (sandboxed macOS) and still rejects unrelated processes', async () => {
+  const tmpBase = mkdtempSync(join(tmpdir(), 'ol-os-pid-'));
+  const fakeBinDir = join(tmpBase, 'bin');
+  const prevPath = process.env['PATH'] ?? '';
+  let dummyShift: ChildProcess | undefined;
+  let unrelatedProc: ChildProcess | undefined;
+  try {
+    const policy = samplePolicy();
+    const shiftId = 'shift-os-verify-1';
+    const id6 = deriveHostShiftId6(shiftId);
+    const stateDir = hostShiftDir(tmpBase, shiftId);
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const socketPath = shiftSocketPath(stateDir);
+    const activeTokenPath = join(tmpBase, 'h-control', `${id6}.token`);
+
+    // Spawn a real dummy node process with shift start --state-dir <stateDir> in argv,
+    // plus an unrelated node process without shift start.
+    dummyShift = spawn(
+      process.execPath,
+      [
+        '-e',
+        'process.on("SIGTERM", () => process.exit(0)); setTimeout(() => {}, 15000);',
+        'shift',
+        'start',
+        'alpha',
+        '--state-dir',
+        stateDir,
+      ],
+      { stdio: 'ignore' },
+    );
+    unrelatedProc = spawn(
+      process.execPath,
+      ['-e', 'process.on("SIGTERM", () => process.exit(0)); setTimeout(() => {}, 15000);'],
+      { stdio: 'ignore' },
+    );
+    assert.ok(typeof dummyShift.pid === 'number' && dummyShift.pid > 1);
+    assert.ok(typeof unrelatedProc.pid === 'number' && unrelatedProc.pid > 1);
+    // Give the OS a moment to populate process argv.
+    await new Promise<void>((r) => setTimeout(r, 100));
+
+    // Prepend a failing `ps` shim (simulating macOS sandbox-exec EPERM on setuid /bin/ps).
+    if (process.platform !== 'linux') {
+      mkdirSync(fakeBinDir, { recursive: true, mode: 0o700 });
+      const fakePs = join(fakeBinDir, 'ps');
+      writeFileSync(fakePs, '#!/bin/sh\nexit 126\n', { mode: 0o700 });
+      chmodSync(fakePs, 0o700);
+      process.env['PATH'] = `${fakeBinDir}:${prevPath}`;
+    }
+
+    // 1. Real defaultVerifyManagedShiftPid rejects the unrelated process PID.
+    writeMode600(activeTokenPath, 'corrupt-token\n');
+    const unrelatedSignals: number[] = [];
+    const depsUnrelated = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      signalPid: (pid) => {
+        unrelatedSignals.push(pid);
+      },
+      request: (async (_sock: string, req: ShiftRequest): Promise<ShiftResponse> => {
+        if (req.op === 'end') return { error: 'end rejected: invalid supervisor control token' };
+        return makeShiftStatus({ pid: unrelatedProc!.pid! });
+      }) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await assert.rejects(
+      () => depsUnrelated.endShift(socketPath),
+      /end failed: end rejected: invalid supervisor control token/,
+    );
+    assert.deepEqual(unrelatedSignals, []);
+
+    // 2. Real defaultVerifyManagedShiftPid accepts dummyShift.pid even when `ps` fails (pgrep fallback).
+    let closed1 = false;
+    const verifiedSignals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    const depsVerified = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      signalPid: (pid, sig) => {
+        verifiedSignals.push({ pid, signal: sig });
+        closed1 = true;
+      },
+      request: (async (_sock: string, req: ShiftRequest): Promise<ShiftResponse> => {
+        if (req.op === 'end') return { error: 'end rejected: invalid supervisor control token' };
+        if (closed1) throw new ShiftClientError('no daemon', { absent: true, code: 'ENOENT' });
+        return makeShiftStatus({ pid: dummyShift!.pid! });
+      }) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await depsVerified.endShift(socketPath);
+    assert.deepEqual(verifiedSignals, [{ pid: dummyShift.pid, signal: 'SIGTERM' }]);
+
+    // 3. Real defaultFindManagedShiftPid (omitted status.pid) also recovers dummyShift.pid via pgrep fallback.
+    writeMode600(activeTokenPath, 'corrupt-token-legacy\n');
+    let closed2 = false;
+    const foundSignals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    const depsLegacyFind = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      signalPid: (pid, sig) => {
+        foundSignals.push({ pid, signal: sig });
+        closed2 = true;
+      },
+      request: (async (_sock: string, req: ShiftRequest): Promise<ShiftResponse> => {
+        if (req.op === 'end') return { error: 'end rejected: invalid supervisor control token' };
+        if (closed2) throw new ShiftClientError('no daemon', { absent: true, code: 'ENOENT' });
+        return makeShiftStatus(); // pid omitted (pre-upgrade 0.5.91)
+      }) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await depsLegacyFind.endShift(socketPath);
+    assert.deepEqual(foundSignals, [{ pid: dummyShift.pid, signal: 'SIGTERM' }]);
+  } finally {
+    process.env['PATH'] = prevPath;
+    if (dummyShift !== undefined && dummyShift.exitCode === null) dummyShift.kill('SIGKILL');
+    if (unrelatedProc !== undefined && unrelatedProc.exitCode === null) unrelatedProc.kill('SIGKILL');
     rmSync(tmpBase, { recursive: true, force: true });
   }
 });
