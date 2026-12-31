@@ -1,16 +1,35 @@
 import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { createHostLoop } from '../src/host/loop.ts';
 import type { HostPolicy } from '../src/host/policy.ts';
 import {
   buildManagedShiftSpawnArgs,
+  createDefaultReconcilerDeps,
+  discoverObservedHostShifts,
+  isObservedShiftUnreachable,
   reconcileDesiredShifts,
-  type ObservedChildShift,
+  type LiveObservedChildShift,
   type ReconcilerDeps,
+  type UnreachableObservedChildShift,
 } from '../src/host/reconciler.ts';
 import {
   buildHostPolicySnapshot,
+  HOST_SHIFT_CONTROL_TOKEN_ENV,
   type ManagedShiftPolicySnapshot,
 } from '../src/host/snapshot.ts';
 import { deriveHostShiftId6, validateDesiredShift } from '../src/host/validator.ts';
@@ -21,7 +40,9 @@ import {
   type HostEnvelope,
   type ObservedShiftReport,
 } from '../src/hub/types.ts';
-import type { ShiftStatus } from '../src/shift/protocol.ts';
+import { ShiftClientError, shiftSocketPath } from '../src/shift/client.ts';
+import type { ShiftRequest, ShiftResponse, ShiftStatus } from '../src/shift/protocol.ts';
+import { hostShiftDir } from '../src/shift/state.ts';
 
 function samplePolicy(): HostPolicy {
   return {
@@ -69,7 +90,7 @@ test('host reconciler: converges desired shifts idempotently across revisions', 
   const events: string[] = [];
   const snapshotsWritten: Array<{ shiftId: string; revision: number }> = [];
 
-  const live = new Map<string, ObservedChildShift>();
+  const live = new Map<string, LiveObservedChildShift>();
   const deps: ReconcilerDeps = {
     policy,
     baseStateDir: '/tmp/base',
@@ -380,7 +401,7 @@ test('host loop: wake cursor change refreshes rosters and desired shifts and 429
 test('host reconciler: detects same-revision snapshot policy drift and respawns on boot-invariant changes', async () => {
   const basePolicy = samplePolicy();
   const persisted = new Map<string, ManagedShiftPolicySnapshot>();
-  const live = new Map<string, ObservedChildShift>();
+  const live = new Map<string, LiveObservedChildShift>();
   const events: string[] = [];
 
   const makeDeps = (policy: HostPolicy): ReconcilerDeps => ({
@@ -1053,7 +1074,7 @@ test('host validator and reconciler thread optional scopes through validation, d
   const reconfigCalls: Array<{ revision: number; crews: string[]; scopes?: string[] }> = [];
   const endedSockets: string[] = [];
   const persisted = new Map<string, ManagedShiftPolicySnapshot>();
-  const live = new Map<string, ObservedChildShift>();
+  const live = new Map<string, LiveObservedChildShift>();
 
   const deps: ReconcilerDeps = {
     policy,
@@ -1176,7 +1197,7 @@ test('host reconciler: allowCommandLane true with execReserve on equal caps conv
     maxConcurrentAgents: 4,
     dispatchCap: 4,
   };
-  const live = new Map<string, ObservedChildShift>();
+  const live = new Map<string, LiveObservedChildShift>();
   const persisted = new Map<string, ManagedShiftPolicySnapshot>();
   const events: string[] = [];
 
@@ -1333,4 +1354,755 @@ test('host reconciler: allowCommandLane true with execReserve on equal caps conv
   events.splice(0);
   await reconcileDesiredShifts([shift1], [...live.values()], makeDeps(legacyDriftedPolicy));
   assert.deepEqual(events, ['snapshot:shift-cmd-1@1', 'reconfigure:1']);
+});
+
+function writeMode600(filePath: string, content: string): void {
+  mkdirSync(join(filePath, '..'), { recursive: true, mode: 0o700 });
+  chmodSync(join(filePath, '..'), 0o700);
+  writeFileSync(filePath, content, { mode: 0o600 });
+  chmodSync(filePath, 0o600);
+}
+
+function makeMockChild(pid: number | undefined): ChildProcess & EventEmitter {
+  const emitter = new EventEmitter() as ChildProcess & EventEmitter;
+  Object.defineProperty(emitter, 'pid', { value: pid, configurable: true });
+  emitter.unref = () => emitter;
+  return emitter;
+}
+
+test('discoverObservedHostShifts distinguishes absent sockets from transient/persistent unreachable shifts', async () => {
+  const tmpBase = mkdtempSync(join(tmpdir(), 'ol-disc-'));
+  try {
+    const hRoot = join(tmpBase, 'h');
+    const dirMissing = join(hRoot, '000001');
+    const dirAbsent = join(hRoot, '000002');
+    const dirRetryOk = join(hRoot, '000003');
+    const dirTimedOut = join(hRoot, '000004');
+    const dirPrematureClose = join(hRoot, '000005');
+    const dirAbsentOnRetry = join(hRoot, '000006');
+    for (const d of [dirMissing, dirAbsent, dirRetryOk, dirTimedOut, dirPrematureClose, dirAbsentOnRetry]) {
+      mkdirSync(d, { recursive: true });
+    }
+    // Create placeholder shift.sock files for every directory except dirMissing.
+    for (const d of [dirAbsent, dirRetryOk, dirTimedOut, dirPrematureClose, dirAbsentOnRetry]) {
+      writeFileSync(shiftSocketPath(d), '');
+    }
+
+    const attempts = new Map<string, number>();
+    const fakeRequest = async (socketPath: string): Promise<ShiftResponse> => {
+      const n = (attempts.get(socketPath) ?? 0) + 1;
+      attempts.set(socketPath, n);
+
+      if (socketPath === shiftSocketPath(dirAbsent)) {
+        throw new ShiftClientError('no shift daemon', { absent: true, code: 'ECONNREFUSED' });
+      }
+      if (socketPath === shiftSocketPath(dirRetryOk)) {
+        if (n === 1) {
+          throw new ShiftClientError('timed out after 2000ms', { absent: false, code: 'ETIMEDOUT' });
+        }
+        return makeShiftStatus({ name: 'recovered-shift', pid: 41001 });
+      }
+      if (socketPath === shiftSocketPath(dirTimedOut)) {
+        throw new ShiftClientError('timed out after 2000ms', { absent: false, code: 'ETIMEDOUT' });
+      }
+      if (socketPath === shiftSocketPath(dirPrematureClose)) {
+        throw new ShiftClientError('shift daemon closed the connection before replying');
+      }
+      if (socketPath === shiftSocketPath(dirAbsentOnRetry)) {
+        if (n === 1) {
+          throw new ShiftClientError('timed out after 2000ms', { absent: false, code: 'ETIMEDOUT' });
+        }
+        throw new ShiftClientError('no shift daemon', { absent: true, code: 'ENOENT' });
+      }
+      throw new Error(`unexpected probe for ${socketPath}`);
+    };
+
+    const observed = await discoverObservedHostShifts(tmpBase, 500, {
+      request: fakeRequest as typeof import('../src/shift/client.ts').requestShift,
+      retryDelayMs: 0,
+    });
+
+    // Missing socket was never probed; absent socket was not retried; retry-ok and unreachable retried once.
+    assert.equal(attempts.get(shiftSocketPath(dirMissing)), undefined);
+    assert.equal(attempts.get(shiftSocketPath(dirAbsent)), 1);
+    assert.equal(attempts.get(shiftSocketPath(dirRetryOk)), 2);
+    assert.equal(attempts.get(shiftSocketPath(dirTimedOut)), 2);
+    assert.equal(attempts.get(shiftSocketPath(dirPrematureClose)), 2);
+    assert.equal(attempts.get(shiftSocketPath(dirAbsentOnRetry)), 2);
+
+    assert.deepEqual(
+      observed.map((o) => o.id6),
+      ['000003', '000004', '000005'],
+    );
+    const liveOk = observed[0]!;
+    assert.equal(isObservedShiftUnreachable(liveOk), false);
+    if (!isObservedShiftUnreachable(liveOk)) {
+      assert.equal(liveOk.status.name, 'recovered-shift');
+      assert.equal(liveOk.status.pid, 41001);
+    }
+    const timedOutObs = observed[1]!;
+    assert.equal(isObservedShiftUnreachable(timedOutObs), true);
+    if (isObservedShiftUnreachable(timedOutObs)) {
+      assert.match(timedOutObs.error, /timed out/i);
+    }
+    const closedObs = observed[2]!;
+    assert.equal(isObservedShiftUnreachable(closedObs), true);
+    if (isObservedShiftUnreachable(closedObs)) {
+      assert.match(closedObs.error, /closed the connection/i);
+    }
+  } finally {
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('reconcileDesiredShifts does not overwrite policy/token files or spawn duplicate when shift is unreachable', async () => {
+  const tmpBase = mkdtempSync(join(tmpdir(), 'ol-unreach-'));
+  try {
+    const policy = samplePolicy();
+    const shiftId = 'shift-busy-1';
+    const id6 = deriveHostShiftId6(shiftId);
+    const stateDir = hostShiftDir(tmpBase, shiftId);
+    const socketPath = shiftSocketPath(stateDir);
+    const policySnapPath = join(tmpBase, 'h-policy', `${id6}.json`);
+    const tokenPath = join(tmpBase, 'h-control', `${id6}.token`);
+    const initialPolicyBytes = '{"sentinel":"keep-policy"}\n';
+    const initialTokenBytes = 'live-control-token-bytes\n';
+    writeMode600(policySnapPath, initialPolicyBytes);
+    writeMode600(tokenPath, initialTokenBytes);
+
+    const unreachable: UnreachableObservedChildShift = {
+      id6,
+      stateDir,
+      socketPath,
+      reachable: false,
+      error: `shift daemon at ${socketPath} timed out after 2000ms`,
+    };
+
+    const calls: string[] = [];
+    const logged: string[] = [];
+    const deps: ReconcilerDeps = {
+      policy,
+      baseStateDir: tmpBase,
+      now: () => 1_700_000_000_000,
+      writeSnapshot() {
+        calls.push('writeSnapshot');
+        return policySnapPath;
+      },
+      removeSnapshot() {
+        calls.push('removeSnapshot');
+      },
+      async spawnShift() {
+        calls.push('spawnShift');
+        return makeShiftStatus();
+      },
+      async reconfigureShift() {
+        calls.push('reconfigureShift');
+        return makeShiftStatus();
+      },
+      async drainShift() {
+        calls.push('drainShift');
+        return makeShiftStatus({ draining: true });
+      },
+      async endShift(sock) {
+        calls.push(`endShift:${sock}`);
+      },
+      err: (line) => logged.push(line),
+    };
+
+    for (const desiredState of ['running', 'draining', 'stopped'] as const) {
+      calls.splice(0);
+      const reports = await reconcileDesiredShifts(
+        [
+          {
+            id: shiftId,
+            name: 'BusyShift',
+            desiredState,
+            crews: ['alpha'],
+            revision: 3,
+          },
+        ],
+        [unreachable],
+        deps,
+      );
+      assert.deepEqual(calls, [], `desiredState=${desiredState} must perform zero mutations on unreachable shift`);
+      assert.equal(reports.length, 1);
+      assert.equal(reports[0]!.observedState, 'error');
+      assert.equal(reports[0]!.appliedRevision, 0);
+      assert.equal(reports[0]!.activeAgents, 0);
+      assert.equal(reports[0]!.inFlight, 0);
+      assert.equal(reports[0]!.error, 'reconcile_failed: child shift temporarily unreachable');
+      assert.equal(reports[0]!.error?.includes(tmpBase), false, 'local paths must not leak in Hub report');
+      assert.equal(readFileSync(policySnapPath, 'utf8'), initialPolicyBytes);
+      assert.equal(readFileSync(tokenPath, 'utf8'), initialTokenBytes);
+    }
+
+    // Policy-denied directive still attempts endShift even when unreachable (security enforcement).
+    calls.splice(0);
+    const deniedReports = await reconcileDesiredShifts(
+      [
+        {
+          id: shiftId,
+          name: 'BusyShift',
+          desiredState: 'running',
+          crews: ['unauthorized-crew'],
+          revision: 4,
+        },
+      ],
+      [unreachable],
+      deps,
+    );
+    assert.equal(deniedReports[0]!.observedState, 'policy_denied');
+    assert.deepEqual(calls, [`endShift:${socketPath}`, 'removeSnapshot']);
+    assert.ok(logged.length >= 3);
+  } finally {
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('spawnShift stages 0600 .token.pending, verifies child PID, and leaves existing .token untouched on failure', async () => {
+  const tmpBase = mkdtempSync(join(tmpdir(), 'ol-spawn-tok-'));
+  try {
+    const policy = samplePolicy();
+    const shiftId = 'shift-token-stage-1';
+    const id6 = deriveHostShiftId6(shiftId);
+    const stateDir = hostShiftDir(tmpBase, shiftId);
+    const socketPath = shiftSocketPath(stateDir);
+    const snapshotPath = join(tmpBase, 'h-policy', `${id6}.json`);
+    const activeTokenPath = join(tmpBase, 'h-control', `${id6}.token`);
+    const pendingTokenPath = join(tmpBase, 'h-control', `${id6}.token.pending`);
+    const existingTokenBytes = 'existing-live-token-0123456789abcdef\n';
+    writeMode600(activeTokenPath, existingTokenBytes);
+
+    const desired: DesiredShift = {
+      id: shiftId,
+      name: 'StageShift',
+      desiredState: 'running',
+      crews: ['alpha'],
+      revision: 1,
+    };
+
+    // 1. earlyExit while a pre-existing shift answers status with a different PID:
+    //    existing .token stays byte-for-byte intact and .token.pending is cleaned up.
+    const depsEarlyExit = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      spawnTimeoutMs: 500,
+      spawnChild: (() => {
+        const child = makeMockChild(90001);
+        setTimeout(() => child.emit('exit', 1, null), 20);
+        return child;
+      }) as unknown as typeof import('node:child_process').spawn,
+      request: (async () => makeShiftStatus({ name: 'StageShift', pid: 11111 })) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await assert.rejects(
+      () => depsEarlyExit.spawnShift({ shift: desired, stateDir, socketPath, snapshotPath }),
+      /exited before socket ready/,
+    );
+    assert.equal(readFileSync(activeTokenPath, 'utf8'), existingTokenBytes);
+    assert.equal(existsSync(pendingTokenPath), false);
+
+    // 2. Stale/pre-existing shift answers status with mismatched PID until timeout -> never promotes.
+    const depsMismatchTimeout = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      spawnTimeoutMs: 140,
+      spawnChild: (() => makeMockChild(90002)) as unknown as typeof import('node:child_process').spawn,
+      request: (async () => makeShiftStatus({ name: 'StageShift', pid: 22222 })) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await assert.rejects(
+      () => depsMismatchTimeout.spawnShift({ shift: desired, stateDir, socketPath, snapshotPath }),
+      /timed out waiting for child shift/,
+    );
+    assert.equal(readFileSync(activeTokenPath, 'utf8'), existingTokenBytes);
+    assert.equal(existsSync(pendingTokenPath), false);
+
+    // 3. Stale/pre-existing shift answers status without pid -> never promotes.
+    const depsOmittedPidTimeout = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      spawnTimeoutMs: 140,
+      spawnChild: (() => makeMockChild(90003)) as unknown as typeof import('node:child_process').spawn,
+      request: (async () => makeShiftStatus({ name: 'StageShift' })) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await assert.rejects(
+      () => depsOmittedPidTimeout.spawnShift({ shift: desired, stateDir, socketPath, snapshotPath }),
+      /timed out waiting for child shift/,
+    );
+    assert.equal(readFileSync(activeTokenPath, 'utf8'), existingTokenBytes);
+    assert.equal(existsSync(pendingTokenPath), false);
+
+    // 4. Spawn error cleans up .token.pending without touching .token.
+    const depsSpawnErr = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      spawnTimeoutMs: 500,
+      spawnChild: (() => {
+        const child = makeMockChild(undefined);
+        process.nextTick(() => child.emit('error', new Error('spawn ENOENT')));
+        return child;
+      }) as unknown as typeof import('node:child_process').spawn,
+      request: (async () => {
+        throw new ShiftClientError('no daemon', { absent: true, code: 'ENOENT' });
+      }) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await assert.rejects(
+      () => depsSpawnErr.spawnShift({ shift: desired, stateDir, socketPath, snapshotPath }),
+      /failed to spawn child shift/,
+    );
+    assert.equal(readFileSync(activeTokenPath, 'utf8'), existingTokenBytes);
+    assert.equal(existsSync(pendingTokenPath), false);
+
+    // 5. Verified readiness (response.pid === child.pid) atomically promotes 0600 .token.pending -> .token.
+    let childEnvToken: string | undefined;
+    let pollCount = 0;
+    let sawPendingBeforePromote = false;
+    let sawActiveUntouchedDuringPoll = false;
+    const depsSuccess = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      spawnTimeoutMs: 1_000,
+      spawnChild: ((_cmd: string, _args: readonly string[], options?: { env?: NodeJS.ProcessEnv }) => {
+        childEnvToken = options?.env?.[HOST_SHIFT_CONTROL_TOKEN_ENV];
+        return makeMockChild(90005);
+      }) as unknown as typeof import('node:child_process').spawn,
+      request: (async () => {
+        pollCount += 1;
+        if (pollCount === 1) {
+          sawPendingBeforePromote =
+            existsSync(pendingTokenPath) &&
+            (lstatSync(pendingTokenPath).mode & 0o777) === 0o600 &&
+            readFileSync(pendingTokenPath, 'utf8').trim() === childEnvToken;
+          sawActiveUntouchedDuringPoll = readFileSync(activeTokenPath, 'utf8') === existingTokenBytes;
+          // Pre-existing shift still answering on poll 1 must NOT trigger promotion yet.
+          return makeShiftStatus({ name: 'StageShift', pid: 11111 });
+        }
+        return makeShiftStatus({ name: 'StageShift', pid: 90005 });
+      }) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    const st = await depsSuccess.spawnShift({ shift: desired, stateDir, socketPath, snapshotPath });
+    assert.equal(st.pid, 90005);
+    assert.equal(sawPendingBeforePromote, true);
+    assert.equal(sawActiveUntouchedDuringPoll, true);
+    assert.ok(childEnvToken !== undefined && childEnvToken.length === 64);
+    assert.equal(readFileSync(activeTokenPath, 'utf8').trim(), childEnvToken);
+    assert.equal(lstatSync(activeTokenPath).mode & 0o777, 0o600);
+    assert.equal(existsSync(pendingTokenPath), false);
+  } finally {
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('reconfigureShift, drainShift, and endShift recover from leftover .token.pending after supervisor crash', async () => {
+  const tmpBase = mkdtempSync(join(tmpdir(), 'ol-pending-fb-'));
+  try {
+    const policy = samplePolicy();
+    const shiftId = 'shift-crash-recover-1';
+    const id6 = deriveHostShiftId6(shiftId);
+    const stateDir = hostShiftDir(tmpBase, shiftId);
+    const socketPath = shiftSocketPath(stateDir);
+    const activeTokenPath = join(tmpBase, 'h-control', `${id6}.token`);
+    const pendingTokenPath = join(tmpBase, 'h-control', `${id6}.token.pending`);
+
+    const makeLiveResponder = (liveToken: () => string, endedFlag: { ended: boolean }) => {
+      const seenTokens: Array<string | undefined> = [];
+      const req = async (_sock: string, request: ShiftRequest): Promise<ShiftResponse> => {
+        if (request.op === 'status') {
+          if (endedFlag.ended) {
+            throw new ShiftClientError('no daemon', { absent: true, code: 'ENOENT' });
+          }
+          return makeShiftStatus({ pid: 45001 });
+        }
+        if (request.op === 'reconfigure' || request.op === 'drain' || request.op === 'end') {
+          seenTokens.push(request.controlToken);
+          if (request.controlToken !== liveToken()) {
+            return { error: `${request.op} rejected: invalid supervisor control token` };
+          }
+          if (request.op === 'end') {
+            endedFlag.ended = true;
+            return { ok: true, ended: true };
+          }
+          return makeShiftStatus({
+            pid: 45001,
+            applied_revision: request.revision ?? 1,
+            ...(request.op === 'drain' ? { draining: true } : {}),
+          });
+        }
+        throw new Error(`unexpected op ${request.op}`);
+      };
+      return { req, seenTokens };
+    };
+
+    // 1. Pending-wins on reconfigureShift: stale .token rejected -> .token.pending succeeds and promotes.
+    let currentLive = 'pending-live-token-1';
+    const ended1 = { ended: false };
+    const r1 = makeLiveResponder(() => currentLive, ended1);
+    writeMode600(activeTokenPath, 'stale-active-token\n');
+    writeMode600(pendingTokenPath, `${currentLive}\n`);
+    const deps1 = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      request: r1.req as typeof import('../src/shift/client.ts').requestShift,
+    });
+    const reconf = await deps1.reconfigureShift(socketPath, { revision: 2, crews: ['alpha'] });
+    assert.equal(reconf.applied_revision, 2);
+    assert.deepEqual(r1.seenTokens, ['stale-active-token', 'pending-live-token-1']);
+    assert.equal(readFileSync(activeTokenPath, 'utf8').trim(), 'pending-live-token-1');
+    assert.equal(existsSync(pendingTokenPath), false);
+
+    // 2. Active-wins on reconfigureShift cleans up stale .token.pending.
+    writeMode600(pendingTokenPath, 'stale-leftover-pending\n');
+    r1.seenTokens.splice(0);
+    await deps1.reconfigureShift(socketPath, { revision: 3, crews: ['alpha'] });
+    assert.deepEqual(r1.seenTokens, ['pending-live-token-1']);
+    assert.equal(readFileSync(activeTokenPath, 'utf8').trim(), 'pending-live-token-1');
+    assert.equal(existsSync(pendingTokenPath), false);
+
+    // 3. Pending-wins on drainShift promotes pending token and removes .token.pending.
+    currentLive = 'pending-live-token-2';
+    writeMode600(activeTokenPath, 'stale-active-token-2\n');
+    writeMode600(pendingTokenPath, `${currentLive}\n`);
+    r1.seenTokens.splice(0);
+    const drained = await deps1.drainShift(socketPath, 4);
+    assert.equal(drained.draining, true);
+    assert.deepEqual(r1.seenTokens, ['stale-active-token-2', 'pending-live-token-2']);
+    assert.equal(readFileSync(activeTokenPath, 'utf8').trim(), 'pending-live-token-2');
+    assert.equal(existsSync(pendingTokenPath), false);
+
+    // 4. Pending-wins on endShift succeeds and cleans up both token files.
+    currentLive = 'pending-live-token-3';
+    writeMode600(activeTokenPath, 'stale-active-token-3\n');
+    writeMode600(pendingTokenPath, `${currentLive}\n`);
+    r1.seenTokens.splice(0);
+    await deps1.endShift(socketPath);
+    assert.deepEqual(r1.seenTokens, ['stale-active-token-3', 'pending-live-token-3']);
+    assert.equal(existsSync(activeTokenPath), false);
+    assert.equal(existsSync(pendingTokenPath), false);
+  } finally {
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('endShift self-heals mismatched token via verified-PID SIGTERM, refuses invalid/unrelated PIDs, and supports 0.5.91 omitted-pid fallback', async () => {
+  const tmpBase = mkdtempSync(join(tmpdir(), 'ol-end-heal-'));
+  try {
+    const policy = samplePolicy();
+    const shiftId = 'shift-self-heal-1';
+    const id6 = deriveHostShiftId6(shiftId);
+    const stateDir = hostShiftDir(tmpBase, shiftId);
+    const socketPath = shiftSocketPath(stateDir);
+    const activeTokenPath = join(tmpBase, 'h-control', `${id6}.token`);
+    const pendingTokenPath = join(tmpBase, 'h-control', `${id6}.token.pending`);
+
+    // 1. Valid verified status.pid -> sends SIGTERM, waits for socket absent, removes tokens, never logs token.
+    const corruptSecret = 'corrupt-token-never-log-me-9999';
+    writeMode600(activeTokenPath, `${corruptSecret}\n`);
+    writeMode600(pendingTokenPath, 'also-wrong-pending\n');
+    let socketClosed = false;
+    const signalsSent: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    let findCalled = 0;
+    const errLines: string[] = [];
+
+    const depsVerified = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      socketTimeoutMs: 1_000,
+      err: (line) => errLines.push(line),
+      verifyManagedShiftPid: async (pid, dir) => pid === 42424 && dir === stateDir,
+      findManagedShiftPid: async () => {
+        findCalled += 1;
+        return 42424;
+      },
+      signalPid: (pid, signal) => {
+        signalsSent.push({ pid, signal });
+        socketClosed = true;
+      },
+      request: (async (_sock: string, req: ShiftRequest): Promise<ShiftResponse> => {
+        if (req.op === 'end') return { error: 'end rejected: invalid supervisor control token' };
+        if (req.op === 'status') {
+          if (socketClosed) {
+            throw new ShiftClientError('no daemon', { absent: true, code: 'ENOENT' });
+          }
+          return makeShiftStatus({ pid: 42424 });
+        }
+        throw new Error(`unexpected op ${req.op}`);
+      }) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await depsVerified.endShift(socketPath);
+    assert.deepEqual(signalsSent, [{ pid: 42424, signal: 'SIGTERM' }]);
+    assert.equal(findCalled, 0, 'must not scan process table when status.pid is present');
+    assert.equal(existsSync(activeTokenPath), false);
+    assert.equal(existsSync(pendingTokenPath), false);
+    assert.equal(errLines.some((l) => l.includes(corruptSecret)), false, 'must never log token value');
+
+    // 2. Refuses invalid (<= 1), self (process.pid), and unverified status.pid without falling back to findManagedShiftPid.
+    for (const badPid of [0, 1, process.pid, 51515]) {
+      writeMode600(activeTokenPath, 'corrupt-token\n');
+      const badSignals: number[] = [];
+      let badFindCalled = 0;
+      const depsRefuse = createDefaultReconcilerDeps({
+        policy,
+        baseStateDir: tmpBase,
+        origin: 'https://hub.example',
+        account: 'default',
+        owenloopBin: '/fake/owenloop',
+        verifyManagedShiftPid: async () => false,
+        findManagedShiftPid: async () => {
+          badFindCalled += 1;
+          return 77777;
+        },
+        signalPid: (pid) => {
+          badSignals.push(pid);
+        },
+        request: (async (_sock: string, req: ShiftRequest): Promise<ShiftResponse> => {
+          if (req.op === 'end') return { error: 'end rejected: invalid supervisor control token' };
+          return makeShiftStatus({ pid: badPid });
+        }) as typeof import('../src/shift/client.ts').requestShift,
+      });
+      await assert.rejects(
+        () => depsRefuse.endShift(socketPath),
+        /end failed: end rejected: invalid supervisor control token/,
+      );
+      assert.deepEqual(badSignals, [], `must never signal bad pid ${badPid}`);
+      assert.equal(badFindCalled, 0, 'must never fall back to process scan when status.pid is present');
+      assert.equal(existsSync(activeTokenPath), true, 'token file must remain untouched on refused recovery');
+    }
+
+    // 3. Pre-upgrade 0.5.91 daemon omitting status.pid -> recovers via unique verified findManagedShiftPid.
+    writeMode600(activeTokenPath, 'corrupt-token-0591\n');
+    let legacyClosed = false;
+    const legacySignals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    const depsLegacy = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      socketTimeoutMs: 1_000,
+      findManagedShiftPid: async (dir) => (dir === stateDir ? 61616 : undefined),
+      signalPid: (pid, signal) => {
+        legacySignals.push({ pid, signal });
+        legacyClosed = true;
+      },
+      request: (async (_sock: string, req: ShiftRequest): Promise<ShiftResponse> => {
+        if (req.op === 'end') return { error: 'end rejected: invalid supervisor control token' };
+        if (legacyClosed) {
+          throw new ShiftClientError('no daemon', { absent: true, code: 'ENOENT' });
+        }
+        return makeShiftStatus(); // pid omitted (pre-upgrade 0.5.91)
+      }) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await depsLegacy.endShift(socketPath);
+    assert.deepEqual(legacySignals, [{ pid: 61616, signal: 'SIGTERM' }]);
+    assert.equal(existsSync(activeTokenPath), false);
+
+    // 3b. Pre-upgrade omitted-pid fallback refuses SIGTERM when no unique verified PID is found.
+    writeMode600(activeTokenPath, 'corrupt-token-0591-none\n');
+    const noneSignals: number[] = [];
+    const depsLegacyNone = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      findManagedShiftPid: async () => undefined,
+      signalPid: (pid) => {
+        noneSignals.push(pid);
+      },
+      request: (async (_sock: string, req: ShiftRequest): Promise<ShiftResponse> => {
+        if (req.op === 'end') return { error: 'end rejected: invalid supervisor control token' };
+        return makeShiftStatus();
+      }) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await assert.rejects(
+      () => depsLegacyNone.endShift(socketPath),
+      /end failed: end rejected: invalid supervisor control token/,
+    );
+    assert.deepEqual(noneSignals, []);
+    assert.equal(existsSync(activeTokenPath), true);
+
+    // 4. Socket fails to close after SIGTERM -> throws timeout error and leaves token files intact.
+    writeMode600(activeTokenPath, 'stuck-token\n');
+    const depsCloseTimeout = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      socketTimeoutMs: 120,
+      verifyManagedShiftPid: async () => true,
+      signalPid: () => {
+        // Process ignores SIGTERM / stays open past deadline.
+      },
+      request: (async (_sock: string, req: ShiftRequest): Promise<ShiftResponse> => {
+        if (req.op === 'end') return { error: 'end rejected: invalid supervisor control token' };
+        return makeShiftStatus({ pid: 62626 });
+      }) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await assert.rejects(
+      () => depsCloseTimeout.endShift(socketPath),
+      /timed out waiting for child shift socket to close after SIGTERM recovery/,
+    );
+    assert.equal(existsSync(activeTokenPath), true);
+  } finally {
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('endShift default OS PID verification falls back to pgrep when ps is blocked (sandboxed macOS) and still rejects unrelated processes', async () => {
+  const tmpBase = mkdtempSync(join(tmpdir(), 'ol-os-pid-'));
+  const fakeBinDir = join(tmpBase, 'bin');
+  const prevPath = process.env['PATH'] ?? '';
+  let dummyShift: ChildProcess | undefined;
+  let unrelatedProc: ChildProcess | undefined;
+  try {
+    const policy = samplePolicy();
+    const shiftId = 'shift-os-verify-1';
+    const id6 = deriveHostShiftId6(shiftId);
+    const stateDir = hostShiftDir(tmpBase, shiftId);
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const socketPath = shiftSocketPath(stateDir);
+    const activeTokenPath = join(tmpBase, 'h-control', `${id6}.token`);
+
+    // Spawn a real dummy node process with shift start --state-dir <stateDir> in argv,
+    // plus an unrelated node process without shift start.
+    dummyShift = spawn(
+      process.execPath,
+      [
+        '-e',
+        'process.on("SIGTERM", () => process.exit(0)); setTimeout(() => {}, 15000);',
+        'shift',
+        'start',
+        'alpha',
+        '--state-dir',
+        stateDir,
+      ],
+      { stdio: 'ignore' },
+    );
+    unrelatedProc = spawn(
+      process.execPath,
+      ['-e', 'process.on("SIGTERM", () => process.exit(0)); setTimeout(() => {}, 15000);'],
+      { stdio: 'ignore' },
+    );
+    assert.ok(typeof dummyShift.pid === 'number' && dummyShift.pid > 1);
+    assert.ok(typeof unrelatedProc.pid === 'number' && unrelatedProc.pid > 1);
+    // Give the OS a moment to populate process argv.
+    await new Promise<void>((r) => setTimeout(r, 100));
+
+    // Prepend failing `ps` and `pgrep` shims (simulating strict macOS sandbox-exec where
+    // setuid `/bin/ps` returns EPERM and `pgrep` cannot reach `com.apple.sysmond`).
+    if (process.platform === 'darwin') {
+      mkdirSync(fakeBinDir, { recursive: true, mode: 0o700 });
+      const fakePs = join(fakeBinDir, 'ps');
+      writeFileSync(fakePs, '#!/bin/sh\nexit 126\n', { mode: 0o700 });
+      chmodSync(fakePs, 0o700);
+      const fakePgrep = join(fakeBinDir, 'pgrep');
+      writeFileSync(
+        fakePgrep,
+        '#!/bin/sh\necho "pgrep: Cannot get process list" >&2\nexit 0\n',
+        { mode: 0o700 },
+      );
+      chmodSync(fakePgrep, 0o700);
+      process.env['PATH'] = `${fakeBinDir}:${prevPath}`;
+    } else if (process.platform !== 'linux') {
+      mkdirSync(fakeBinDir, { recursive: true, mode: 0o700 });
+      const fakePs = join(fakeBinDir, 'ps');
+      writeFileSync(fakePs, '#!/bin/sh\nexit 126\n', { mode: 0o700 });
+      chmodSync(fakePs, 0o700);
+      process.env['PATH'] = `${fakeBinDir}:${prevPath}`;
+    }
+
+    // 1. Real defaultVerifyManagedShiftPid rejects the unrelated process PID.
+    writeMode600(activeTokenPath, 'corrupt-token\n');
+    const unrelatedSignals: number[] = [];
+    const depsUnrelated = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      signalPid: (pid) => {
+        unrelatedSignals.push(pid);
+      },
+      request: (async (_sock: string, req: ShiftRequest): Promise<ShiftResponse> => {
+        if (req.op === 'end') return { error: 'end rejected: invalid supervisor control token' };
+        return makeShiftStatus({ pid: unrelatedProc!.pid! });
+      }) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await assert.rejects(
+      () => depsUnrelated.endShift(socketPath),
+      /end failed: end rejected: invalid supervisor control token/,
+    );
+    assert.deepEqual(unrelatedSignals, []);
+
+    // 2. Real defaultVerifyManagedShiftPid accepts dummyShift.pid even when `ps` fails (pgrep fallback).
+    let closed1 = false;
+    const verifiedSignals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    const depsVerified = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      signalPid: (pid, sig) => {
+        verifiedSignals.push({ pid, signal: sig });
+        closed1 = true;
+      },
+      request: (async (_sock: string, req: ShiftRequest): Promise<ShiftResponse> => {
+        if (req.op === 'end') return { error: 'end rejected: invalid supervisor control token' };
+        if (closed1) throw new ShiftClientError('no daemon', { absent: true, code: 'ENOENT' });
+        return makeShiftStatus({ pid: dummyShift!.pid! });
+      }) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await depsVerified.endShift(socketPath);
+    assert.deepEqual(verifiedSignals, [{ pid: dummyShift.pid, signal: 'SIGTERM' }]);
+
+    // 3. Real defaultFindManagedShiftPid (omitted status.pid) also recovers dummyShift.pid via pgrep fallback.
+    writeMode600(activeTokenPath, 'corrupt-token-legacy\n');
+    let closed2 = false;
+    const foundSignals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    const depsLegacyFind = createDefaultReconcilerDeps({
+      policy,
+      baseStateDir: tmpBase,
+      origin: 'https://hub.example',
+      account: 'default',
+      owenloopBin: '/fake/owenloop',
+      signalPid: (pid, sig) => {
+        foundSignals.push({ pid, signal: sig });
+        closed2 = true;
+      },
+      request: (async (_sock: string, req: ShiftRequest): Promise<ShiftResponse> => {
+        if (req.op === 'end') return { error: 'end rejected: invalid supervisor control token' };
+        if (closed2) throw new ShiftClientError('no daemon', { absent: true, code: 'ENOENT' });
+        return makeShiftStatus(); // pid omitted (pre-upgrade 0.5.91)
+      }) as typeof import('../src/shift/client.ts').requestShift,
+    });
+    await depsLegacyFind.endShift(socketPath);
+    assert.deepEqual(foundSignals, [{ pid: dummyShift.pid, signal: 'SIGTERM' }]);
+  } finally {
+    process.env['PATH'] = prevPath;
+    if (dummyShift !== undefined && dummyShift.exitCode === null) dummyShift.kill('SIGKILL');
+    if (unrelatedProc !== undefined && unrelatedProc.exitCode === null) unrelatedProc.kill('SIGKILL');
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
 });
