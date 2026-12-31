@@ -19,6 +19,26 @@ export {
   InterfaceCallPinError,
   ModifierRefusalError,
 } from './engine.ts';
+export {
+  CALLS_INPUT_PROJECTION_FEATURE,
+  CallsProjectionError,
+  callsGateStems,
+  callsInputStem,
+  defUsesCallsInputProjection,
+  isCallsInputProjection,
+  isPlainObject,
+  parseCallsInputBinding,
+  parseProjectionPath,
+  resolveCallsInputValue,
+  validateCallsInputBinding,
+} from './calls-inputs.ts';
+export type {
+  CallsInputBinding,
+  CallsInputProjection,
+  ParseProjectionPathResult,
+  ResolveCallsInputFailureCode,
+  ResolveCallsInputResult,
+} from './calls-inputs.ts';
 export type {
   CommitResult,
   CreateOpts,
