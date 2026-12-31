@@ -4,6 +4,7 @@ import { createHubCoordinationClient } from '../packages/work/src/hub/coordinati
 import { HubError } from '../packages/work/src/hub/types.ts';
 import type { OpsCoordGrantOp } from '../packages/work/src/hub/coordination-types.ts';
 import { createCoordinationHubFixture } from './coordination-hub-fixture.ts';
+import { publishEditorialIssue } from '../examples/coordination/editorial-issue.ts';
 
 const ORIGIN = 'https://hub.coord.test';
 const SOURCE_DEF_DIGEST = `sha256:${'1'.repeat(64)}`;
@@ -762,4 +763,177 @@ test('coordination: supersede atomically advances generation, fences old holder,
   const supReplay = await worker.supersedeClaim(supReq);
   assert.equal(supReplay.replayed, true);
   assert.equal(supReplay.claim.claimId, sup.claim.claimId);
+});
+
+test('editorial publication example collects inline and >64 KiB R2-backed articles into one issue without mutating source runs', async () => {
+  const fixture = createCoordinationHubFixture();
+  fixture.addPrincipal({
+    token: 'tok_editor_admin',
+    kind: 'member',
+    id: 'usr_editor_chief',
+    role: 'admin',
+    canManageTokens: true,
+  });
+
+  const articleDefDigest = `sha256:${'a'.repeat(64)}`;
+  const issueDefDigest = `sha256:${'b'.repeat(64)}`;
+
+  const inlineArticle = fixture.seedSourceArtifact({
+    projectId: 'proj_magazine',
+    instanceId: 'wf_article_brief_1',
+    defName: 'article-review',
+    defDigest: articleDefDigest,
+    digestKind: 'bundle',
+    path: 'approved_manuscript',
+    acceptedVersion: 2,
+    value: {
+      slug: 'editors-note',
+      author: 'A. Writer',
+      body: 'Welcome to the Autumn Issue.',
+    },
+  });
+
+  // >64 KiB feature manuscript backed by R2 metadata on the Hub.
+  const largeFeatureBody = 'Long-form investigative reporting paragraph. '.repeat(2_000);
+  const r2FeatureArticle = fixture.seedSourceArtifact({
+    projectId: 'proj_magazine',
+    instanceId: 'wf_article_feature_2',
+    defName: 'article-review',
+    defDigest: articleDefDigest,
+    digestKind: 'bundle',
+    path: 'approved_manuscript',
+    acceptedVersion: 4,
+    value: {
+      slug: 'deep-sea-cables',
+      author: 'B. Reporter',
+      body: largeFeatureBody,
+    },
+  });
+  assert.equal(inlineArticle.r2Key, null);
+  assert.ok(r2FeatureArticle.r2Key !== null);
+  assert.ok(r2FeatureArticle.r2Hash !== null);
+  assert.ok((r2FeatureArticle.r2Size ?? 0) > 65_536);
+
+  // Snapshot source artifact bytes before publication to prove byte-for-byte immutability.
+  const inlineBytesBefore = fixture.getSourceArtifactBytes('proj_magazine', inlineArticle.instanceId, inlineArticle.path);
+  const featureBytesBefore = fixture.getSourceArtifactBytes('proj_magazine', r2FeatureArticle.instanceId, r2FeatureArticle.path);
+
+  fixture.seedDestDef({
+    defDigest: issueDefDigest,
+    digestKind: 'bundle',
+    workflowName: 'publish-magazine-issue',
+  });
+
+  const admin = createHubCoordinationClient({
+    origin: ORIGIN,
+    getToken: async () => 'tok_editor_admin',
+    fetchImpl: fixture.fetch,
+  });
+
+  const publisherIdentity = await admin.createServiceIdentity({ name: 'editorial-issue-assembler' });
+  await admin.createGrant({
+    agentId: publisherIdentity.agentId,
+    projectId: 'proj_magazine',
+    namespace: 'editorial.issues',
+    sourceAllowlist: [{ defDigest: articleDefDigest, digestKind: 'bundle', paths: ['approved_manuscript'] }],
+    destDigests: [{ defDigest: issueDefDigest, digestKind: 'bundle' }],
+    allowedOps: ['claim_acquire', 'claim_inspect', 'claim_renew', 'outcome_commit', 'outbox_read', 'outbox_ack'],
+    maxLeaseTtlMs: 120_000,
+  });
+
+  const publisherClient = createHubCoordinationClient({
+    origin: ORIGIN,
+    getToken: async () => publisherIdentity.token,
+    fetchImpl: fixture.fetch,
+  });
+
+  const result = await publishEditorialIssue({
+    client: publisherClient,
+    projectId: 'proj_magazine',
+    namespace: 'editorial.issues',
+    issueSlug: 'issue-2026-autumn',
+    issueTitle: 'Autumn 2026 Issue',
+    requestId: 'req_issue_2026_autumn',
+    commitRequestId: 'commit_issue_2026_autumn',
+    ackKeyPrefix: 'ack_issue_2026_autumn',
+    articles: [
+      {
+        articleSlug: 'editors-note',
+        section: 'front-matter',
+        member: {
+          projectId: 'proj_magazine',
+          instanceId: inlineArticle.instanceId,
+          defDigest: inlineArticle.defDigest,
+          digestKind: inlineArticle.digestKind,
+          path: inlineArticle.path,
+          acceptedVersion: inlineArticle.acceptedVersion,
+          valueDigest: inlineArticle.valueDigest,
+        },
+      },
+      {
+        articleSlug: 'deep-sea-cables',
+        section: 'features',
+        member: {
+          projectId: 'proj_magazine',
+          instanceId: r2FeatureArticle.instanceId,
+          defDigest: r2FeatureArticle.defDigest,
+          digestKind: r2FeatureArticle.digestKind,
+          path: r2FeatureArticle.path,
+          acceptedVersion: r2FeatureArticle.acceptedVersion,
+          valueDigest: r2FeatureArticle.valueDigest,
+        },
+      },
+    ],
+    destination: {
+      defDigest: issueDefDigest,
+      digestKind: 'bundle',
+      workflowName: 'publish-magazine-issue',
+    },
+    leaseTtlMs: 60_000,
+    renewLeaseTtlMs: 90_000,
+    onMidAssembly: () => {
+      fixture.advanceMs(25_000);
+    },
+  });
+
+  // Verify inline vs >64 KiB R2-backed member metadata.
+  assert.equal(result.members.length, 2);
+  assert.equal(result.members[0]?.r2Key, null);
+  assert.equal(result.members[0]?.r2Hash, null);
+  assert.equal(result.members[0]?.r2Size, null);
+  assert.equal(result.members[1]?.r2Key, r2FeatureArticle.r2Key);
+  assert.equal(result.members[1]?.r2Hash, r2FeatureArticle.r2Hash);
+  assert.equal(result.members[1]?.r2Size, r2FeatureArticle.r2Size);
+  assert.ok((result.members[1]?.r2Size ?? 0) > 65_536);
+
+  // Verify lease renewal and external effects marker.
+  assert.equal(result.renewEvents.some((e) => e.eventKind === 'renewed'), true);
+  assert.equal(result.renewEvents.some((e) => e.eventKind === 'effects_marked'), true);
+
+  // Verify outcomes committed and outbox receipts acknowledged.
+  assert.equal(result.claim.state, 'completed');
+  assert.equal(result.commit.receipts.length, 2);
+  assert.equal(result.listedReceipts.length, 2);
+  assert.equal(result.acks.length, 2);
+  for (const ack of result.acks) {
+    assert.equal(ack.receipt.deliveryState, 'acked');
+    assert.equal(ack.replayed, false);
+    assert.equal(ack.receipt.outcomeType, 'article.published');
+  }
+
+  // Re-acknowledging each receipt with its caller-owned ackKey is replay-safe.
+  for (const ack of result.acks) {
+    const replay = await publisherClient.ackOutboxReceipt({
+      receiptKey: ack.receipt.receiptKey,
+      projectId: 'proj_magazine',
+      ackKey: ack.receipt.ackKey!,
+    });
+    assert.equal(replay.replayed, true);
+  }
+
+  // Prove byte-for-byte immutability of both source article runs/artifacts.
+  const inlineBytesAfter = fixture.getSourceArtifactBytes('proj_magazine', inlineArticle.instanceId, inlineArticle.path);
+  const featureBytesAfter = fixture.getSourceArtifactBytes('proj_magazine', r2FeatureArticle.instanceId, r2FeatureArticle.path);
+  assert.equal(Buffer.compare(inlineBytesAfter, inlineBytesBefore), 0);
+  assert.equal(Buffer.compare(featureBytesAfter, featureBytesBefore), 0);
 });
