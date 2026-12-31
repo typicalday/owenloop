@@ -24,6 +24,8 @@
  */
 import { createHash } from 'node:crypto';
 import { parseRetryAfterHeaderMs } from '../../../../src/rate-limit-backoff.ts';
+import { createHubCoordinationClient } from './coordination.ts';
+import type { HubCoordinationClient } from './coordination.ts';
 import { HubError } from './types.ts';
 import { parseEnrollmentRosterResponse } from '../../../../src/crypto/index.ts';
 import { sanitizePortableHostText } from '../host/authority.ts';
@@ -194,6 +196,8 @@ export interface HubClient {
     resourceId: string,
     signal?: AbortSignal,
   ): Promise<OpsResourceFenceResponse>;
+  /** Generalized Hub coordination client (`/api/ops/coordination/*`). */
+  coordination?: HubCoordinationClient;
   /**
    * Store opaque bytes as a file artifact and return the envelope naming them.
    *
@@ -205,9 +209,14 @@ export interface HubClient {
   putFileArtifact(req: PutFileArtifactRequest): Promise<PutFileArtifactResponse>;
 }
 
-export function createHubClient(opts: HubClientOptions): HubClient {
+export function createHubClient(opts: HubClientOptions): HubClient & { coordination: HubCoordinationClient } {
   const base = opts.origin.replace(/\/+$/, '');
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+  const coordination = createHubCoordinationClient({
+    origin: opts.origin,
+    getToken: opts.getToken,
+    ...(opts.fetchImpl === undefined ? {} : { fetchImpl: opts.fetchImpl }),
+  });
   const warn = opts.warn ?? ((line: string): void => {
     process.stderr.write(`${line}\n`);
   });
@@ -567,6 +576,7 @@ export function createHubClient(opts: HubClientOptions): HubClient {
       }
       return res as OpsResourceFenceResponse;
     },
+    coordination,
     putFileArtifact: (req) => postBytes<PutFileArtifactResponse>('/api/file-artifacts', req),
   };
 }
