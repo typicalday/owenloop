@@ -19,6 +19,8 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, test } from 'node:test';
 
 import { packageVersion } from '../../../src/package-version.ts';
+import { loadHostPolicy } from '../src/host/policy.ts';
+import { createDefaultReconcilerDeps } from '../src/host/reconciler.ts';
 import {
   HOST_POLICY_SNAPSHOT_DIR_NAME,
   hostPolicySnapshotPath,
@@ -960,5 +962,181 @@ test('owenloop host status auto-discovers unique live non-default host, ignores 
     assert.match(multiRes.stderr, /--as work-mac/);
   } finally {
     for (const srv of servers) await srv.close();
+  }
+});
+
+test('host-e2e: live spawnShift collision preserves control token and pre-corrupted token self-heals via SIGTERM + respawn', async () => {
+  const hub = await startMockHostHub();
+  const policyPath = join(root, 'policy.json');
+  const subWorkRoot = join(workRoot, 'sub');
+  mkdirSync(subWorkRoot, { recursive: true });
+  writeValidPolicy(policyPath);
+  const shiftId = 'shift-lockout-heal-1';
+  const id6 = deriveHostShiftId6(shiftId);
+  const shiftDir = hostShiftDir(stateBase, shiftId);
+  const childSock = shiftSocketPath(shiftDir);
+  const snapPath = hostPolicySnapshotPath(stateBase, shiftId);
+  const tokenPath = join(stateBase, 'h-control', `${id6}.token`);
+  const pendingTokenPath = join(stateBase, 'h-control', `${id6}.token.pending`);
+
+  const desiredRunningRev1: DesiredShift = {
+    id: shiftId,
+    name: 'HealAlpha',
+    desiredState: 'running',
+    crews: ['alpha'],
+    revision: 1,
+  };
+  hub.setDesired([desiredRunningRev1], 1, false);
+
+  try {
+    // 1. Start supervisor and wait for managed child shift running at revision 1.
+    const sup1 = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
+    await waitFor(
+      () => {
+        const latest = hub.reports[hub.reports.length - 1];
+        if (!latest || latest.length !== 1) return undefined;
+        return latest[0]!.observedState === 'running' && latest[0]!.appliedRevision === 1
+          ? latest[0]
+          : undefined;
+      },
+      15_000,
+      'initial shift running at revision 1',
+    );
+
+    const st1 = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 2_000 })) as ShiftStatus;
+    assert.equal(typeof st1.pid, 'number');
+    assert.ok(st1.pid! > 1);
+    assert.equal(existsSync(tokenPath), true);
+    assert.equal(lstatSync(tokenPath).mode & 0o777, 0o600);
+    assert.equal(existsSync(pendingTokenPath), false);
+    const originalTokenBytes = readFileSync(tokenPath, 'utf8');
+
+    // 2. Live spawnShift collision over the already-running real child shift:
+    //    duplicate child fails cleanly, existing .token is byte-for-byte untouched,
+    //    and .token.pending is removed.
+    const loadedPolicy = loadHostPolicy(policyPath);
+    const collisionDeps = createDefaultReconcilerDeps({
+      policy: loadedPolicy,
+      baseStateDir: stateBase,
+      origin: hub.origin,
+      account: 'default',
+      env: makeEnv(),
+      owenloopBin: BIN,
+      spawnTimeoutMs: 3_000,
+    });
+    await assert.rejects(
+      () =>
+        collisionDeps.spawnShift({
+          shift: desiredRunningRev1,
+          stateDir: shiftDir,
+          socketPath: childSock,
+          snapshotPath: snapPath,
+        }),
+      /exited before socket ready|timed out waiting for child shift/,
+    );
+    assert.equal(readFileSync(tokenPath, 'utf8'), originalTokenBytes, 'live shift .token must remain untouched');
+    assert.equal(existsSync(pendingTokenPath), false, '.token.pending must be cleaned up after failed spawn');
+
+    // 3. Stop supervisor 1 (child shift stays live), corrupt h-control/<id6>.token on disk
+    //    (simulating 0.5.91 token lockout), and change a boot-invariant policy field so the
+    //    restarted supervisor must end and respawn the locked-out child shift.
+    sup1.child.kill('SIGTERM');
+    assert.equal((await sup1.done).code, 0, sup1.stderr());
+
+    const corruptToken = '0'.repeat(64);
+    writeFileSync(tokenPath, `${corruptToken}\n`, { mode: 0o600 });
+    chmodSync(tokenPath, 0o600);
+
+    // Confirm socket authentication is still strictly enforced against the corrupted token.
+    const rejectedEnd = await requestShift(
+      childSock,
+      { op: 'end', controlToken: corruptToken },
+      { timeoutMs: 2_000 },
+    );
+    assert.equal(isShiftError(rejectedEnd), true);
+    if (isShiftError(rejectedEnd)) {
+      assert.match(rejectedEnd.error, /invalid supervisor control token/i);
+    }
+
+    const rawPolicy = JSON.parse(readFileSync(policyPath, 'utf8')) as Record<string, unknown>;
+    rawPolicy['allowedWorkdirRoots'] = [subWorkRoot];
+    writeFileSync(policyPath, `${JSON.stringify(rawPolicy, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(policyPath, 0o600);
+
+    // 4. Restart supervisor — endShift self-heals via verified-PID SIGTERM and respawns cleanly.
+    const reportsBeforeHeal = hub.reports.length;
+    const sup2 = spawnCli(['host', 'start', '--policy', policyPath, '--origin', hub.origin]);
+    const stHealed = await waitFor(
+      async () => {
+        try {
+          const st = (await requestShift(childSock, { op: 'status' }, { timeoutMs: 1_000 })) as ShiftStatus;
+          return st.shift_id !== st1.shift_id && st.pid !== st1.pid ? st : undefined;
+        } catch {
+          return undefined;
+        }
+      },
+      15_000,
+      'child shift self-healed via SIGTERM and respawned',
+    );
+    assert.equal(typeof stHealed.pid, 'number');
+    assert.notEqual(stHealed.pid, st1.pid);
+
+    await waitFor(
+      () => {
+        const recent = hub.reports.slice(reportsBeforeHeal);
+        const latest = recent[recent.length - 1];
+        if (!latest || latest.length !== 1) return undefined;
+        return latest[0]!.observedState === 'running' && latest[0]!.shiftId === stHealed.shift_id
+          ? latest[0]
+          : undefined;
+      },
+      15_000,
+      'supervisor reported running for respawned child shift',
+    );
+
+    // Confirm no stop-rejected lockout occurred and the new 0600 control token works for live reconfigure.
+    const healReports = hub.reports.slice(reportsBeforeHeal).flat();
+    assert.equal(
+      healReports.some((r) => r.error?.includes('shift stop rejected')),
+      false,
+      'supervisor must self-heal instead of looping in shift stop rejected',
+    );
+    assert.equal(existsSync(tokenPath), true);
+    assert.equal(lstatSync(tokenPath).mode & 0o777, 0o600);
+    assert.equal(existsSync(pendingTokenPath), false);
+    const healedToken = readFileSync(tokenPath, 'utf8').trim();
+    assert.notEqual(healedToken, corruptToken);
+    assert.notEqual(healedToken, originalTokenBytes.trim());
+
+    hub.setDesired(
+      [
+        {
+          id: shiftId,
+          name: 'HealAlpha',
+          desiredState: 'running',
+          crews: ['alpha', 'beta'],
+          revision: 2,
+        },
+      ],
+      2,
+      true,
+    );
+    await waitFor(
+      () => {
+        const latest = hub.reports[hub.reports.length - 1];
+        if (!latest || latest.length !== 1) return undefined;
+        return latest[0]!.observedState === 'running' && latest[0]!.appliedRevision === 2
+          ? latest[0]
+          : undefined;
+      },
+      15_000,
+      'respawned shift reconfigured to revision 2 with fresh control token',
+    );
+
+    sup2.child.kill('SIGTERM');
+    assert.equal((await sup2.done).code, 0, sup2.stderr());
+  } finally {
+    await stopAllManagedChildShifts(stateBase);
+    await hub.close();
   }
 });
