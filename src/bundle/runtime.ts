@@ -1,7 +1,9 @@
 import { createRequire } from 'node:module';
+import { CALLS_INPUT_PROJECTION_FEATURE, defUsesCallsInputProjection } from '../calls-inputs.ts';
 import { packageVersion } from '../package-version.ts';
+import type { WorkflowDef } from '../types.ts';
 import { BundleError } from './types.ts';
-import type { BundleRuntimeRequirements } from './types.ts';
+import type { BundleManifest, BundleRuntimeRequirements } from './types.ts';
 
 interface SemverApi {
   SemVer: new (version: string) => { version: string; build: string[] };
@@ -37,6 +39,11 @@ export const SUPPORTED_RUNTIME_FEATURES = Object.freeze([
   // Requiring the id moves the diagnosis to the bundle check, before any order
   // is offered.
   'command-payload-file.v1',
+  // A `calls:` or `callsInterface:` step may wire a child input with the closed
+  // `{ from, path }` field-projection form instead of a bare parent artifact stem.
+  // Bundles using calls input projection MUST require this id so older runtimes
+  // fail closed at bundle admission with a clear runtime-feature diagnostic.
+  CALLS_INPUT_PROJECTION_FEATURE,
 ] as const);
 
 export interface RuntimeCompatibilityEnvironment {
@@ -122,5 +129,26 @@ export function assertCurrentRuntimeCompatible(requirements: BundleRuntimeRequir
       'RUNTIME_INCOMPATIBLE',
       `bundle.yaml.runtime: incompatible with this Owenloop runtime: ${result.diagnostics.join('; ')}`,
     );
+  }
+}
+
+/**
+ * Enforce that every workflow definition in a bundle declares required runtime
+ * features in `bundle.yaml` `runtime.features`. Shared across `packBundle`,
+ * `validateWorkflowsBytes` (`inspectBundle`/`unpackBundle`), and CAS loaders.
+ */
+export function assertBundleRuntimeFeaturesForDefs(
+  manifest: BundleManifest,
+  defs: Iterable<{ readonly path: string; readonly def: Pick<WorkflowDef, 'name' | 'steps'> }>,
+): void {
+  const declared = new Set<string>(manifest.runtime?.features ?? []);
+  for (const { path, def } of defs) {
+    if (defUsesCallsInputProjection(def) && !declared.has(CALLS_INPUT_PROJECTION_FEATURE)) {
+      throw new BundleError(
+        'WORKFLOW_ERROR',
+        `${path}: workflow '${def.name}' uses calls input projection ({from, path}) and requires bundle.yaml runtime.features to include '${CALLS_INPUT_PROJECTION_FEATURE}'`,
+        path,
+      );
+    }
   }
 }
