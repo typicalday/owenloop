@@ -88,6 +88,7 @@ import type {
   PortableRollbackReceipt,
 } from './operations-k03.ts';
 import { applyOperation, planOperation, rollbackOperation } from './operations-hub.ts';
+import { dispatchCoordination } from './coordination-cli.ts';
 import { HostPolicyError, loadHostPolicy } from '../packages/work/src/host/policy.ts';
 import {
   loadHostResourceBindings,
@@ -514,6 +515,8 @@ const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   'approve',
   'preview-token-stdin',
   'no-keychain',
+  'include-revoked',
+  'external-effects-possible',
 ]);
 
 function parseArgs(argv: string[]): Args {
@@ -3149,6 +3152,15 @@ ${' '.repeat(41)}replace a harness's hub model snapshot (human admin credential)
     roster sync [--hub <url>] [--as agent|agent:<account>]
 ${' '.repeat(41)}refresh the local hub-rosters cache with an agent credential
   enrollments [--hub <url>]               verify the hub's relayed enrollment grants and revocations
+  coordination <service-identities|grants|claims|outbox> [args]  manage hub coordination identities, grants, claims, and outbox receipts
+    coordination service-identities create <name> [--hub <url>] [--json]
+${' '.repeat(41)}mint a zero-scope service identity (human admin) into agent:<name> (store-only)
+    coordination grants create|list|revoke [args] [--hub <url>] [--json]
+${' '.repeat(41)}create/revoke grants (human admin) or list grants (human default, --as agent[:<acct>])
+    coordination claims acquire|list|get|renew|revoke|reconcile|supersede|outcomes [args] [--as <slot>] [--hub <url>] [--json]
+${' '.repeat(41)}manage coordination claims (default slot: agent:default; --input <file|-> preserves requestId)
+    coordination outbox list|get|ack [args] [--as <slot>] [--hub <url>] [--json]
+${' '.repeat(41)}read and replay-safely acknowledge coordination outbox receipts (default slot: agent:default)
   mcp [--hub <url>] [--no-keychain]       serve the hub control plane over stdio MCP (spawned by MCP hosts, not run by humans; --no-keychain reads the 0600 file store)
   work <subcommand> [args]                run execution-side shift/hold/exec/agent-run/... commands
   shift start|list|status|add|remove|next|logs|end [args]  run, inspect, tail logs, and update local Unix-socket shift daemons
@@ -3265,6 +3277,7 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['quota', cmdOpts('refresh', 'json')],
   ['roster', cmdOpts('hub', 'crew', 'candidate', 'display-name', 'model', 'as', 'resolve')],
   ['enrollments', cmdOpts('hub')],
+  ['coordination', cmdOpts('hub', 'json', 'as', 'input', 'project', 'agent', 'namespace', 'include-revoked', 'limit', 'reason', 'resource-key', 'state', 'expected-generation', 'lease-ttl-ms', 'external-effects-possible', 'claim', 'source-workflow', 'artifact-path', 'delivery-state', 'ack-key')],
   ['mcp', cmdOpts('hub', 'no-keychain')],
   ['work', cmdOpts()],
   ['shift', cmdOpts('all', 'origin', 'as', 'name', 'shift', 'scope', 'standalone', 'cap', 'max-agents', 'exec-reserve', 'local-queue-hold', 'disk-floor', 'workflow', 'poll-interval', 'once', 'cache-dir', 'state-dir', 'log-dir', 'log-max-age', 'work-root', 'serve-commands', 'wait')],
@@ -11490,7 +11503,7 @@ async function runDoctor(io: CliIO, origin: string): Promise<DoctorResult> {
  * Async entry point for Hub commands, worker roles and streamed checker output.
  * Embedded callers can continue to use the synchronous `main` entry point.
  */
-export const ASYNC_COMMANDS = new Set(['add', 'login', 'logout', 'connect', 'publish', 'attest', 'verify-attestation', 'trust', 'push', 'install', 'start', 'pending-gates', 'attention', 'cancel', 'provide', 'reject', 'retry', 'instance', 'agent', 'capability', 'catalog', 'interface', 'routing', 'crew', 'roster', 'setup', 'doctor', 'quota', 'enrollments', 'mcp', 'shift', 'host']);
+export const ASYNC_COMMANDS = new Set(['add', 'login', 'logout', 'connect', 'publish', 'attest', 'verify-attestation', 'trust', 'push', 'install', 'start', 'pending-gates', 'attention', 'cancel', 'provide', 'reject', 'retry', 'instance', 'agent', 'capability', 'catalog', 'interface', 'routing', 'crew', 'roster', 'setup', 'doctor', 'quota', 'enrollments', 'coordination', 'mcp', 'shift', 'host']);
 
 export async function mainAsync(argv: string[], customIO?: CliIO): Promise<number> {
   const io = customIO ?? defaultIO();
@@ -11602,6 +11615,8 @@ export async function mainAsync(argv: string[], customIO?: CliIO): Promise<numbe
         return await dispatchQuota(io, args);
       case 'enrollments':
         return await dispatchEnrollments(io, args);
+      case 'coordination':
+        return await dispatchCoordination(io, args);
       case 'mcp':
         return await dispatchMcp(io, args);
       default:
