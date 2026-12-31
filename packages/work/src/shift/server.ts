@@ -56,6 +56,8 @@ export interface ShiftDaemonOptions {
   now: () => number;
   startedAt: number;
   shiftId?: string;
+  /** OS process ID reported in `status` responses; defaults to `process.pid`. */
+  pid?: number;
   origin?: string;
   workflow?: string;
   err: (line: string) => void;
@@ -521,6 +523,7 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
       return {
         name: shift.name,
         ...(opts.shiftId !== undefined ? { shift_id: opts.shiftId } : {}),
+        pid: opts.pid ?? process.pid,
         ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
         ...(opts.workflow !== undefined ? { workflow: opts.workflow } : {}),
         serve_crews: shift.serveCrews,
@@ -545,6 +548,7 @@ export function createShiftDaemon(opts: ShiftDaemonOptions): ShiftDaemon {
     return {
       name: shift.name,
       ...(opts.shiftId !== undefined ? { shift_id: opts.shiftId } : {}),
+      pid: opts.pid ?? process.pid,
       ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
       ...(opts.workflow !== undefined ? { workflow: opts.workflow } : {}),
       serve_crews: shift.serveCrews,

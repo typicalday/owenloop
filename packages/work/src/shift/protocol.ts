@@ -415,6 +415,8 @@ export interface ShiftBrakedStep {
 export interface ShiftStatus {
   name: string;
   shift_id?: string;
+  /** OS process ID of the shift daemon answering this status probe. */
+  pid?: number;
   origin?: string;
   workflow?: string;
   serve_crews: string[];
