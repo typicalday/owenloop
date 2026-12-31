@@ -19,6 +19,7 @@ import {
   sealStem,
 } from './paths.ts';
 import { validateValue } from './schema.ts';
+import { callsGateStems } from './calls-inputs.ts';
 import { DEBT_STATES, isCallStep, OUTSTANDING_STATES, SETTLED_STATES } from './types.ts';
 import type {
   Acceptance,
@@ -676,7 +677,7 @@ function idleEligible(
  * same rule the engine applies.
  */
 function callsGateReady(step: StepDef, arts: ArtifactMap): boolean {
-  const gateStems = Object.values(step.callsInputs ?? {});
+  const gateStems = callsGateStems(step.callsInputs);
   return gateStems.every((s) => isGreen(arts.get(s)));
 }
 
@@ -716,7 +717,7 @@ function callsDischargeFirings(def: WorkflowDef, arts: ArtifactMap): Firing[] {
     firings.push({
       step: step.name,
       key: '',
-      inputs: Object.values(step.callsInputs ?? {}),
+      inputs: callsGateStems(step.callsInputs),
       outputs: outs,
     });
   }
@@ -1124,7 +1125,7 @@ export function maintainDecisions(def: WorkflowDef, arts: ArtifactMap, time?: Ti
     // was made on green inputs (§16.1).
     if (art.acceptance === 'skipped') {
       const req = calls && isEngineStructuralSkip(art)
-	? Object.values(producer.callsInputs ?? {})
+	? callsGateStems(producer.callsInputs)
 	: requiredInputsForStep(producer, arts, art);
       const allGreen = req.length > 0 && req.every((p) => isGreen(arts.get(p)));
       if (allGreen && !fingerprintMatches(arts, req, art.fingerprint ?? {})) {
@@ -1135,7 +1136,7 @@ export function maintainDecisions(def: WorkflowDef, arts: ArtifactMap, time?: Ti
 
     // A calls step's scheduling gates are also its dead-branch edges. Its
     // fingerprint is still based on the ordinary build inputs and a child pin.
-    const maintenanceReq = calls ? Object.values(producer.callsInputs ?? {}) : requiredInputsForStep(producer, arts, art);
+    const maintenanceReq = calls ? callsGateStems(producer.callsInputs) : requiredInputsForStep(producer, arts, art);
 
     // the first input that is not green (settled-dead or merely in-flight)
     let offender: ArtifactData | undefined;

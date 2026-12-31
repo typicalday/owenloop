@@ -2,7 +2,7 @@ import { valueDigestHex } from './crypto/canonical.ts';
 import { checkInterfaceCompatibility } from './implements.ts';
 import { parseWorkflowCoordinate } from './store/types.ts';
 import type {
-  AssessedCandidate, CandidateAssessment, DefRef, DecisionSnapshot, InterfaceCallBinding,
+  AssessedCandidate, CallsInputBinding, CandidateAssessment, DefRef, DecisionSnapshot, InterfaceCallBinding,
   InvocationBinding, InvocationCall, InvocationCandidate, InvocationEvidence, JsonValue,
   WorkflowDef,
 } from './types.ts';
@@ -78,7 +78,7 @@ export function inheritedBindingAssessment(def: WorkflowDef, bindings: readonly 
   }
   return { kind: 'eligible' };
 }
-export function assessContract(call: InvocationCall, wiring: Record<string, string>, def: WorkflowDef,
+export function assessContract(call: InvocationCall, wiring: Record<string, CallsInputBinding>, def: WorkflowDef,
   bindings: readonly InterfaceCallBinding[] = []): CandidateAssessment {
   const claims = def.x?.implements;
   if (!Array.isArray(claims) || !claims.some(c => exact(c, ['name', 'version']) && c.name === call.name && c.version === call.version)) {

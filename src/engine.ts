@@ -1,6 +1,7 @@
 import { valueDigestHex } from './crypto/canonical.ts';
 import { assessContract, candidateSetDigest, evidenceDigest, inheritedBindingAssessment, invocationId, jsonOnly, record, validCandidate, validSnapshot } from './invocation.ts';
 import { cancelCleanupSteps } from './defs.ts';
+import { callsGateStems, callsInputStem } from './calls-inputs.ts';
 import type { InvocationHostAuthority, ApplyChoiceResult, AssessedCandidate, CandidateAssessment, DecisionSnapshot, DecisionSnapshotResult, DefRef, InvocationBinding, InvocationCandidate, InvocationEvidence, InvocationKey, InvocationStatus, InvocationBindingSource, InvocationRelayKey, VerifiedInvocationReceipt } from './types.ts';
 /**
  * The engine — the stateful layer that turns model decisions (model.ts) into
@@ -1183,8 +1184,8 @@ export class Engine {
             if (violation !== undefined) throw new CallsPinError(step.calls, violation);
           }
           const seedProvide: Record<string, Record<string, unknown>> = {};
-          for (const [childInputName, parentArtifactName] of Object.entries(step.callsInputs ?? {})) {
-            const parentArt = parentArts.get(parentArtifactName);
+          for (const [childInputName, binding] of Object.entries(step.callsInputs ?? {})) {
+            const parentArt = parentArts.get(callsInputStem(binding));
             if (parentArt?.value !== undefined) {
               seedProvide[childInputName] = parentArt.value as Record<string, unknown>;
             }
@@ -1235,8 +1236,8 @@ export class Engine {
         //    re-entrancy) — behavior identical, all-or-nothing on refusal.
         const childArts = this.artMap(child.id);
         const provided: string[] = [];
-        for (const [childInputName, parentArtifactName] of Object.entries(step.callsInputs ?? {})) {
-          const parentArt = parentArts.get(parentArtifactName);
+        for (const [childInputName, binding] of Object.entries(step.callsInputs ?? {})) {
+          const parentArt = parentArts.get(callsInputStem(binding));
           if (parentArt?.value === undefined) continue; // nothing to provide
           const childArt = childArts.get(childInputName);
           if (!childArt) throw new Error(`no such input artifact: ${childInputName}`);
@@ -1318,7 +1319,8 @@ export class Engine {
   }
   private selectionEvidence(workflow: string, step: StepDef): { evidence: InvocationEvidence[]; paths: string[] } {
     const evidence: InvocationEvidence[] = [], paths: string[] = [];
-    for (const [childInput, parentPath] of Object.entries(step.callsInputs ?? {}).sort()) {
+    for (const [childInput, binding] of Object.entries(step.callsInputs ?? {}).sort()) {
+      const parentPath = callsInputStem(binding);
       const a = this.store.getArtifactEvidence(workflow, parentPath);
       if (!isGreen(a) || !a || !jsonOnly(a.value)) paths.push(parentPath);
       else evidence.push({ childInput, parentPath, version: a.version, value: a.value });
@@ -1855,7 +1857,7 @@ export class Engine {
         // STEP 1 — Gather gate stems and check gate readiness.
         const callsStem = step.produces[0]!.stem; // single produced artifact name
         const callsPath = callsStem;
-        const gateStems = Object.values(step.callsInputs ?? {});
+        const gateStems = callsGateStems(step.callsInputs);
         const parentArts = this.artMap(parentWf);
         if (!this.callsGateReady(parentArts, step)) continue;
 
@@ -2049,8 +2051,8 @@ export class Engine {
    * claim, so publishing now would stamp a stale child value under a newer gate.
    */
   private childConsistentWithGate(parentArts: ArtifactMap, childArts: ArtifactMap, step: StepDef): boolean {
-    for (const [childInputName, parentArtifactName] of Object.entries(step.callsInputs ?? {})) {
-      const parentArt = parentArts.get(parentArtifactName);
+    for (const [childInputName, binding] of Object.entries(step.callsInputs ?? {})) {
+      const parentArt = parentArts.get(callsInputStem(binding));
       if (parentArt?.value === undefined) continue;
       const childInputArt = childArts.get(childInputName);
       if (!deepEqual(parentArt.value, childInputArt?.value)) return false;
@@ -2654,7 +2656,7 @@ export class Engine {
    * spawn/re-provide condition. Empty gate (`callsInputs: {}`) is always ready.
    */
   private callsGateReady(parentArts: ArtifactMap, step: StepDef): boolean {
-    const gateStems = Object.values(step.callsInputs ?? {});
+    const gateStems = callsGateStems(step.callsInputs);
     return gateStems.length === 0 || gateStems.every((s) => isGreen(parentArts.get(s)));
   }
 

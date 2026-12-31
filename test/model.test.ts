@@ -9,13 +9,14 @@ import {
   stepMode,
   maintainDecisions,
   members,
+  modelCheck,
   owedSchema,
   pendingOwed,
   requiredInputs,
   settleInMemory,
   workflowStatus,
 } from '../src/model.ts';
-import { buildDef } from '../src/defs.ts';
+import { buildDef, parseDef } from '../src/defs.ts';
 import { sealPath } from '../src/paths.ts';
 import { arts, def, input, step } from './helpers.ts';
 
@@ -896,4 +897,59 @@ test('owedSchema: a `false` schema projects, because `false` is a JSON Schema th
   const s = step({ name: 'builder', consumes: ['plan'], produces: ['pr'] });
   s.produces[0]!.schema = false;
   assert.deepEqual(owedSchema(s, 'pr'), { schema: false, appliesTo: 'value' });
+});
+
+test('callsInputs { from, path } projections gate modelCheck discharge and maintainDecisions dead-input cascade', () => {
+  const wf = parseDef({
+    name: 'projected-parent',
+    inputs: [{ name: 'seed' }],
+    steps: [
+      { name: 'prep', consumes: ['seed'], produces: ['receipt'] },
+      {
+        name: 'delegate',
+        calls: 'child-flow',
+        inputs: {
+          target: { from: 'receipt', path: 'payload.target' },
+          config: { from: 'receipt', path: 'payload.trainConfig' },
+        },
+        produces: ['out'],
+      },
+    ],
+  });
+
+  // modelCheck sees the calls step discharge cleanly once `receipt` is green.
+  const report = modelCheck(wf);
+  assert.equal(report.deadlocks.length, 0);
+
+  // When `receipt` is rejected while `out` is green, maintainDecisions cascades `out`.
+  const rejectedReceiptArts = arts([
+    { path: 'seed', acceptance: 'green', version: 1, producer: '' },
+    { path: 'receipt', acceptance: 'rejected', version: 1, producer: 'prep', fingerprint: { seed: 1 } },
+    { path: 'out', acceptance: 'green', version: 1, producer: 'delegate', fingerprint: { receipt: 1 } },
+  ]);
+  const cascadeOps = maintainDecisions(wf, rejectedReceiptArts);
+  assert.ok(cascadeOps.some((op) => op.kind === 'reject' && op.path === 'out'));
+
+  // When an engine-skipped calls output sees its projected parent stem move to a new green version, it revives.
+  const revivedArts = arts([
+    { path: 'seed', acceptance: 'green', version: 1, producer: '' },
+    { path: 'receipt', acceptance: 'green', version: 2, producer: 'prep', fingerprint: { seed: 1 } },
+    {
+      path: 'out',
+      acceptance: 'skipped',
+      version: 1,
+      producer: 'delegate',
+      fingerprint: { receipt: 1 },
+      reasons: [{
+        at: 1,
+        action: 'skip',
+        kind: 'structural',
+        by: 'engine',
+        text: 'upstream skipped',
+        fromVersion: 1,
+      }],
+    },
+  ]);
+  const reviveOps = maintainDecisions(wf, revivedArts);
+  assert.ok(reviveOps.some((op) => op.kind === 'rearm' && op.path === 'out'));
 });

@@ -33,7 +33,8 @@ import { MODIFIER_SEPARATOR } from './capabilities.ts';
 import { parseVersionedCallTarget } from './bundle/call-target.ts';
 import { parseWorkflowCoordinate } from './store/types.ts';
 import { validInvocationCall } from './invocation.ts';
-import type { InterfaceCall } from './types.ts';
+import { callsGateStems, callsInputStem, parseCallsInputBinding, validateCallsInputBinding } from './calls-inputs.ts';
+import type { CallsInputBinding, InterfaceCall } from './types.ts';
 import { isCallStep } from './types.ts';
 import type { Acceptance, ConsumePattern, EffectDef, EscalationDef, FiringTrigger, GroupDef, InputDef, InvariantDef, InvariantPredicate, JsonSchema, JudgeDef, OnCancelDef, StepDef, ProducePattern, WorkflowDef, WorkflowInterfaceClaim } from './types.ts';
 
@@ -1319,15 +1320,18 @@ function buildStep(rl: RawStep, i: number, baseDir?: string): StepDef[] {
     const callsTarget = hasCalls ? asString(rawCalls.calls, `step '${name}'.calls`) : undefined;
     const callsInterface = hasInterface ? parseCallsInterface(rawCalls.callsInterface, name) : undefined;
     const callLabel = callsInterface === undefined ? 'calls:' : 'callsInterface';
-    // parse inputs: optional mapping of child input name -> parent artifact name
-    const callsInputs: Record<string, string> = {};
+    // parse inputs: optional mapping of child input name -> parent artifact name or { from, path } projection
+    const callsInputs: Record<string, CallsInputBinding> = {};
     if (rawCalls.inputs !== undefined) {
       if (typeof rawCalls.inputs !== 'object' || rawCalls.inputs === null || Array.isArray(rawCalls.inputs)) {
-        throw new DefError(`step '${name}'.inputs: must be an object mapping child input names to parent artifact names`);
+        throw new DefError(`step '${name}'.inputs: must be an object mapping child input names to parent artifact names or { from, path } projections`);
       }
       for (const [k, v] of Object.entries(rawCalls.inputs as Record<string, unknown>)) {
-        if (typeof v !== 'string') throw new DefError(`step '${name}'.inputs: value for key '${k}' must be a string`);
-        callsInputs[k] = v;
+        try {
+          callsInputs[k] = parseCallsInputBinding(v, `step '${name}'.inputs['${k}']`);
+        } catch (err) {
+          throw new DefError(err instanceof Error ? err.message : String(err));
+        }
       }
     }
     // parse produces: (required; exactly one — enforced by validateDef)
@@ -1849,8 +1853,14 @@ export function validateDef(def: WorkflowDef): string[] {
         );
       }
     }
-    // (b) callsInputs VALUES must be real parent artifacts (inputs or step-produced stems)
-    for (const [, parentArtifact] of Object.entries(l.callsInputs ?? {})) {
+    // (b) callsInputs bindings must be valid and reference real parent artifacts (inputs or step-produced stems)
+    for (const [childInput, binding] of Object.entries(l.callsInputs ?? {})) {
+      const bindingErr = validateCallsInputBinding(binding, `${callLabel} step '${l.name}'.inputs['${childInput}']`);
+      if (bindingErr !== null) {
+        errors.push(bindingErr);
+        continue;
+      }
+      const parentArtifact = callsInputStem(binding);
       if (!producerOf.has(parentArtifact)) {
         errors.push(
           `${callLabel} step '${l.name}' maps to parent artifact '${parentArtifact}' which is not produced by any step or input`,
@@ -2245,7 +2255,7 @@ function deadEndWarnings(def: WorkflowDef): string[] {
   const consumed = new Set<string>(
     def.steps.flatMap((l) => [
       ...l.consumes.map((c) => c.stem),
-      ...Object.values(l.callsInputs ?? {}),
+      ...callsGateStems(l.callsInputs),
     ]),
   );
   // stems declared under generates: are intentionally unconsumed — lint-exempt

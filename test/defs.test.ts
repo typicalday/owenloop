@@ -4855,3 +4855,124 @@ test('hashDef stays byte-identical when step/judge metadata is omitted and chang
   assert.equal(hashDef(withStepTitle), hashDef(withStepTitleRepeat));
   assert.notEqual(hashDef(withStepTitle), hashDef(withJudgeMeta));
 });
+
+test('hashDef pins baseline e41d0ca4 hashes for bare-string calls and callsInterface defs', () => {
+  const callsDef = parseDef({
+    name: 'baseline-bare-calls',
+    inputs: [{ name: 'proposal' }, { name: 'target' }],
+    steps: [{
+      name: 'delegate',
+      calls: 'child-flow',
+      inputs: { proposal: 'proposal', target: 'target' },
+      produces: ['result'],
+    }],
+  });
+  const ifaceDef = parseDef({
+    name: 'baseline-bare-calls-interface',
+    inputs: [{ name: 'proposal' }],
+    steps: [{
+      name: 'delegate',
+      callsInterface: { name: 'example.runner', version: '1.0.0' },
+      inputs: { proposal: 'proposal' },
+      produces: ['result'],
+    }],
+  });
+
+  // Bare strings stay bare strings (never normalized to objects).
+  assert.equal(typeof callsDef.steps[0]!.callsInputs!.proposal, 'string');
+  assert.equal(typeof ifaceDef.steps[0]!.callsInputs!.proposal, 'string');
+  // Pinned exact baseline e41d0ca4 hex literals.
+  assert.equal(hashDef(callsDef), 'f07f9954c188b044');
+  assert.equal(hashDef(ifaceDef), '4d6d939d913561f3');
+});
+
+test('callsInputs { from, path } projection parses canonically, hashes key-order independently, consumes parent stem, and rejects invalid shapes', () => {
+  const defFromFirst = parseDef({
+    name: 'proj-parent',
+    inputs: [{ name: 'seed' }],
+    steps: [
+      { name: 'prep', consumes: ['seed'], produces: ['receipt'] },
+      {
+        name: 'delegate',
+        calls: 'child-flow',
+        inputs: {
+          target: { from: 'receipt', path: 'payload.target' },
+          config: { from: 'receipt', path: 'payload.trainConfig' },
+        },
+        produces: ['out'],
+      },
+    ],
+    outputs: ['out'],
+  });
+  const defPathFirst = parseDef({
+    name: 'proj-parent',
+    inputs: [{ name: 'seed' }],
+    steps: [
+      { name: 'prep', consumes: ['seed'], produces: ['receipt'] },
+      {
+        name: 'delegate',
+        calls: 'child-flow',
+        inputs: {
+          target: { path: 'payload.target', from: 'receipt' },
+          config: { path: 'payload.trainConfig', from: 'receipt' },
+        },
+        produces: ['out'],
+      },
+    ],
+    outputs: ['out'],
+  });
+
+  assert.deepEqual(
+    Object.keys(defPathFirst.steps[1]!.callsInputs!.target as object),
+    ['from', 'path'],
+  );
+  assert.equal(hashDef(defFromFirst), hashDef(defPathFirst));
+  // `receipt` is consumed via projection, so lintDef emits no dead-end warning for it.
+  const lint = lintDef(defFromFirst);
+  assert.deepEqual(lint.errors, []);
+  assert.ok(!lint.warnings.some((w) => w.includes('receipt')));
+
+  // Invalid projection shapes fail closed at parseDef.
+  for (const badBinding of [
+    { from: 'receipt', path: 'payload.target', extra: true },
+    { from: 'receipt' },
+    { path: 'payload.target' },
+    { from: 'receipt', path: 'payload.__proto__.target' },
+    { from: 'receipt', path: 'payload.constructor' },
+    { from: 'receipt', path: 'payload.prototype.x' },
+    { from: 'receipt', path: '.payload' },
+    { from: 'receipt', path: 'payload..target' },
+    { from: 'missing-stem', path: 'payload.target' },
+  ]) {
+    assert.throws(() => parseDef({
+      name: 'bad-proj',
+      inputs: [{ name: 'seed' }],
+      steps: [
+        { name: 'prep', consumes: ['seed'], produces: ['receipt'] },
+        {
+          name: 'delegate',
+          calls: 'child-flow',
+          inputs: { target: badBinding },
+          produces: ['out'],
+        },
+      ],
+    }), DefError);
+  }
+
+  // Programmatically constructed WorkflowDef with invalid projection is caught by validateDef.
+  const programmatic = buildDef({
+    name: 'prog-proj',
+    inputs: [{ name: 'seed' }],
+    steps: [{
+      name: 'delegate',
+      calls: 'child-flow',
+      inputs: { target: { from: 'seed', path: 'payload.target' } },
+      produces: ['out'],
+    }],
+  });
+  programmatic.steps[0]!.callsInputs = {
+    target: { from: 'seed', path: 'payload.__proto__' },
+  };
+  const errs = validateDef(programmatic);
+  assert.ok(errs.some((e) => e.includes('__proto__')));
+});
