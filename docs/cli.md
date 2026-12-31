@@ -27,7 +27,8 @@ prints this usage and exits 0 without doing any work.
 
 Boolean flags (`--force`, `--dry-run`, `--all`, `--open`, `--terminal`,
 `--recursive`, `--with-token`, `--no-keychain`, `--shallow`, `--assume-provided`,
-`--strict-inputs`, `--unsigned`, `--verbose`, `--yes`, and the bare `--now` on `reap`) never take a
+`--strict-inputs`, `--unsigned`, `--verbose`, `--yes`, `--include-revoked`,
+`--external-effects-possible`, and the bare `--now` on `reap`) never take a
 following value — the next token is always a positional or the next `--flag`,
 never consumed as this flag's argument. Use `--flag=value` (e.g. `--now=<ms>`
 on `tick`) for flags that do take a value.
@@ -110,6 +111,10 @@ require stronger evidence under their own explicit policies.
 | `crew member rm <crewId> <principalId> [--hub <url>]` | remove a principal from a crew — see [Crews](#crews) |
 | `setup [--hub <url>] [--new-agent <name> \| --replace-agent <name>] [--crews <a,b>] [--scopes <a,b>] [--reuse-ssh-key <path>]` | onboard this machine: may store human and Scoped Identity credentials, ensure the three principal signing keys, relay the machine enrollment grant, write only execution-settings `hubOrigin`, and converge the bundled plugins for Claude Code and Codex — see [`setup`](#setup--onboard-a-machine) |
 | `enrollments [--hub <url>]` | read and locally classify the hub's relayed machine enrollment grants; never creates keys or writes the roster — see [`enrollments`](#enrollments--inspect-machine-enrollment) |
+| `coordination service-identities create <name> [--hub <url>] [--json]` | mint a zero-scope (`scopes: []`) coordination service identity as human admin and persist its `olp_` token store-only into `agent:<name>` — see [Hub coordination](#hub-coordination-owenloop-coordination) |
+| `coordination grants create\|list\|revoke [args] [--as <slot>] [--hub <url>] [--json]` | create or revoke scoped coordination grants (human admin), or list grants (`human` default, `--as agent[:<account>]`) — see [Hub coordination](#hub-coordination-owenloop-coordination) |
+| `coordination claims acquire\|list\|get\|renew\|revoke\|reconcile\|supersede\|outcomes [args] [--as <slot>] [--hub <url>] [--json]` | acquire, inspect, renew, revoke, reconcile, supersede, or commit outcomes on exclusive coordination claims (default slot: `agent:default`) — see [Hub coordination](#hub-coordination-owenloop-coordination) |
+| `coordination outbox list\|get\|ack [args] [--as <slot>] [--hub <url>] [--json]` | list, read, and replay-safely acknowledge coordination outbox receipts (default slot: `agent:default`) — see [Hub coordination](#hub-coordination-owenloop-coordination) |
 | `doctor [--hub <url>]` | read-only check of this machine's owenloop install, one ✓/✗ line per piece — see [`doctor`](#doctor--check-a-machines-install) |
 | `roster show [crew] [--resolve <capability>]…` | print the offline merged **crew roster**, all inspected machine and cached-hub layers, winner provenance, cache age, shadowed rows, and optional resolution preview |
 | `roster org [--hub <url>]` | read the live hub org-global and per-crew rosters (human credential) |
@@ -4423,3 +4428,59 @@ are not retroactively re-requested — in fact an input added mid-flight can nev
 supplied to that instance (`provide` refuses it). Need a new external fact after a
 replan? Add a consumeless intake step and green it directly (see
 [`docs/design.md` §28.4](design.md)).
+
+## Hub coordination (`owenloop coordination`)
+
+`owenloop coordination` binds all 15 `/api/ops/coordination/*` Hub routes for domain-agnostic multi-host claim coordination, scoped zero-scope service identities, generation-fenced lease management, and replay-safe outbox receipts.
+
+### Command tree
+
+```text
+owenloop coordination service-identities create <name> [--hub <url>] [--json]
+
+owenloop coordination grants create --input <file|-> [--hub <url>] [--json]
+owenloop coordination grants list [--project <id>] [--agent <id>] [--namespace <ns>] [--include-revoked] [--limit <n>] [--as <slot>] [--hub <url>] [--json]
+owenloop coordination grants revoke <grantId> [--reason <text>] [--hub <url>] [--json]
+
+owenloop coordination claims acquire --input <file|-> [--as <slot>] [--hub <url>] [--json]
+owenloop coordination claims list [--project <id>] [--namespace <ns>] [--resource-key <key>] [--state <state>] [--limit <n>] [--as <slot>] [--hub <url>] [--json]
+owenloop coordination claims get <claimId> --project <id> [--as <slot>] [--hub <url>] [--json]
+owenloop coordination claims renew <claimId> (--project <id> --expected-generation <n> [--lease-ttl-ms <ms>] [--external-effects-possible] | --input <file|->) [--as <slot>] [--hub <url>] [--json]
+owenloop coordination claims revoke <claimId> (--project <id> [--expected-generation <n>] [--reason <text>] | --input <file|->) [--as <slot>] [--hub <url>] [--json]
+owenloop coordination claims reconcile <claimId> --input <file|-> [--as <slot>] [--hub <url>] [--json]
+owenloop coordination claims supersede <claimId> --input <file|-> [--as <slot>] [--hub <url>] [--json]
+owenloop coordination claims outcomes <claimId> --input <file|-> [--as <slot>] [--hub <url>] [--json]
+
+owenloop coordination outbox list [--project <id>] [--claim <id>] [--namespace <ns>] [--resource-key <key>] [--source-workflow <id>] [--artifact-path <path>] [--delivery-state pending|acked] [--limit <n>] [--as <slot>] [--hub <url>] [--json]
+owenloop coordination outbox get <receiptKey> --project <id> [--as <slot>] [--hub <url>] [--json]
+owenloop coordination outbox ack <receiptKey> (--project <id> --ack-key <key> | --input <file|->) [--as <slot>] [--hub <url>] [--json]
+```
+
+### Common flags
+
+- `--hub <url>` — explicit Hub origin (`https://...`, or `http://` for loopback hosts only). When the current project has `.owenloop/hub.json`, `--hub` must match the bound origin; mismatches and unbound directories without `--hub` fail closed before any network I/O (never falling back to a default hub).
+- `--json` — print the exact structured JSON response (or non-secret mint summary) to stdout instead of concise text.
+- `--as <human|agent|agent:<account>>` — select the credential slot (`agent` resolves to `agent:default`).
+- `--input <file|->` — read the JSON request payload from a file path (relative to cwd) or `-` (stdin).
+
+### Credential-slot rules and RBAC
+
+- **Human admin commands (`service-identities create`, `grants create`, `grants revoke`):** always use the `human` slot and require `manage_tokens` admin privileges on the Hub. Passing `--as agent` or `--as agent:<account>` is rejected before any network call.
+- **`grants list`:** defaults to `human` and accepts `--as agent[:<account>]` (zero-scope service identities may list only their own grants) or `--as human`.
+- **Operational commands (`claims *`, `outbox *`):** default to the least-privilege `agent:default` slot so automation does not accidentally use human admin credentials; pass `--as agent:<account>` for a named service identity or `--as human` for human operator actions (including optional K03 `operationId` claim launches, which are human-only on the Hub).
+- **Zero-scope service identities vs. broad-scope agents:** broad-scope agent tokens (`scopes.length > 0`) are rejected `403 forbidden` on all 15 `/api/ops/coordination/*` endpoints. Zero-scope service identities (`scopes: []`) are authorized strictly by live, non-revoked, non-expired coordination grants.
+- **Human OAuth refresh:** when using a stored `oauth` credential in the `human` slot, the CLI proactively freshens tokens near expiry and retries once on HTTP `401` through the locked credential store (`~/.owenloop/credentials.lock`). Agent tokens never attempt OAuth refresh.
+
+### Store-only service-identity minting
+
+`owenloop coordination service-identities create <name>` validates `<name>` against the `agent:<name>` slot rules and refuses to run when `OWENLOOP_CREDENTIAL_COMMAND` is set — both before making any network request, so a server-side identity name is never burned when local storage is unavailable.
+
+On success, the one-time `olp_` token is persisted exclusively to local slot `agent:<name>` (keychain or `0600` credential file) and is never echoed to stdout, stderr, or thrown errors (including malformed `2xx` responses and local storage failures). Output contains only non-secret handles: `ok`, `hub`, `agentId`, `tokenId`, `name`, `scopes` (`[]`), `slot`, and `storage`.
+
+### Caller-owned `requestId` and `ackKey` idempotent retries
+
+- Every mutating launch or commit (`claims acquire`, `claims supersede`, `claims outcomes`, and `claims reconcile` with `resolution: "completed"`) takes a caller-owned `requestId`, and `outbox ack` takes a caller-owned `ackKey`.
+- The CLI and `HubCoordinationClient` forward caller `requestId` and `ackKey` values verbatim — including across HTTP `401` OAuth refresh retries — and never auto-generate or regenerate them.
+- Re-sending the exact same request with the same `requestId` (or `ackKey`) after a dropped reply returns `replayed: true` with the original committed state; reusing a `requestId` or `ackKey` with a modified payload fails closed with `409 ops_conflict`.
+- Lease mutations (`claims renew`, `claims reconcile`, `claims supersede`, `claims outcomes`) fence strictly on `expectedGeneration` and fail closed with `409 ops_conflict` if a holder is stale or a claim has expired into `reconciling`.
+
