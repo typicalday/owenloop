@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.93](https://github.com/typicalday/owenloop/compare/v0.5.92...v0.5.93) (2026-12-31)
+
+
+### Features
+
+* **calls:** add deterministic field projection for calls and callsInterface step inputs ([#521](https://github.com/typicalday/owenloop/issues/521)) ([59eaf3f](https://github.com/typicalday/owenloop/commit/59eaf3f380d087505e74301e244326f8a960260a))
+
 ## [0.5.92](https://github.com/typicalday/owenloop/compare/v0.5.91...v0.5.92) (2026-12-31)
 
 
