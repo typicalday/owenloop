@@ -989,6 +989,104 @@ function execPgrepShiftStart(myUid: number): Promise<string> {
   });
 }
 
+// macOS fallback when both setuid `/bin/ps` (EPERM) and `pgrep` (sysmond mach-lookup
+// blocked under strict Seatbelt sandboxes) fail: query XNU `KERN_PROC_RUID` and
+// `KERN_PROCARGS2` directly via `sysctl`, which only requires `sysctl-read`.
+const DARWIN_SYSCTL_PROCARGS_SCRIPT = `
+import ctypes, json, os, struct, sys
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+KINFO_SIZE = 648
+PID_OFFSET = 40
+
+def ruid_pids(uid):
+    mib = (ctypes.c_int * 4)(1, 14, 6, uid)  # CTL_KERN, KERN_PROC, KERN_PROC_RUID
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 4, None, ctypes.byref(size), None, 0) != 0 or size.value == 0:
+        return None
+    alloc = size.value + KINFO_SIZE * 32
+    buf = ctypes.create_string_buffer(alloc)
+    out_size = ctypes.c_size_t(alloc)
+    if libc.sysctl(mib, 4, buf, ctypes.byref(out_size), None, 0) != 0:
+        return None
+    n = out_size.value
+    if n % KINFO_SIZE != 0:
+        return None
+    raw = buf.raw[:n]
+    return {struct.unpack_from("<i", raw, off + PID_OFFSET)[0] for off in range(0, n, KINFO_SIZE)}
+
+def proc_argv(pid):
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+        return None
+    raw = buf.raw[:size.value]
+    argc = struct.unpack_from("<i", raw, 0)[0]
+    if argc <= 0:
+        return None
+    pos = raw.find(b"\\x00", 4)
+    if pos == -1:
+        return None
+    while pos < len(raw) and raw[pos] == 0:
+        pos += 1
+    argv = []
+    for _ in range(argc):
+        nxt = raw.find(b"\\x00", pos)
+        if nxt == -1:
+            break
+        argv.append(raw[pos:nxt].decode("utf-8", "replace"))
+        pos = nxt + 1
+    return argv
+
+uid = int(sys.argv[1])
+pids = ruid_pids(uid)
+if pids is None:
+    sys.exit(1)
+if len(sys.argv) >= 3:
+    target = int(sys.argv[2])
+    argv = proc_argv(target) if target in pids else None
+    print(json.dumps({"argv": argv}))
+else:
+    me = os.getpid()
+    out = []
+    for pid in sorted(pids):
+        if pid <= 1 or pid == me:
+            continue
+        argv = proc_argv(pid)
+        if not argv:
+            continue
+        for i in range(len(argv) - 1):
+            if argv[i] == "shift" and argv[i + 1] == "start":
+                out.append({"pid": pid, "argv": argv})
+                break
+    print(json.dumps(out))
+`;
+
+function execDarwinSysctlProcArgs(myUid: number, targetPid?: number): Promise<string> {
+  const args = ['-c', DARWIN_SYSCTL_PROCARGS_SCRIPT, String(myUid)];
+  if (targetPid !== undefined) args.push(String(targetPid));
+  return new Promise<string>((resolvePromise, reject) => {
+    execFile(
+      'python3',
+      args,
+      {
+        timeout: 2_000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (error !== null) {
+          reject(error);
+          return;
+        }
+        resolvePromise(typeof stdout === 'string' ? stdout : '');
+      },
+    );
+  });
+}
+
 function readLinuxProcRealUid(pid: number): number | undefined {
   try {
     const statusText = readFileSync(`/proc/${pid}/status`, 'utf8');
@@ -1042,24 +1140,43 @@ async function defaultVerifyManagedShiftPid(pid: number, stateDir: string): Prom
     if (!Number.isInteger(procUid) || procUid !== myUid) return false;
     return matchesShiftStartCommandLine(match[2]!, expectedStateDirs);
   } catch {
-    // On macOS, `/bin/ps` is setuid-root and fails with EPERM inside sandbox-exec;
-    // fall back to non-setuid `pgrep -U <uid> -lf` which enforces real-UID ownership.
-    try {
-      const stdout = await execPgrepShiftStart(myUid);
-      for (const rawLine of stdout.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (line.length === 0) continue;
-        const match = /^(\d+)\s+(.+)$/.exec(line);
-        if (match === null) continue;
-        if (Number(match[1]) === pid) {
-          return matchesShiftStartCommandLine(match[2]!, expectedStateDirs);
-        }
+    // On macOS, `/bin/ps` is setuid-root and fails with EPERM inside sandbox-exec.
+  }
+
+  try {
+    const stdout = await execPgrepShiftStart(myUid);
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.length === 0) continue;
+      const match = /^(\d+)\s+(.+)$/.exec(line);
+      if (match === null) continue;
+      if (Number(match[1]) === pid) {
+        return matchesShiftStartCommandLine(match[2]!, expectedStateDirs);
       }
+    }
+    // Under a strict Seatbelt sandbox, `pgrep` prints a sysmond error to stderr
+    // and exits 0 with empty stdout; fall through to XNU sysctl on darwin when
+    // pgrep returned nothing.
+    if (process.platform !== 'darwin' || stdout.trim().length > 0) {
       return false;
+    }
+  } catch {
+    // Fall through to darwin sysctl fallback below.
+  }
+
+  if (process.platform === 'darwin') {
+    try {
+      const stdout = await execDarwinSysctlProcArgs(myUid, pid);
+      const parsed = JSON.parse(stdout) as { argv?: unknown };
+      if (Array.isArray(parsed.argv) && parsed.argv.every((a) => typeof a === 'string')) {
+        return matchesShiftStartArgv(parsed.argv, expectedStateDirs);
+      }
     } catch {
       return false;
     }
   }
+
+  return false;
 }
 
 async function defaultFindManagedShiftPid(stateDir: string): Promise<number | undefined> {
@@ -1104,18 +1221,46 @@ async function defaultFindManagedShiftPid(stateDir: string): Promise<number | un
     }
     return matches.length === 1 ? matches[0] : undefined;
   } catch {
-    // Fallback for sandboxed macOS where setuid `/bin/ps` is blocked by EPERM.
+    // On macOS, `/bin/ps` is setuid-root and fails with EPERM inside sandbox-exec.
+  }
+
+  try {
+    const stdout = await execPgrepShiftStart(myUid);
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.length === 0) continue;
+      const match = /^(\d+)\s+(.+)$/.exec(line);
+      if (match === null) continue;
+      const pid = Number(match[1]);
+      if (!isPlausibleTargetPid(pid)) continue;
+      if (matchesShiftStartCommandLine(match[2]!, expectedStateDirs)) {
+        matches.push(pid);
+      }
+    }
+    if (matches.length > 0 || process.platform !== 'darwin' || stdout.trim().length > 0) {
+      return matches.length === 1 ? matches[0] : undefined;
+    }
+  } catch {
+    // Fall through to darwin sysctl fallback below.
+  }
+
+  if (process.platform === 'darwin') {
     try {
-      const stdout = await execPgrepShiftStart(myUid);
-      for (const rawLine of stdout.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (line.length === 0) continue;
-        const match = /^(\d+)\s+(.+)$/.exec(line);
-        if (match === null) continue;
-        const pid = Number(match[1]);
-        if (!isPlausibleTargetPid(pid)) continue;
-        if (matchesShiftStartCommandLine(match[2]!, expectedStateDirs)) {
-          matches.push(pid);
+      const stdout = await execDarwinSysctlProcArgs(myUid);
+      const parsed = JSON.parse(stdout) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item !== 'object' || item === null) continue;
+          const pid = (item as { pid?: unknown }).pid;
+          const argv = (item as { argv?: unknown }).argv;
+          if (
+            isPlausibleTargetPid(pid) &&
+            Array.isArray(argv) &&
+            argv.every((a) => typeof a === 'string') &&
+            matchesShiftStartArgv(argv, expectedStateDirs)
+          ) {
+            matches.push(pid);
+          }
         }
       }
       return matches.length === 1 ? matches[0] : undefined;
@@ -1123,6 +1268,8 @@ async function defaultFindManagedShiftPid(stateDir: string): Promise<number | un
       return undefined;
     }
   }
+
+  return undefined;
 }
 
 export function buildManagedShiftSpawnArgs(

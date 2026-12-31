@@ -2009,8 +2009,22 @@ test('endShift default OS PID verification falls back to pgrep when ps is blocke
     // Give the OS a moment to populate process argv.
     await new Promise<void>((r) => setTimeout(r, 100));
 
-    // Prepend a failing `ps` shim (simulating macOS sandbox-exec EPERM on setuid /bin/ps).
-    if (process.platform !== 'linux') {
+    // Prepend failing `ps` and `pgrep` shims (simulating strict macOS sandbox-exec where
+    // setuid `/bin/ps` returns EPERM and `pgrep` cannot reach `com.apple.sysmond`).
+    if (process.platform === 'darwin') {
+      mkdirSync(fakeBinDir, { recursive: true, mode: 0o700 });
+      const fakePs = join(fakeBinDir, 'ps');
+      writeFileSync(fakePs, '#!/bin/sh\nexit 126\n', { mode: 0o700 });
+      chmodSync(fakePs, 0o700);
+      const fakePgrep = join(fakeBinDir, 'pgrep');
+      writeFileSync(
+        fakePgrep,
+        '#!/bin/sh\necho "pgrep: Cannot get process list" >&2\nexit 0\n',
+        { mode: 0o700 },
+      );
+      chmodSync(fakePgrep, 0o700);
+      process.env['PATH'] = `${fakeBinDir}:${prevPath}`;
+    } else if (process.platform !== 'linux') {
       mkdirSync(fakeBinDir, { recursive: true, mode: 0o700 });
       const fakePs = join(fakeBinDir, 'ps');
       writeFileSync(fakePs, '#!/bin/sh\nexit 126\n', { mode: 0o700 });
