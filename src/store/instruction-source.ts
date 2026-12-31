@@ -11,6 +11,7 @@
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { isVersionedReference, parseManifestBytes, parseVersionedCallTarget } from '../bundle/manifest.ts';
+import { assertBundleRuntimeFeaturesForDefs } from '../bundle/runtime.ts';
 import type { BundleManifest } from '../bundle/types.ts';
 import { defInstructionDigest } from '../order-resolver.ts';
 import type {
@@ -189,6 +190,7 @@ async function loadVerifiedObject(
     try {
       const manifest = parseManifestBytes(readFileSync(join(objectPath, 'bundle.yaml')));
       const defs = new Map<string, WorkflowDef>();
+      const loadedDefs: Array<{ path: string; def: WorkflowDef }> = [];
       for (const [workflowName, workflowPath] of Object.entries(manifest.workflows)) {
 	const def = loadDefFile(join(objectPath, workflowPath));
 	if (def.name !== workflowName) {
@@ -203,8 +205,10 @@ async function loadVerifiedObject(
 	def.bundlePackage = manifest.package.name;
 	def.bundleDigest = bundleDigest;
 	def.bundleLock = { ...manifest.lock };
+	loadedDefs.push({ path: workflowPath, def });
 	defs.set(def.name, def);
       }
+      assertBundleRuntimeFeaturesForDefs(manifest, loadedDefs);
       return { bundleDigest, objectPath, root, level, manifest, defs };
     } catch (error) {
       if (error instanceof StoreIntegrityError) throw error;

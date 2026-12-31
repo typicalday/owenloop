@@ -1,3 +1,6 @@
+import type { CallsInputBinding, CallsInputProjection } from './calls-inputs.ts';
+export type { CallsInputBinding, CallsInputProjection } from './calls-inputs.ts';
+
 /**
  * Shared types for the owenloop engine.
  *
@@ -866,8 +869,8 @@ export interface StepDef {
   calls?: string;
   /** Versioned interface delegated to through the instance's immutable start-time binding. */
   callsInterface?: InterfaceCall;
-  /** Mode 2 foundation: child input name → parent artifact name wiring for a calls: step. */
-  callsInputs?: Record<string, string>;
+  /** Mode 2 foundation: child input name → parent artifact name or { from, path } projection wiring for a calls: step. */
+  callsInputs?: Record<string, CallsInputBinding>;
   /** §24 judges: marker naming the produce stem this synthesized step judges. Mirrors `calls?`. */
   judges?: string;
   /** §24 internal carrier for a synthesized native judge's modifier scope.

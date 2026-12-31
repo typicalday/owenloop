@@ -1,6 +1,13 @@
 import { valueDigestHex } from './crypto/canonical.ts';
 import { assessContract, candidateSetDigest, evidenceDigest, inheritedBindingAssessment, invocationId, jsonOnly, record, validCandidate, validSnapshot } from './invocation.ts';
 import { cancelCleanupSteps } from './defs.ts';
+import {
+  CallsProjectionError,
+  callsGateStems,
+  callsInputStem,
+  isCallsInputProjection,
+  resolveCallsInputValue,
+} from './calls-inputs.ts';
 import type { InvocationHostAuthority, ApplyChoiceResult, AssessedCandidate, CandidateAssessment, DecisionSnapshot, DecisionSnapshotResult, DefRef, InvocationBinding, InvocationCandidate, InvocationEvidence, InvocationKey, InvocationStatus, InvocationBindingSource, InvocationRelayKey, VerifiedInvocationReceipt } from './types.ts';
 /**
  * The engine — the stateful layer that turns model decisions (model.ts) into
@@ -1025,7 +1032,7 @@ export class Engine {
     callsStem: string,
     gateStems: string[],
     now?: number,
-  ): { childId: string; created: boolean; provided: string[] } | null {
+  ): { childId: string; created: boolean; provided: string[]; clearedRejection?: boolean } | null {
     // B2: the gate fingerprint of the exact in-tx snapshot the seed/re-provide
     // validation ran against. Captured fresh inside `run()` so a retry re-reads
     // it; carried out on a `SchemaRefusalError` so `recordCallsSchemaReject` can
@@ -1033,7 +1040,7 @@ export class Engine {
     // gate advance landed" (discard). Pure computation over the already-fetched
     // `parentArts` — no extra in-tx store read (E2 busy_timeout GOTCHA-safe).
     let seenGateFp: Fingerprint | undefined;
-    type ProvisionResult = { childId: string; created: boolean; provided: string[] } | null;
+    type ProvisionResult = { childId: string; created: boolean; provided: string[]; clearedRejection?: boolean } | null;
     const needsSnapshot = Symbol('needs-workflow-snapshot');
     let snapshotDef: WorkflowDef | undefined;
     let optimisticInterfaceBinding: InterfaceCallBinding | undefined;
@@ -1101,9 +1108,11 @@ export class Engine {
         //    read, and it avoids adding a parent-calls-artifact read inside the write
         //    lock (which STEP-6's cross-connection tests count).
         const parentCallsArt = parentArts.get(callsStem);
+        let movedGateRejection = false;
         if (parentCallsArt?.acceptance === 'rejected') {
           const fp = computeFingerprint(parentArts, gateStems);
           if (deepEqual(fp, parentCallsArt.fingerprint ?? {})) return null;
+          movedGateRejection = true;
         }
 
         // Re-read immutable instance state under the SAME BEGIN IMMEDIATE as the
@@ -1155,6 +1164,7 @@ export class Engine {
         let child = this.currentCallsChild(parentWf, callsStem);
         let created = false;
         let childDef: WorkflowDef;
+        let mappedInputs: Array<{ childInputName: string; value: Record<string, unknown> }> | undefined;
         if (!child) {
 			// Resolve outside SQLite before any parent-pin comparison or child write.
 			if (snapshotDef === undefined) return needsSnapshot;
@@ -1182,12 +1192,10 @@ export class Engine {
             const violation = callsPinViolation(parentDef, childDef, step.calls);
             if (violation !== undefined) throw new CallsPinError(step.calls, violation);
           }
+          mappedInputs = this.resolveMappedChildInputs(parentArts, step);
           const seedProvide: Record<string, Record<string, unknown>> = {};
-          for (const [childInputName, parentArtifactName] of Object.entries(step.callsInputs ?? {})) {
-            const parentArt = parentArts.get(parentArtifactName);
-            if (parentArt?.value !== undefined) {
-              seedProvide[childInputName] = parentArt.value as Record<string, unknown>;
-            }
+          for (const { childInputName, value } of mappedInputs) {
+            seedProvide[childInputName] = value;
           }
           // createInstanceInTx validates the seed against the child input schema
           // and throws SchemaRefusalError (tx rolls back — no orphan child).
@@ -1233,24 +1241,23 @@ export class Engine {
         //    no-op here (no spurious provide for a plain spawn). This is the exact
         //    body of `provideInput`, inlined so it shares this tx (store.tx forbids
         //    re-entrancy) — behavior identical, all-or-nothing on refusal.
+        const resolvedInputs = mappedInputs ?? this.resolveMappedChildInputs(parentArts, step);
         const childArts = this.artMap(child.id);
         const provided: string[] = [];
-        for (const [childInputName, parentArtifactName] of Object.entries(step.callsInputs ?? {})) {
-          const parentArt = parentArts.get(parentArtifactName);
-          if (parentArt?.value === undefined) continue; // nothing to provide
+        for (const { childInputName, value } of resolvedInputs) {
           const childArt = childArts.get(childInputName);
           if (!childArt) throw new Error(`no such input artifact: ${childInputName}`);
-          if (deepEqual(parentArt.value, childArt.value)) continue; // already current
+          if (deepEqual(value, childArt.value)) continue; // already current
           const inputDef = childDef.inputs.find((i) => i.name === childInputName);
           if (inputDef?.schema !== undefined) {
-            const check = validateValue(inputDef.schema, parentArt.value);
+            const check = validateValue(inputDef.schema, value);
             if (!check.valid) throw new SchemaRefusalError(childInputName, check.issues);
           }
           this.store.putArtifact({
             ...childArt,
             acceptance: 'green',
             version: childArt.version + 1,
-            value: parentArt.value,
+            value,
           });
           provided.push(childInputName);
         }
@@ -1260,7 +1267,25 @@ export class Engine {
         //    re-settling is a cheap fixpoint no-op.
         if (created || provided.length > 0) this.settle(child.id, childDef, now);
 
-        return { childId: child.id, created, provided };
+        // 7. If a prior gate rejection (schema or projection refusal) stood on a
+        //    moved gate and provisioning just succeeded against the fresh gate,
+        //    reopen the parent calls artifact to `owed` so STEP 6 and deep ticks
+        //    can immediately drive/publish the child without manual `retry`.
+        let clearedRejection = false;
+        if (movedGateRejection && parentCallsArt) {
+          this.store.putArtifact({
+            ...parentCallsArt,
+            acceptance: 'owed',
+            reasons: [
+              ...parentCallsArt.reasons,
+              reason('retry', 'structural', 'engine', 'calls gate moved to valid value', parentCallsArt.version),
+            ],
+          });
+          this.settle(parentWf, parentDef, now);
+          clearedRejection = true;
+        }
+
+        return { childId: child.id, created, provided, ...(clearedRejection ? { clearedRejection: true } : {}) };
     };
     const transact = (): ProvisionResult | typeof needsSnapshot => snapshotDef === undefined
       ? this.store.tx(transactionBody)
@@ -1304,10 +1329,12 @@ export class Engine {
       ) {
         return run();
       }
-      // B2: tag a child-input schema refusal with the gate fingerprint the failed
-      // validation actually saw, so the recorder can discard it if the gate has
-      // since moved to a valid value on another connection.
-      if (err instanceof SchemaRefusalError) err.gateFingerprint = seenGateFp;
+      // B2: tag a child-input schema or projection refusal with the gate fingerprint
+      // the failed provisioning actually saw, so the recorder can discard it if the
+      // gate has since moved to a valid value on another connection.
+      if (err instanceof SchemaRefusalError || err instanceof CallsProjectionError) {
+        err.gateFingerprint = seenGateFp;
+      }
       throw err;
     }
   }
@@ -1318,10 +1345,19 @@ export class Engine {
   }
   private selectionEvidence(workflow: string, step: StepDef): { evidence: InvocationEvidence[]; paths: string[] } {
     const evidence: InvocationEvidence[] = [], paths: string[] = [];
-    for (const [childInput, parentPath] of Object.entries(step.callsInputs ?? {}).sort()) {
+    for (const [childInput, binding] of Object.entries(step.callsInputs ?? {}).sort()) {
+      const parentPath = callsInputStem(binding);
       const a = this.store.getArtifactEvidence(workflow, parentPath);
-      if (!isGreen(a) || !a || !jsonOnly(a.value)) paths.push(parentPath);
-      else evidence.push({ childInput, parentPath, version: a.version, value: a.value });
+      if (!isGreen(a) || !a || !jsonOnly(a.value)) {
+        paths.push(parentPath);
+        continue;
+      }
+      const res = resolveCallsInputValue(binding, a.value);
+      if (!res.ok || !jsonOnly(res.value)) {
+        paths.push(parentPath);
+        continue;
+      }
+      evidence.push({ childInput, parentPath, version: a.version, value: res.value });
     }
     return { evidence, paths: [...new Set(paths)].sort() };
   }
@@ -1682,6 +1718,39 @@ export class Engine {
   }
 
   /**
+   * Record a `calls:` / `callsInterface:` input projection refusal as structural
+   * debt on the parent calls artifact, guarded by B2 carry-and-compare so a
+   * concurrent valid gate advance discards stale refusals without stamping.
+   * Unlike `recordCallsSchemaReject`, this does not increment `schemaRejects`.
+   */
+  private recordCallsProjectionReject(
+    parentWf: string,
+    def: WorkflowDef,
+    callsStem: string,
+    gateStems: string[],
+    err: CallsProjectionError,
+    seenGateFp: Fingerprint | undefined,
+    now?: number,
+  ): boolean {
+    const text = err.message;
+    return this.store.tx(() => {
+      const art = this.store.getArtifact(parentWf, callsStem);
+      if (!art) return false;
+      const gateArts = this.artMap(parentWf);
+      const fp = computeFingerprint(gateArts, gateStems);
+      if (seenGateFp !== undefined && !deepEqual(fp, seenGateFp)) return false;
+      this.store.putArtifact({
+        ...art,
+        acceptance: 'rejected',
+        fingerprint: fp,
+        reasons: [...art.reasons, reason('reject', 'structural', 'engine', text, art.version)],
+      });
+      this.settle(parentWf, def, now);
+      return true;
+    });
+  }
+
+  /**
    * REL-4: the `calls:` ancestry depth of an instance — how many `producedBy`
    * parent links separate it from the root of its composed tree. A root
    * instance (no `producedBy`) is depth 0; a child spawned by the root is
@@ -1855,7 +1924,7 @@ export class Engine {
         // STEP 1 — Gather gate stems and check gate readiness.
         const callsStem = step.produces[0]!.stem; // single produced artifact name
         const callsPath = callsStem;
-        const gateStems = Object.values(step.callsInputs ?? {});
+        const gateStems = callsGateStems(step.callsInputs);
         const parentArts = this.artMap(parentWf);
         if (!this.callsGateReady(parentArts, step)) continue;
 
@@ -1902,10 +1971,17 @@ export class Engine {
         // illegal per the child's — so it rolls the whole provision tx back and
         // becomes a debt on the PARENT calls artifact (mirroring green()'s
         // schema-reject branch) instead of crash-looping every subsequent tick.
-        let provision: { childId: string; created: boolean; provided: string[] } | null;
+        let provision: { childId: string; created: boolean; provided: string[]; clearedRejection?: boolean } | null;
         try {
           provision = this.provisionCallsChild(parentWf, def, step, callsStem, gateStems, now);
         } catch (err) {
+          if (err instanceof CallsProjectionError) {
+            if (this.recordCallsProjectionReject(parentWf, def, callsStem, gateStems, err, err.gateFingerprint, now)) {
+              this.fire({ type: 'commit', workflow: parentWf, path: callsStem, action: 'reject' });
+              this.fireSettled(parentWf);
+            }
+            continue;
+          }
           if (err instanceof SchemaRefusalError) {
             // B2: pass the fingerprint the failed validation saw. If the gate has
             // since moved (a concurrent valid update), the recorder discards the
@@ -1939,6 +2015,10 @@ export class Engine {
         // fires a commit/provide as provideInput did; a settled + one cascade run
         // (idempotent maintenance — once per provision, not once per input) so a
         // grandchild gets re-provided in the same pass.
+        if (provision.clearedRejection) {
+          this.fire({ type: 'commit', workflow: parentWf, path: callsStem, action: 'retry' });
+          this.fireSettled(parentWf);
+        }
         if (provision.created) {
           const createdChild = this.store.getWorkflow(provision.childId);
           this.fire({
@@ -2039,21 +2119,50 @@ export class Engine {
   }
 
   /**
-   * The seed/consistency invariant for a `calls:` step: every child input wired
-   * from a parent gate artifact whose value is defined must currently deepEqual
-   * that gate value. STEP 6's in-tx verify calls this; STEP 5's re-provide
-   * condition applies the same per-input invariant inline (mirrored, not a call
-   * here) — the two encode the same rule and must be kept in step by hand. Both
-   * skip when the parent gate value is undefined (nothing to provide). A mismatch
-   * means a re-provide is pending against the very gate a fresh fingerprint would
-   * claim, so publishing now would stamp a stale child value under a newer gate.
+   * Resolve every mapped child input from `parentArts` via `resolveCallsInputValue`.
+   * Skips bindings whose parent artifact has `value === undefined` (nothing to provide).
+   * Shared by `provisionCallsChild` (seed and re-provide) and `childConsistentWithGate`.
+   */
+  private resolveMappedChildInputs(
+    parentArts: ArtifactMap,
+    step: StepDef,
+  ): Array<{ childInputName: string; value: Record<string, unknown> }> {
+    const resolved: Array<{ childInputName: string; value: Record<string, unknown> }> = [];
+    for (const [childInputName, binding] of Object.entries(step.callsInputs ?? {})) {
+      const stem = callsInputStem(binding);
+      const parentArt = parentArts.get(stem);
+      if (parentArt?.value === undefined) continue;
+      const res = resolveCallsInputValue(binding, parentArt.value);
+      if (!res.ok) {
+        throw new CallsProjectionError(
+          childInputName,
+          stem,
+          isCallsInputProjection(binding) ? binding.path : '',
+          res.detail,
+        );
+      }
+      resolved.push({ childInputName, value: res.value });
+    }
+    return resolved;
+  }
+
+  /**
+   * Consistency invariant for a `calls:` step: every child input wired from a
+   * parent gate artifact whose value is defined must resolve cleanly and
+   * deepEqual the child's current input value. Uses `resolveMappedChildInputs`,
+   * matching `provisionCallsChild` directly.
    */
   private childConsistentWithGate(parentArts: ArtifactMap, childArts: ArtifactMap, step: StepDef): boolean {
-    for (const [childInputName, parentArtifactName] of Object.entries(step.callsInputs ?? {})) {
-      const parentArt = parentArts.get(parentArtifactName);
-      if (parentArt?.value === undefined) continue;
+    let mappedInputs: Array<{ childInputName: string; value: Record<string, unknown> }>;
+    try {
+      mappedInputs = this.resolveMappedChildInputs(parentArts, step);
+    } catch (err) {
+      if (err instanceof CallsProjectionError) return false;
+      throw err;
+    }
+    for (const { childInputName, value } of mappedInputs) {
       const childInputArt = childArts.get(childInputName);
-      if (!deepEqual(parentArt.value, childInputArt?.value)) return false;
+      if (!deepEqual(value, childInputArt?.value)) return false;
     }
     return true;
   }
@@ -2654,7 +2763,7 @@ export class Engine {
    * spawn/re-provide condition. Empty gate (`callsInputs: {}`) is always ready.
    */
   private callsGateReady(parentArts: ArtifactMap, step: StepDef): boolean {
-    const gateStems = Object.values(step.callsInputs ?? {});
+    const gateStems = callsGateStems(step.callsInputs);
     return gateStems.length === 0 || gateStems.every((s) => isGreen(parentArts.get(s)));
   }
 

@@ -25,6 +25,7 @@ import {
   sha256Hex,
 } from './manifest.ts';
 import { buildCanonicalTar, collectSourceFiles, gzipDeterministic } from './tar.ts';
+import { assertBundleRuntimeFeaturesForDefs } from './runtime.ts';
 import { BundleError } from './types.ts';
 import type {
   BundleEntryInfo,
@@ -205,6 +206,7 @@ function inlineArchiveBodyFiles(
 function validateWorkflowsBytes(entries: TarEntry[], manifest: BundleManifest): void {
   const files = new Map(entries.map((entry) => [entry.path, entry]));
   const callsTargets: string[] = [];
+  const loadedDefs: Array<{ path: string; def: ReturnType<typeof parseDef> }> = [];
   for (const [workflowName, workflowPath] of Object.entries(manifest.workflows)) {
     const workflowEntry = files.get(workflowPath);
     if (!workflowEntry) {
@@ -240,8 +242,10 @@ function validateWorkflowsBytes(entries: TarEntry[], manifest: BundleManifest): 
         workflowPath,
       );
     }
+    loadedDefs.push({ path: workflowPath, def });
     callsTargets.push(...def.steps.map((step) => step.calls).filter((target): target is string => typeof target === 'string'));
   }
+  assertBundleRuntimeFeaturesForDefs(manifest, loadedDefs);
   assertLockCoverage(manifest, callsTargets);
 }
 
@@ -495,6 +499,7 @@ export function packBundle(sourceDir: string, opts: PackOptions = {}): PackResul
   // Load every declared workflow with the disk loader so bodyFile paths use
   // the workflow file's own directory, then check the union of all calls.
   const callsTargets: string[] = [];
+  const loadedDefs: Array<{ path: string; def: ReturnType<typeof loadDefFile> }> = [];
   for (const [workflowName, workflowPath] of Object.entries(sourceManifest.workflows)) {
     if (!sourcePaths.has(workflowPath)) {
       throw new BundleError(
@@ -516,8 +521,10 @@ export function packBundle(sourceDir: string, opts: PackOptions = {}): PackResul
         workflowPath,
       );
     }
+    loadedDefs.push({ path: workflowPath, def });
     callsTargets.push(...def.steps.map((step) => step.calls).filter((target): target is string => typeof target === 'string'));
   }
+  assertBundleRuntimeFeaturesForDefs(sourceManifest, loadedDefs);
   assertLockCoverage(sourceManifest, callsTargets);
 
   // Regenerate the integrity map from the actual bytes (bundle.yaml excluded:

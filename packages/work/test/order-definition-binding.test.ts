@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { buildDef } from '../../../src/defs.ts';
+import { buildDef, finalizeDefs, parseDef } from '../../../src/defs.ts';
 import { Engine } from '../../../src/engine.ts';
 import { openStore } from '../../../src/store.ts';
 import type { StepDef } from '../../../src/types.ts';
@@ -151,6 +151,66 @@ test('local binding accepts an Engine-issued judge order and refuses a different
     assert.equal(validModelOrderFields(local, missingInheritedInput), false);
     const forgedCause = { ...judge, cause: 'allGreen' as const };
     assert.equal(validModelOrderFields(local, forgedCause), false);
+  } finally {
+    store.close();
+  }
+});
+
+test('local binding accepts child workdirFrom order whose target was projected from parent CommandReceipt payload.target', () => {
+  const child = parseDef({
+    name: 'projected-child',
+    inputs: [{ name: 'target', seedOwed: true }],
+    steps: [{
+      name: 'build',
+      consumes: ['target'],
+      workdirFrom: 'target.rootPath',
+      produces: ['artifact'],
+      body: 'Build in projected target.',
+      terminal: true,
+    }],
+    outputs: ['artifact'],
+  });
+  const parent = parseDef({
+    name: 'projected-parent',
+    inputs: [{ name: 'prep', seedOwed: true }],
+    steps: [{
+      name: 'delegate',
+      calls: 'projected-child',
+      inputs: { target: { from: 'prep', path: 'payload.target' } },
+      produces: ['delivered'],
+    }],
+    outputs: ['delivered'],
+  });
+
+  const defs = finalizeDefs(new Map([child, parent].map((d) => [d.name, d])));
+  const store = openStore(':memory:');
+  try {
+    const engine = new Engine(store, (name) => {
+      const d = defs.get(name);
+      if (!d) throw new Error(`unknown def: ${name}`);
+      return d;
+    });
+    const parentWf = engine.createInstance('projected-parent', {
+      provide: {
+        prep: {
+          kind: 'command-receipt',
+          exitCode: 0,
+          payload: { target: { rootPath: '/allowed/projected-repo' } },
+        },
+      },
+    });
+    const tick = engine.tick(parentWf, { deep: true });
+    const childRow = store.findChildByParent(parentWf, 'delivered')!;
+    const offered = tick.orders.find((o) => o.workflow === childRow.id && o.step === 'build')!;
+    assert.equal(offered.workdir, '/allowed/projected-repo');
+
+    const localChildStep = child.steps[0]!;
+    const childInputNames = child.inputs.map((i) => i.name);
+    assert.equal(validModelOrderFields(localChildStep, offered, childInputNames), true);
+    assert.equal(
+      validModelOrderFields(localChildStep, { ...offered, workdir: '/forged/path' }, childInputNames),
+      false,
+    );
   } finally {
     store.close();
   }

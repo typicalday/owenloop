@@ -112,6 +112,9 @@ This Owenloop release advertises exactly these feature identifiers:
 - `native-judge-policy-inheritance.v1`
 - `neutral-approval-modes.v1`
 - `command-payload-file.v1`
+- `calls-input-projection.v1`
+
+Any bundle whose workflow uses `{ from, path }` field projection on `calls:` or `callsInterface:` step `inputs:` **must** declare `calls-input-projection.v1` in `bundle.yaml` `runtime.features`. `packBundle`, `inspectBundle`, `unpackBundle`, and the CAS workflow/instruction loaders fail closed if a projecting bundle omits this flag, ensuring older runtimes reject the bundle at admission with a clear compatibility diagnostic.
 
 The running version comes from Owenloop's production `packageVersion()` source. A production build that cannot read a valid package version uses the `0.0.0` sentinel. The sentinel fails every declared `minVersion`, including `minVersion: "0.0.0"`, and the refusal tells the operator to install or upgrade Owenloop. The sentinel may still satisfy a feature-only declaration because feature support is evaluated independently.
 

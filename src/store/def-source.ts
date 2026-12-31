@@ -15,6 +15,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseManifestBytes } from '../bundle/manifest.ts';
 import { parseVersionedCallTarget } from '../bundle/call-target.ts';
+import { assertBundleRuntimeFeaturesForDefs } from '../bundle/runtime.ts';
 import type { BundleManifest } from '../bundle/types.ts';
 import { digestScopedCallsTargetKey, finalizeDefs, loadDefFile } from '../defs.ts';
 import type { WorkflowDef } from '../types.ts';
@@ -180,6 +181,7 @@ function loadObjectDefs(
 		// manifest author happened to write the file.
 		const manifestWorkflows = Object.entries(manifest.workflows)
 			.sort(([a], [b]) => compareStoreText(a, b));
+		const loadedDefs: Array<{ path: string; def: WorkflowDef }> = [];
 		for (const [workflowName, workflowPath] of manifestWorkflows) {
 			const def = loadDefFile(join(objectDir, workflowPath));
 			if (def.name !== workflowName) {
@@ -190,8 +192,10 @@ function loadObjectDefs(
 			def.bundlePackage = manifest.package.name;
 			def.bundleDigest = bundleDigest;
 			def.bundleLock = { ...manifest.lock };
+			loadedDefs.push({ path: workflowPath, def });
 			defs.set(def.name, def);
 		}
+		assertBundleRuntimeFeaturesForDefs(manifest, loadedDefs);
 		return { bundleDigest, manifest, defs, level, objectRoot: root };
 	} catch (error) {
 		if (isRuntimeIncompatible(error)) {

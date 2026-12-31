@@ -789,6 +789,38 @@ the engine re-provides it to the existing child — it never spawns a duplicate.
 | Use for | New combined workflows | Embedding an existing workflow as a black box |
 | Visibility | All child stems visible in the parent | Only the declared `produces:` artifact |
 
+### Projecting nested fields into `calls:` and `callsInterface:` inputs
+
+Each entry in a `calls:` or `callsInterface:` step's `inputs:` map accepts either:
+
+- **A bare parent artifact stem** (`target: target`), passing the whole parent artifact object verbatim (100% backward compatible — bare strings remain bare strings in `hashDef` and `defInstructionDigest`), or
+- **A closed `{ from, path }` field projection**, extracting a nested plain-object field from a parent artifact (such as a `CommandReceipt`'s `payload.target` or `payload.trainConfig`) directly into the child workflow's input without an intermediate bridge step:
+
+```yaml
+steps:
+  - name: prepare
+    executor: command
+    command: ./scripts/prepare-workspace.sh
+    consumes: [proposal]
+    produces: [prep]
+  - name: train
+    calls: training-child
+    inputs:
+      target: { from: prep, path: payload.target }
+      config: { from: prep, path: payload.trainConfig }
+    produces: [trained]
+```
+
+In this example, the child workflow receives `target` (which a child step can reference via `workdirFrom: target.rootPath`) and `config` from the single `prep` artifact.
+
+Projection rules are strict and fail closed:
+
+- **Closed keys and path grammar (load time):** Only the keys `from` (non-empty parent artifact stem) and `path` (dot-separated non-empty segments) are permitted. Extra or missing keys, empty or whitespace-only segments (including leading, trailing, or consecutive dots), unknown `from` stems, and prototype-chain segments (`__proto__`, `prototype`, `constructor`) are rejected by `parseDef` and `validateDef`.
+- **Own enumerable plain-object walk (runtime):** Walking `path` inspects only own enumerable properties (`Object.hasOwn` and `propertyIsEnumerable`) on plain objects (prototype `Object.prototype` or `null`). Every intermediate segment and the final projected leaf must be a plain object; missing keys, inherited or non-enumerable properties, scalars, arrays, `null`, and built-in/class instances fail closed.
+- **Provenance, schema, and invalidation:** Multiple child inputs may project distinct paths from the same parent artifact; the parent stem is deduplicated in the gate fingerprint. Child input JSON Schemas validate the projected plain object. Mutating a projected nested field re-provides the child input and cascades invalidation, whereas mutating an unrelated sibling field on the parent artifact (leaving the projected value `deepEqual`) keeps the child consistent without re-providing.
+- **Failure handling:** A runtime projection failure rolls back child spawn or re-provide atomically and marks the parent call artifact `rejected` as a structural engine debt without incrementing `schemaRejects`. Updating the parent gate to a valid value recovers automatically on the next tick. For `callsInterface:` with `selection: invocation`, valid projections emit `InvocationEvidence` with `parentPath` set to `from` and `value` set to the projected object; invalid projections withhold evidence as `evidence-not-ready`.
+- **Bundle feature flag:** Any bundle containing a workflow with `{ from, path }` input projections **must** declare `calls-input-projection.v1` in `bundle.yaml` under `runtime.features` (see [bundles.md](bundles.md#runtime-compatibility)).
+
 ### Calling a start-bound interface
 
 `callsInterface:` is the interface-targeted form of a runtime call. The workflow

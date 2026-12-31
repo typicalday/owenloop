@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -18,7 +18,7 @@ import {
   packBundle,
   unpackBundle,
 } from '../src/bundle/index.ts';
-import { manifestToBytes, parseManifestBytes } from '../src/bundle/manifest.ts';
+import { manifestToBytes, parseManifestBytes, sha256Hex } from '../src/bundle/manifest.ts';
 import { packageVersion } from '../src/package-version.ts';
 import {
   SUPPORTED_RUNTIME_FEATURES,
@@ -28,12 +28,20 @@ import { buildCanonicalTar, gzipDeterministic } from '../src/bundle/tar.ts';
 import type { BundleManifest, BundleRuntimeRequirements } from '../src/bundle/types.ts';
 import { hostileFileEntry, hostileTarball } from './helpers.ts';
 import {
+  StoreIntegrityError,
   createBundleIngestor,
+  createStoreInstructionSource,
+  emptyWorkflowStoreIndex,
+  hardenObjectModes,
   installWorkflowBundle,
+  loadCasDefs,
   objectDirForDigest,
   storeIndexPath,
   workflowStoreStatePaths,
+  writeWorkflowStoreIndex,
 } from '../src/store/index.ts';
+import type { DefDigest } from '../src/store/index.ts';
+import { installBundleFixture, writeBundleSource } from './helpers/store-fixture.ts';
 
 const ROOT = join(import.meta.dirname, '..');
 const SOURCE = join(ROOT, 'test', 'fixtures', 'bundle', 'golden-source');
@@ -387,4 +395,153 @@ test('digestBundle remains identity-only and accepts incompatible bundle bytes',
   const bytes = archiveWithRuntime({ minVersion: '999.0.0' });
   assert.equal(digestBundle(bytes).digest.length, 64);
   assert.equal(errorFrom(() => inspectBundle(bytes)).code, 'RUNTIME_INCOMPATIBLE');
+});
+
+test('calls-input-projection.v1 is registered in SUPPORTED_RUNTIME_FEATURES and rejected by older runtimes', () => {
+  assert.ok(
+    SUPPORTED_RUNTIME_FEATURES.includes('calls-input-projection.v1'),
+    'SUPPORTED_RUNTIME_FEATURES must include calls-input-projection.v1',
+  );
+  const olderRuntime = evaluateRuntimeCompatibility(
+    { features: ['calls-input-projection.v1'] },
+    { version: packageVersion(), features: new Set(['command-payload-file.v1']) },
+  );
+  assert.equal(olderRuntime.compatible, false);
+  assert.deepEqual(olderRuntime.unsupportedFeatures, ['calls-input-projection.v1']);
+  assert.match(olderRuntime.diagnostics[0]!, /calls-input-projection\.v1/);
+});
+
+test('calls-input-projection.v1 is enforced across packBundle, inspectBundle, unpackBundle, and CAS loaders', async () => {
+  const childYaml = [
+    'name: proj-child',
+    'inputs:',
+    '  - name: target',
+    '    seedOwed: true',
+    'steps:',
+    '  - name: work',
+    '    consumes: [target]',
+    '    produces: [result]',
+    '    terminal: true',
+    '    body: "Work."',
+    'outputs: [result]',
+    '',
+  ].join('\n');
+
+  const parentYaml = [
+    'name: proj-parent',
+    'inputs:',
+    '  - name: prep',
+    '    seedOwed: true',
+    'steps:',
+    '  - name: delegate',
+    '    calls: proj-child',
+    '    inputs:',
+    '      target:',
+    '        from: prep',
+    '        path: payload.target',
+    '    produces: [out]',
+    'outputs: [out]',
+    '',
+  ].join('\n');
+
+  // 1) packBundle rejects projecting bundle omitting calls-input-projection.v1.
+  const missingFlagDir = writeBundleSource({
+    name: 'proj-parent',
+    workflow: parentYaml,
+    workflows: { 'proj-child': childYaml },
+  });
+  const packErr = errorFrom(() => packBundle(missingFlagDir));
+  assert.equal(packErr.code, 'WORKFLOW_ERROR');
+  assert.match(packErr.message, /calls-input-projection\.v1/);
+
+  // 2) packBundle, inspectBundle, unpackBundle, and CAS loaders accept it when declared.
+  const declaredDir = writeBundleSource({
+    name: 'proj-parent',
+    workflow: parentYaml,
+    workflows: { 'proj-child': childYaml },
+    runtimeYaml: 'features:\n  - calls-input-projection.v1',
+  });
+  const packedValid = packBundle(declaredDir);
+  assert.equal(inspectBundle(packedValid.bytes).manifest.runtime?.features?.[0], 'calls-input-projection.v1');
+  const unpackedValidDir = join(tempDir(), 'unpacked-valid');
+  unpackBundle(packedValid.bytes, unpackedValidDir);
+  assert.equal(existsSync(join(unpackedValidDir, 'workflow.yaml')), true);
+
+  const validInstall = await installBundleFixture({ sourceDir: declaredDir });
+  const loadedValid = loadCasDefs({ globalRoot: validInstall.root, warn: () => {} });
+  assert.ok(loadedValid.some((r) => r.def.name === 'proj-parent'));
+  const validInstSource = createStoreInstructionSource({
+    globalRoot: validInstall.root,
+    verifier: createBundleIngestor(),
+  });
+  await validInstSource.prime(validInstall.result.digest);
+
+  // 3) Manually build a valid-integrity archive omitting calls-input-projection.v1
+  //    to test inspectBundle, unpackBundle, loadCasDefs, and createStoreInstructionSource.
+  const parentBytes = Buffer.from(parentYaml, 'utf8');
+  const childBytes = Buffer.from(childYaml, 'utf8');
+  const unsignedManifest: BundleManifest = {
+    formatVersion: 2,
+    package: { name: 'proj-parent', version: '1.0.0' },
+    workflows: { 'proj-parent': 'workflow.yaml', 'proj-child': 'proj-child.yaml' },
+    platforms: [],
+    integrity: {
+      algorithm: 'sha256',
+      files: {
+        'proj-child.yaml': sha256Hex(childBytes),
+        'workflow.yaml': sha256Hex(parentBytes),
+      },
+    },
+    capabilities: {},
+    lock: {},
+  };
+  const manifestBytes = manifestToBytes(unsignedManifest);
+  const archiveEntries = [
+    { path: 'bundle.yaml', bytes: manifestBytes, mode: 0o644 },
+    { path: 'proj-child.yaml', bytes: childBytes, mode: 0o644 },
+    { path: 'workflow.yaml', bytes: parentBytes, mode: 0o644 },
+  ];
+  const unflaggedArchive = gzipDeterministic(buildCanonicalTar(archiveEntries));
+  const unflaggedDigest = digestBundle(unflaggedArchive).digest as DefDigest;
+
+  const inspectErr = errorFrom(() => inspectBundle(unflaggedArchive));
+  assert.equal(inspectErr.code, 'WORKFLOW_ERROR');
+  assert.match(inspectErr.message, /calls-input-projection\.v1/);
+
+  const unpackDest = join(tempDir(), 'unpacked-invalid');
+  const unpackErr = errorFrom(() => unpackBundle(unflaggedArchive, unpackDest));
+  assert.equal(unpackErr.code, 'WORKFLOW_ERROR');
+  assert.match(unpackErr.message, /calls-input-projection\.v1/);
+  assert.equal(existsSync(unpackDest), false);
+
+  // Stage that valid-integrity, unflagged object directly in a CAS root and verify
+  // both loadCasDefs and createStoreInstructionSource fail closed with object-corrupt.
+  const casRoot = tempDir();
+  const objDir = objectDirForDigest(casRoot, unflaggedDigest);
+  mkdirSync(objDir, { recursive: true });
+  writeFileSync(join(objDir, 'bundle.yaml'), manifestBytes);
+  writeFileSync(join(objDir, 'workflow.yaml'), parentBytes);
+  writeFileSync(join(objDir, 'proj-child.yaml'), childBytes);
+  hardenObjectModes(objDir);
+  const index = emptyWorkflowStoreIndex();
+  index.entries['proj-parent/proj-parent@1.0.0'] = { digest: unflaggedDigest, pinned: false };
+  writeWorkflowStoreIndex(storeIndexPath(casRoot), index);
+
+  assert.throws(
+    () => loadCasDefs({ globalRoot: casRoot, warn: () => {} }),
+    (err: unknown) => err instanceof StoreIntegrityError
+      && err.code === 'object-corrupt'
+      && /calls-input-projection\.v1/.test(err.message),
+  );
+
+  const instSource = createStoreInstructionSource({
+    globalRoot: casRoot,
+    verifier: createBundleIngestor(),
+  });
+  await assert.rejects(
+    instSource.prime(unflaggedDigest),
+    (err: unknown) => err instanceof StoreIntegrityError
+      && err.code === 'object-corrupt'
+      && /calls-input-projection\.v1/.test(err.message),
+  );
 });

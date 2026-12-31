@@ -499,3 +499,60 @@ test(`invocation relay (${factory} factory, cross-store=${crossStore}): trusted 
 }
 
 }
+
+test('calls relay e2e: projected calls: inputs ({ from, path }) with calls-input-projection.v1 admit relayed child proofs', async () => {
+  const projectRoot = join(tempDir('owenloop-exec-calls-proj-relay-'), 'workflows');
+  const target = 'dep/change-unit@1.0.0';
+  const child = await installBundleFixture({
+    root: projectRoot,
+    sourceDir: writeBundleSource({ name: 'change-unit', workflow: CHILD }),
+  });
+  addIndexEntry(projectRoot, target, child.result.digest);
+
+  const projectedParentYaml = `name: calls-relay-projected-parent
+inputs:
+  - name: seed
+    seedOwed: true
+steps:
+  - name: planner
+    consumes: [seed]
+    produces: [plan]
+    executor: command
+    command: 'printf "planner-ran\\n"'
+    body: ""
+  - name: unit1
+    calls: ${target}
+    inputs:
+      data:
+        from: seed
+        path: payload.target
+    produces: [u1]
+  - name: integrate
+    consumes: [plan, u1]
+    produces: [out]
+    terminal: true
+    executor: command
+    command: 'printf "integrate-ran\\n"'
+    body: ""
+outputs: [out]
+`;
+
+  const parent = await installBundleFixture({
+    root: projectRoot,
+    sourceDir: writeBundleSource({
+      name: 'calls-relay-projected-parent',
+      workflow: projectedParentYaml,
+      runtimeYaml: 'features:\n  - calls-input-projection.v1',
+      lock: { [target]: child.result.digest },
+    }),
+  });
+  const fixtureData: Fixture = {
+    projectRoot,
+    parentDigest: parent.result.digest,
+    childDigest: child.result.digest,
+    env: trustEnv(),
+  };
+
+  const result = await resolverFor(fixtureData, 'enforce').resolveCommand(order(fixtureData));
+  assert.equal(result.ok, true, JSON.stringify(result));
+});

@@ -16,7 +16,7 @@ import {
 } from '../src/order-resolver.ts';
 import type { Order } from '../src/types.ts';
 import type { OrderInstructionSource } from '../src/order-resolver.ts';
-import { buildDef } from '../src/defs.ts';
+import { buildDef, parseDef } from '../src/defs.ts';
 import { def, input, step } from './helpers.ts';
 
 // A verified fixture with DELIBERATE whitespace and newlines in every field —
@@ -451,4 +451,72 @@ test('defInstructionDigest ignores step and judge title/description display meta
   });
 
   assert.equal(defInstructionDigest(withoutMeta), defInstructionDigest(withMeta));
+});
+
+test('defInstructionDigest pins baseline e41d0ca4 digests for bare-string calls/callsInterface and hashes projections canonically', () => {
+  const callsDef = parseDef({
+    name: 'baseline-bare-calls',
+    inputs: [{ name: 'proposal' }, { name: 'target' }],
+    steps: [{
+      name: 'delegate',
+      calls: 'child-flow',
+      inputs: { proposal: 'proposal', target: 'target' },
+      produces: ['result'],
+    }],
+  });
+  const ifaceDef = parseDef({
+    name: 'baseline-bare-calls-interface',
+    inputs: [{ name: 'proposal' }],
+    steps: [{
+      name: 'delegate',
+      callsInterface: { name: 'example.runner', version: '1.0.0' },
+      inputs: { proposal: 'proposal' },
+      produces: ['result'],
+    }],
+  });
+
+  // Pinned exact baseline e41d0ca4 hex literals.
+  assert.equal(
+    defInstructionDigest(callsDef),
+    'c0b11d92f792f965474e308678b420e4a4ce24e36a88298d684c8bb238b54a37',
+  );
+  assert.equal(
+    defInstructionDigest(ifaceDef),
+    '531fc159eea324eb76606e35f0488218273129c32962ae972ed5f24109f7a515',
+  );
+
+  // Projecting defs hash identically regardless of YAML key order ({path, from} vs {from, path})
+  // and change deterministically when the projected path changes.
+  const projA = parseDef({
+    name: 'projected-calls',
+    inputs: [{ name: 'prep' }],
+    steps: [{
+      name: 'delegate',
+      calls: 'child-flow',
+      inputs: { target: { from: 'prep', path: 'payload.target' } },
+      produces: ['result'],
+    }],
+  });
+  const projB = parseDef({
+    name: 'projected-calls',
+    inputs: [{ name: 'prep' }],
+    steps: [{
+      name: 'delegate',
+      calls: 'child-flow',
+      inputs: { target: { path: 'payload.target', from: 'prep' } },
+      produces: ['result'],
+    }],
+  });
+  const projDifferentPath = parseDef({
+    name: 'projected-calls',
+    inputs: [{ name: 'prep' }],
+    steps: [{
+      name: 'delegate',
+      calls: 'child-flow',
+      inputs: { target: { from: 'prep', path: 'payload.trainConfig' } },
+      produces: ['result'],
+    }],
+  });
+  assert.equal(defInstructionDigest(projA), defInstructionDigest(projB));
+  assert.notEqual(defInstructionDigest(projA), defInstructionDigest(projDifferentPath));
 });
