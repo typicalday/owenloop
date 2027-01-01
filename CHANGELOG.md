@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.94](https://github.com/typicalday/owenloop/compare/v0.5.93...v0.5.94) (2027-01-01)
+
+
+### Features
+
+* **coordination:** add sources list and claim destination inspection ([#523](https://github.com/typicalday/owenloop/issues/523)) ([867d439](https://github.com/typicalday/owenloop/commit/867d439187c74de4ccbdacb9395cec216b270ff3))
+
 ## [0.5.93](https://github.com/typicalday/owenloop/compare/v0.5.92...v0.5.93) (2026-12-31)
 
 
