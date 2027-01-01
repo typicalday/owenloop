@@ -54,6 +54,16 @@ export type OpsCoordOutboxDeliveryState = (typeof OPS_COORD_OUTBOX_DELIVERY_STAT
 export const OPS_COORD_RECONCILE_RESOLUTIONS = ['completed', 'revoked', 'expired'] as const;
 export type OpsCoordReconcileResolution = (typeof OPS_COORD_RECONCILE_RESOLUTIONS)[number];
 
+export const OPS_COORD_DESTINATION_STATUSES = [
+  'running',
+  'cancelling',
+  'done',
+  'failed',
+  'cancelled',
+  'unknown',
+] as const;
+export type OpsCoordDestinationStatus = (typeof OPS_COORD_DESTINATION_STATUSES)[number];
+
 export const OPS_COORD_ERROR_CODES = [
   'forbidden',
   'ops_input_invalid',
@@ -91,6 +101,30 @@ export interface OpsCoordSourceAllowEntry {
 export interface OpsCoordDestDigestEntry {
   defDigest: string;
   digestKind: OpsCoordDigestKind;
+}
+
+export interface OpsCoordSourceArtifactRow {
+  projectId: string;
+  instanceId: string;
+  rootWorkflowId: string;
+  defName: string;
+  defVersion: number;
+  defDigest: string;
+  digestKind: OpsCoordDigestKind;
+  path: string;
+  acceptedVersion: number;
+  valueDigest: string;
+  attributedAt: number;
+  value?: unknown;
+}
+
+export interface OpsCoordDestinationOutputSnapshot {
+  present: boolean;
+  acceptance?: string;
+  version?: number;
+  valueDigest?: string;
+  expired?: boolean;
+  value?: unknown;
 }
 
 export interface OpsCoordGrantRow {
@@ -286,6 +320,25 @@ export interface OpsCoordRevokeGrantResponse extends HubResponse {
   alreadyRevoked: boolean;
 }
 
+// ---- GET /api/ops/coordination/sources --------------------------------------
+
+export interface ListOpsCoordSourcesRequest {
+  projectId?: string;
+  namespace?: string;
+  path?: string;
+  includeValues?: boolean;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface ListOpsCoordSourcesResponse extends HubResponse {
+  sources: OpsCoordSourceArtifactRow[];
+  nextCursor: string | null;
+}
+
+export type OpsCoordListSourcesRequest = ListOpsCoordSourcesRequest;
+export type OpsCoordListSourcesResponse = ListOpsCoordSourcesResponse;
+
 // ---- 5. POST /api/ops/coordination/claims -----------------------------------
 
 export interface OpsCoordAcquireClaimRequest {
@@ -328,6 +381,7 @@ export interface OpsCoordListClaimsResponse extends HubResponse {
 export interface OpsCoordGetClaimRequest {
   claimId: string;
   projectId: string;
+  includeDestination?: boolean;
 }
 
 export interface OpsCoordGetClaimResponse extends HubResponse {
@@ -335,7 +389,12 @@ export interface OpsCoordGetClaimResponse extends HubResponse {
   members: OpsCoordClaimMemberRow[];
   events: OpsCoordClaimEventRow[];
   currentFenceGeneration: number;
+  destinationStatus?: OpsCoordDestinationStatus;
+  destinationOutputs?: Record<string, OpsCoordDestinationOutputSnapshot>;
 }
+
+export type GetOpsCoordClaimRequest = OpsCoordGetClaimRequest;
+export type GetOpsCoordClaimResponse = OpsCoordGetClaimResponse;
 
 // ---- 8. POST /api/ops/coordination/claims/:claimId/renew --------------------
 
