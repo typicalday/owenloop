@@ -1,7 +1,7 @@
 /**
- * CLI command adapter for `owenloop coordination <service-identities|grants|claims|outbox>`.
+ * CLI command adapter for `owenloop coordination <service-identities|grants|sources|claims|outbox>`.
  *
- * Delegates all 15 `/api/ops/coordination/*` HTTP operations to
+ * Delegates all 16 `/api/ops/coordination/*` HTTP operations to
  * `createHubCoordinationClient`, reusing `hubFetch`, `ensureFreshOAuth`,
  * `refreshOAuth`, and `storeCredential` so human OAuth refresh/retry,
  * least-privilege agent slots, store-only minting, and caller-owned replay keys
@@ -70,12 +70,14 @@ Groups and commands:
       List coordination grants (default slot: human; accepts --as agent[:<account>]|human).
   grants revoke <grantId> [--reason <text>] [--hub <url>] [--json]
       Revoke a coordination grant (human admin).
+  sources list [--project <id>] [--namespace <ns>] [--path <path>] [--include-values] [--limit <n>] [--cursor <token>] [--as <slot>] [--hub <url>] [--json]
+      List coordination source artifacts (default slot: agent:default; accepts --as agent[:<account>]|human).
   claims acquire --input <file|-> [--as <slot>] [--hub <url>] [--json]
       Acquire a coordination claim (default slot: agent:default; caller requestId preserved verbatim).
   claims list [--project <id>] [--namespace <ns>] [--resource-key <key>] [--state <state>] [--limit <n>] [--as <slot>] [--hub <url>] [--json]
       List coordination claims (default slot: agent:default).
-  claims get <claimId> --project <id> [--as <slot>] [--hub <url>] [--json]
-      Inspect a coordination claim, members, events, and currentFenceGeneration.
+  claims get <claimId> --project <id> [--include-destination] [--as <slot>] [--hub <url>] [--json]
+      Inspect a coordination claim, members, events, currentFenceGeneration, and optional destination state.
   claims renew <claimId> (--project <id> --expected-generation <n> [--lease-ttl-ms <ms>] [--external-effects-possible] | --input <file|->) [--as <slot>] [--hub <url>] [--json]
       Renew an active claim lease fenced by expectedGeneration.
   claims revoke <claimId> (--project <id> [--expected-generation <n>] [--reason <text>] | --input <file|->) [--as <slot>] [--hub <url>] [--json]
@@ -426,6 +428,38 @@ export async function dispatchCoordination(io: CoordinationCliIO, args: Coordina
     throw new CliError(`unknown coordination grants verb '${verb ?? ''}' — expected create|list|revoke`);
   }
 
+  if (group === 'sources') {
+    const defaultAgentSlot: CredentialSlotSelector = { principal: 'agent', account: 'default' };
+    const slot = parseAsSlot(opt(args, 'as'), defaultAgentSlot, false);
+
+    if (verb === 'list') {
+      const projectId = opt(args, 'project');
+      const namespace = opt(args, 'namespace');
+      const path = opt(args, 'path');
+      const includeValues = args.options.has('include-values') ? hasFlag(args, 'include-values') : undefined;
+      const limit = parseIntOpt(args, 'limit');
+      const cursor = opt(args, 'cursor');
+      const origin = resolveCoordinationHub(io, args);
+      const client = await openCoordinationClient(io, origin, slot);
+      try {
+        const res = await client.listSources({
+          ...(projectId === undefined ? {} : { projectId }),
+          ...(namespace === undefined ? {} : { namespace }),
+          ...(path === undefined ? {} : { path }),
+          ...(includeValues === undefined ? {} : { includeValues }),
+          ...(limit === undefined ? {} : { limit }),
+          ...(cursor === undefined ? {} : { cursor }),
+        });
+        emitOutput(io, jsonMode, res, res.text);
+        return 0;
+      } catch (e) {
+        mapHubError(e);
+      }
+    }
+
+    throw new CliError(`unknown coordination sources verb '${verb ?? ''}' — expected list`);
+  }
+
   if (group === 'claims') {
     const defaultAgentSlot: CredentialSlotSelector = { principal: 'agent', account: 'default' };
     const slot = parseAsSlot(opt(args, 'as'), defaultAgentSlot, false);
@@ -477,12 +511,21 @@ export async function dispatchCoordination(io: CoordinationCliIO, args: Coordina
       const claimId = args.positionals[3];
       const projectId = opt(args, 'project');
       if (!claimId || !projectId) {
-        throw new CliError('usage: owenloop coordination claims get <claimId> --project <id> [--as <slot>] [--hub <url>] [--json]');
+        throw new CliError(
+          'usage: owenloop coordination claims get <claimId> --project <id> [--include-destination] [--as <slot>] [--hub <url>] [--json]',
+        );
       }
+      const includeDestination = args.options.has('include-destination')
+        ? hasFlag(args, 'include-destination')
+        : undefined;
       const origin = resolveCoordinationHub(io, args);
       const client = await openCoordinationClient(io, origin, slot);
       try {
-        const res = await client.getClaim({ claimId, projectId });
+        const res = await client.getClaim({
+          claimId,
+          projectId,
+          ...(includeDestination === undefined ? {} : { includeDestination }),
+        });
         emitOutput(io, jsonMode, res, res.text);
         return 0;
       } catch (e) {
@@ -732,6 +775,6 @@ export async function dispatchCoordination(io: CoordinationCliIO, args: Coordina
   }
 
   throw new CliError(
-    `unknown coordination group '${group}' — expected service-identities|grants|claims|outbox\n\n${COORDINATION_USAGE}`,
+    `unknown coordination group '${group}' — expected service-identities|grants|sources|claims|outbox\n\n${COORDINATION_USAGE}`,
   );
 }

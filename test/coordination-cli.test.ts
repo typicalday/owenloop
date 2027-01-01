@@ -483,7 +483,7 @@ test('coordination CLI refuses --hub mismatch, unbound cwd without --hub, missin
     // 1. coordination --help exits 0 and includes coordination usage.
     const helpRes = await h.run(['coordination', '--help']);
     assert.equal(helpRes.code, 0);
-    assert.match(helpRes.out, /coordination <service-identities\|grants\|claims\|outbox>/);
+    assert.match(helpRes.out, /coordination <service-identities\|grants\|sources\|claims\|outbox>/);
 
     // 2. Unbound cwd without --hub fails closed before network I/O.
     const { fetch: noopFetch, calls } = routedFetch({});
@@ -658,6 +658,267 @@ test('coordination CLI covers claims supersede, revoke, and reconcile with calle
     );
     assert.equal(rev.code, 0, rev.err);
     assert.equal((JSON.parse(rev.out) as { claim: { state: string } }).claim.state, 'revoked');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('coordination CLI supports sources list with query flags, boolean --include-values, credential slots, and error messages', async () => {
+  const h = makeHarness();
+  try {
+    h.bindHub(ORIGIN);
+    h.store.set(kcHuman(ORIGIN), JSON.stringify({ kind: 'oauth-pasted', accessToken: 'tok_human' }));
+
+    const sourceRow = {
+      projectId: 'proj_src',
+      instanceId: 'wf_src_1',
+      rootWorkflowId: 'wf_root_1',
+      defName: 'producer',
+      defVersion: 2,
+      defDigest: SOURCE_DEF_DIGEST,
+      digestKind: 'bundle',
+      path: 'out/approved',
+      acceptedVersion: 4,
+      valueDigest: `sha256:${'a'.repeat(64)}`,
+      attributedAt: 1_700_000_000_000,
+      value: { ready: true },
+    };
+
+    const { fetch: sourcesFetch, calls } = routedFetch({
+      'GET /api/ops/coordination/sources': () => ({
+        status: 200,
+        json: {
+          text: 'Listed 1 source artifact.',
+          sources: [sourceRow],
+          nextCursor: 'cur_page_2',
+        },
+      }),
+    });
+
+    // 1. coordination help advertises sources list and claims get --include-destination.
+    const helpCmd = await h.run(['coordination', 'help']);
+    assert.equal(helpCmd.code, 0);
+    assert.match(helpCmd.out, /sources list \[--project <id>\] \[--namespace <ns>\] \[--path <path>\] \[--include-values\] \[--limit <n>\] \[--cursor <token>\]/);
+    assert.match(helpCmd.out, /claims get <claimId> --project <id> \[--include-destination\]/);
+
+    // 2. Defaults to agent:default and fails closed when only human credential is stored.
+    const missingDefault = await h.run(['coordination', 'sources', 'list', '--project', 'proj_src'], {
+      fetch: sourcesFetch,
+    });
+    assert.equal(missingDefault.code, 1);
+    assert.match(missingDefault.err, /slot 'agent:default'/);
+    assert.equal(calls.length, 0);
+
+    // 3. Seed agent:default and verify full query encoding, boolean --include-values, and --json output.
+    h.store.set(
+      kcKey(ORIGIN, { principal: 'agent', account: 'default' }),
+      JSON.stringify({ kind: 'agent', accessToken: 'olp_default_src' }),
+    );
+    const jsonRes = await h.run(
+      [
+        'coordination',
+        'sources',
+        'list',
+        '--include-values',
+        '--project',
+        'proj_src',
+        '--namespace',
+        'release.queue',
+        '--path',
+        'out/approved',
+        '--limit',
+        '20',
+        '--cursor',
+        'cur_1',
+        '--json',
+      ],
+      { fetch: sourcesFetch },
+    );
+    assert.equal(jsonRes.code, 0, jsonRes.err);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.authorization, 'Bearer olp_default_src');
+    assert.equal(
+      calls[0]?.url,
+      `${ORIGIN}/api/ops/coordination/sources?projectId=proj_src&namespace=release.queue&path=out%2Fapproved&includeValues=true&limit=20&cursor=cur_1`,
+    );
+    const parsed = JSON.parse(jsonRes.out) as {
+      text: string;
+      sources: Array<{ instanceId: string; value?: unknown }>;
+      nextCursor: string | null;
+    };
+    assert.equal(parsed.sources[0]?.instanceId, 'wf_src_1');
+    assert.deepEqual(parsed.sources[0]?.value, { ready: true });
+    assert.equal(parsed.nextCursor, 'cur_page_2');
+
+    // 4. Text output mode + --as agent:ci override.
+    h.store.set(
+      kcKey(ORIGIN, { principal: 'agent', account: 'ci' }),
+      JSON.stringify({ kind: 'agent', accessToken: 'olp_ci_src' }),
+    );
+    const ciTextRes = await h.run(
+      ['coordination', 'sources', 'list', '--as', 'agent:ci', '--project', 'proj_src'],
+      { fetch: sourcesFetch },
+    );
+    assert.equal(ciTextRes.code, 0, ciTextRes.err);
+    assert.equal(ciTextRes.out, 'Listed 1 source artifact.');
+    assert.equal(calls[1]?.authorization, 'Bearer olp_ci_src');
+    assert.equal(calls[1]?.url, `${ORIGIN}/api/ops/coordination/sources?projectId=proj_src`);
+
+    // 5. --as human override.
+    const humanRes = await h.run(
+      ['coordination', 'sources', 'list', '--as', 'human', '--cursor', 'cur_2'],
+      { fetch: sourcesFetch },
+    );
+    assert.equal(humanRes.code, 0, humanRes.err);
+    assert.equal(calls[2]?.authorization, 'Bearer tok_human');
+    assert.equal(calls[2]?.url, `${ORIGIN}/api/ops/coordination/sources?cursor=cur_2`);
+
+    // 6. Unknown sources verb and unknown coordination group error messages.
+    const badVerb = await h.run(['coordination', 'sources', 'get'], { fetch: sourcesFetch });
+    assert.equal(badVerb.code, 1);
+    assert.match(badVerb.err, /expected list/);
+
+    const badGroup = await h.run(['coordination', 'unknown', 'list'], { fetch: sourcesFetch });
+    assert.equal(badGroup.code, 1);
+    assert.match(badGroup.err, /expected service-identities\|grants\|sources\|claims\|outbox/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('coordination CLI claims get supports --include-destination (before and after claimId) and backward-compatible omission', async () => {
+  const h = makeHarness();
+  try {
+    h.bindHub(ORIGIN);
+    h.store.set(
+      kcKey(ORIGIN, { principal: 'agent', account: 'default' }),
+      JSON.stringify({ kind: 'agent', accessToken: 'olp_default_claim' }),
+    );
+
+    const claim = {
+      claimId: 'clm_dest_1',
+      projectId: 'proj_dest',
+      requestId: 'req_1',
+      requestDigest: `sha256:${'d'.repeat(64)}`,
+      namespace: 'release.queue',
+      resourceKey: 'slot-1',
+      generation: 1,
+      state: 'active',
+      externalEffectsPossible: false,
+      rootWorkflowId: 'wf_dest_1',
+      destWorkflowName: 'consumer',
+      destDefVersion: 1,
+      destDefDigest: DEST_DEF_DIGEST,
+      destDigestKind: 'bundle',
+      operationId: null,
+      operationRev: null,
+      operationSnapshotDigest: null,
+      supersedesClaimId: null,
+      supersededByClaimId: null,
+      leaseTtlMs: 60_000,
+      leaseExpiresAt: 1_700_000_060_000,
+      claimedBy: 'ag_1',
+      claimedByKind: 'agent',
+      grantId: 'gr_1',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+      closedAt: null,
+      closeReason: null,
+    };
+
+    let responseMode: 'legacy' | 'enriched' = 'legacy';
+    const { fetch: claimsFetch, calls } = routedFetch({
+      'GET /api/ops/coordination/claims/clm_dest_1': () => ({
+        status: 200,
+        json:
+          responseMode === 'legacy'
+            ? {
+                text: 'Claim clm_dest_1 (legacy)',
+                claim,
+                members: [],
+                events: [],
+                currentFenceGeneration: 1,
+              }
+            : {
+                text: 'Claim clm_dest_1 (destination=done)',
+                claim,
+                members: [],
+                events: [],
+                currentFenceGeneration: 1,
+                destinationStatus: 'done',
+                destinationOutputs: {
+                  report: {
+                    present: true,
+                    acceptance: 'green',
+                    version: 1,
+                    valueDigest: `sha256:${'e'.repeat(64)}`,
+                    expired: false,
+                    value: { summary: 'ok' },
+                  },
+                },
+              },
+      }),
+    });
+
+    // 1. Without --include-destination: omits query param and parses legacy payload.
+    const plainRes = await h.run(
+      ['coordination', 'claims', 'get', 'clm_dest_1', '--project', 'proj_dest', '--json'],
+      { fetch: claimsFetch },
+    );
+    assert.equal(plainRes.code, 0, plainRes.err);
+    assert.equal(calls[0]?.url, `${ORIGIN}/api/ops/coordination/claims/clm_dest_1?projectId=proj_dest`);
+    const plainJson = JSON.parse(plainRes.out) as {
+      destinationStatus?: string;
+      destinationOutputs?: Record<string, unknown>;
+    };
+    assert.equal(plainJson.destinationStatus, undefined);
+    assert.equal(plainJson.destinationOutputs, undefined);
+
+    // 2. With --include-destination after positional <claimId> and enriched server response.
+    responseMode = 'enriched';
+    const enrichedRes = await h.run(
+      ['coordination', 'claims', 'get', 'clm_dest_1', '--project', 'proj_dest', '--include-destination', '--json'],
+      { fetch: claimsFetch },
+    );
+    assert.equal(enrichedRes.code, 0, enrichedRes.err);
+    assert.equal(
+      calls[1]?.url,
+      `${ORIGIN}/api/ops/coordination/claims/clm_dest_1?projectId=proj_dest&includeDestination=true`,
+    );
+    const enrichedJson = JSON.parse(enrichedRes.out) as {
+      destinationStatus?: string;
+      destinationOutputs?: { report?: { present: boolean; acceptance?: string; version?: number; value?: unknown } };
+    };
+    assert.equal(enrichedJson.destinationStatus, 'done');
+    assert.equal(enrichedJson.destinationOutputs?.report?.present, true);
+    assert.equal(enrichedJson.destinationOutputs?.report?.acceptance, 'green');
+    assert.equal(enrichedJson.destinationOutputs?.report?.version, 1);
+    assert.deepEqual(enrichedJson.destinationOutputs?.report?.value, { summary: 'ok' });
+
+    // 3. With --include-destination BEFORE positional <claimId> (proves BOOLEAN_FLAGS prevents swallowing claimId) in text mode.
+    const beforePositionalRes = await h.run(
+      ['coordination', 'claims', 'get', '--include-destination', 'clm_dest_1', '--project', 'proj_dest'],
+      { fetch: claimsFetch },
+    );
+    assert.equal(beforePositionalRes.code, 0, beforePositionalRes.err);
+    assert.equal(beforePositionalRes.out, 'Claim clm_dest_1 (destination=done)');
+    assert.equal(
+      calls[2]?.url,
+      `${ORIGIN}/api/ops/coordination/claims/clm_dest_1?projectId=proj_dest&includeDestination=true`,
+    );
+
+    // 4. With --include-destination when legacy server omits destinationStatus/destinationOutputs.
+    responseMode = 'legacy';
+    const legacyFallbackRes = await h.run(
+      ['coordination', 'claims', 'get', 'clm_dest_1', '--project', 'proj_dest', '--include-destination', '--json'],
+      { fetch: claimsFetch },
+    );
+    assert.equal(legacyFallbackRes.code, 0, legacyFallbackRes.err);
+    assert.equal(
+      calls[3]?.url,
+      `${ORIGIN}/api/ops/coordination/claims/clm_dest_1?projectId=proj_dest&includeDestination=true`,
+    );
+    assert.equal((JSON.parse(legacyFallbackRes.out) as { destinationStatus?: string }).destinationStatus, undefined);
   } finally {
     h.cleanup();
   }
