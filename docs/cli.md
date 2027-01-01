@@ -28,7 +28,8 @@ prints this usage and exits 0 without doing any work.
 Boolean flags (`--force`, `--dry-run`, `--all`, `--open`, `--terminal`,
 `--recursive`, `--with-token`, `--no-keychain`, `--shallow`, `--assume-provided`,
 `--strict-inputs`, `--unsigned`, `--verbose`, `--yes`, `--include-revoked`,
-`--external-effects-possible`, and the bare `--now` on `reap`) never take a
+`--include-values`, `--include-destination`, `--external-effects-possible`, and
+the bare `--now` on `reap`) never take a
 following value — the next token is always a positional or the next `--flag`,
 never consumed as this flag's argument. Use `--flag=value` (e.g. `--now=<ms>`
 on `tick`) for flags that do take a value.
@@ -113,6 +114,7 @@ require stronger evidence under their own explicit policies.
 | `enrollments [--hub <url>]` | read and locally classify the hub's relayed machine enrollment grants; never creates keys or writes the roster — see [`enrollments`](#enrollments--inspect-machine-enrollment) |
 | `coordination service-identities create <name> [--hub <url>] [--json]` | mint a zero-scope (`scopes: []`) coordination service identity as human admin and persist its `olp_` token store-only into `agent:<name>` — see [Hub coordination](#hub-coordination-owenloop-coordination) |
 | `coordination grants create\|list\|revoke [args] [--as <slot>] [--hub <url>] [--json]` | create or revoke scoped coordination grants (human admin), or list grants (`human` default, `--as agent[:<account>]`) — see [Hub coordination](#hub-coordination-owenloop-coordination) |
+| `coordination sources list [--project <id>] [--namespace <ns>] [--path <path>] [--include-values] [--limit <n>] [--cursor <token>] [--as <slot>] [--hub <url>] [--json]` | list coordination source artifacts (default slot: `agent:default`, accepts `--as agent[:<account>]\|human`) — see [Hub coordination](#hub-coordination-owenloop-coordination) |
 | `coordination claims acquire\|list\|get\|renew\|revoke\|reconcile\|supersede\|outcomes [args] [--as <slot>] [--hub <url>] [--json]` | acquire, inspect, renew, revoke, reconcile, supersede, or commit outcomes on exclusive coordination claims (default slot: `agent:default`) — see [Hub coordination](#hub-coordination-owenloop-coordination) |
 | `coordination outbox list\|get\|ack [args] [--as <slot>] [--hub <url>] [--json]` | list, read, and replay-safely acknowledge coordination outbox receipts (default slot: `agent:default`) — see [Hub coordination](#hub-coordination-owenloop-coordination) |
 | `doctor [--hub <url>]` | read-only check of this machine's owenloop install, one ✓/✗ line per piece — see [`doctor`](#doctor--check-a-machines-install) |
@@ -4431,7 +4433,7 @@ replan? Add a consumeless intake step and green it directly (see
 
 ## Hub coordination (`owenloop coordination`)
 
-`owenloop coordination` binds all 15 `/api/ops/coordination/*` Hub routes for domain-agnostic multi-host claim coordination, scoped zero-scope service identities, generation-fenced lease management, and replay-safe outbox receipts.
+`owenloop coordination` binds all 16 `/api/ops/coordination/*` Hub routes for domain-agnostic multi-host claim coordination, scoped zero-scope service identities, source artifact listing, generation-fenced lease management, and replay-safe outbox receipts.
 
 ### Command tree
 
@@ -4442,9 +4444,11 @@ owenloop coordination grants create --input <file|-> [--hub <url>] [--json]
 owenloop coordination grants list [--project <id>] [--agent <id>] [--namespace <ns>] [--include-revoked] [--limit <n>] [--as <slot>] [--hub <url>] [--json]
 owenloop coordination grants revoke <grantId> [--reason <text>] [--hub <url>] [--json]
 
+owenloop coordination sources list [--project <id>] [--namespace <ns>] [--path <path>] [--include-values] [--limit <n>] [--cursor <token>] [--as <slot>] [--hub <url>] [--json]
+
 owenloop coordination claims acquire --input <file|-> [--as <slot>] [--hub <url>] [--json]
 owenloop coordination claims list [--project <id>] [--namespace <ns>] [--resource-key <key>] [--state <state>] [--limit <n>] [--as <slot>] [--hub <url>] [--json]
-owenloop coordination claims get <claimId> --project <id> [--as <slot>] [--hub <url>] [--json]
+owenloop coordination claims get <claimId> --project <id> [--include-destination] [--as <slot>] [--hub <url>] [--json]
 owenloop coordination claims renew <claimId> (--project <id> --expected-generation <n> [--lease-ttl-ms <ms>] [--external-effects-possible] | --input <file|->) [--as <slot>] [--hub <url>] [--json]
 owenloop coordination claims revoke <claimId> (--project <id> [--expected-generation <n>] [--reason <text>] | --input <file|->) [--as <slot>] [--hub <url>] [--json]
 owenloop coordination claims reconcile <claimId> --input <file|-> [--as <slot>] [--hub <url>] [--json]
@@ -4467,8 +4471,8 @@ owenloop coordination outbox ack <receiptKey> (--project <id> --ack-key <key> | 
 
 - **Human admin commands (`service-identities create`, `grants create`, `grants revoke`):** always use the `human` slot and require `manage_tokens` admin privileges on the Hub. Passing `--as agent` or `--as agent:<account>` is rejected before any network call.
 - **`grants list`:** defaults to `human` and accepts `--as agent[:<account>]` (zero-scope service identities may list only their own grants) or `--as human`.
-- **Operational commands (`claims *`, `outbox *`):** default to the least-privilege `agent:default` slot so automation does not accidentally use human admin credentials; pass `--as agent:<account>` for a named service identity or `--as human` for human operator actions (including optional K03 `operationId` claim launches, which are human-only on the Hub).
-- **Zero-scope service identities vs. broad-scope agents:** broad-scope agent tokens (`scopes.length > 0`) are rejected `403 forbidden` on all 15 `/api/ops/coordination/*` endpoints. Zero-scope service identities (`scopes: []`) are authorized strictly by live, non-revoked, non-expired coordination grants.
+- **Operational commands (`sources *`, `claims *`, `outbox *`):** default to the least-privilege `agent:default` slot so automation does not accidentally use human admin credentials; pass `--as agent:<account>` for a named service identity or `--as human` for human operator actions (including optional K03 `operationId` claim launches, which are human-only on the Hub).
+- **Zero-scope service identities vs. broad-scope agents:** broad-scope agent tokens (`scopes.length > 0`) are rejected `403 forbidden` on all 16 `/api/ops/coordination/*` endpoints. Zero-scope service identities (`scopes: []`) are authorized strictly by live, non-revoked, non-expired coordination grants.
 - **Human OAuth refresh:** when using a stored `oauth` credential in the `human` slot, the CLI proactively freshens tokens near expiry and retries once on HTTP `401` through the locked credential store (`~/.owenloop/credentials.lock`). Agent tokens never attempt OAuth refresh.
 
 ### Store-only service-identity minting

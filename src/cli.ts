@@ -516,6 +516,8 @@ const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   'preview-token-stdin',
   'no-keychain',
   'include-revoked',
+  'include-values',
+  'include-destination',
   'external-effects-possible',
 ]);
 
@@ -3152,11 +3154,13 @@ ${' '.repeat(41)}replace a harness's hub model snapshot (human admin credential)
     roster sync [--hub <url>] [--as agent|agent:<account>]
 ${' '.repeat(41)}refresh the local hub-rosters cache with an agent credential
   enrollments [--hub <url>]               verify the hub's relayed enrollment grants and revocations
-  coordination <service-identities|grants|claims|outbox> [args]  manage hub coordination identities, grants, claims, and outbox receipts
+  coordination <service-identities|grants|sources|claims|outbox> [args]  manage hub coordination identities, grants, sources, claims, and outbox receipts
     coordination service-identities create <name> [--hub <url>] [--json]
 ${' '.repeat(41)}mint a zero-scope service identity (human admin) into agent:<name> (store-only)
     coordination grants create|list|revoke [args] [--hub <url>] [--json]
 ${' '.repeat(41)}create/revoke grants (human admin) or list grants (human default, --as agent[:<acct>])
+    coordination sources list [--project <id>] [--namespace <ns>] [--path <path>] [--include-values] [--limit <n>] [--cursor <token>] [--as <slot>] [--hub <url>] [--json]
+${' '.repeat(41)}list coordination source artifacts (default slot: agent:default)
     coordination claims acquire|list|get|renew|revoke|reconcile|supersede|outcomes [args] [--as <slot>] [--hub <url>] [--json]
 ${' '.repeat(41)}manage coordination claims (default slot: agent:default; --input <file|-> preserves requestId)
     coordination outbox list|get|ack [args] [--as <slot>] [--hub <url>] [--json]
@@ -3277,7 +3281,7 @@ export const COMMAND_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map
   ['quota', cmdOpts('refresh', 'json')],
   ['roster', cmdOpts('hub', 'crew', 'candidate', 'display-name', 'model', 'as', 'resolve')],
   ['enrollments', cmdOpts('hub')],
-  ['coordination', cmdOpts('hub', 'json', 'as', 'input', 'project', 'agent', 'namespace', 'include-revoked', 'limit', 'reason', 'resource-key', 'state', 'expected-generation', 'lease-ttl-ms', 'external-effects-possible', 'claim', 'source-workflow', 'artifact-path', 'delivery-state', 'ack-key')],
+  ['coordination', cmdOpts('hub', 'json', 'as', 'input', 'project', 'agent', 'namespace', 'include-revoked', 'limit', 'reason', 'path', 'include-values', 'cursor', 'include-destination', 'resource-key', 'state', 'expected-generation', 'lease-ttl-ms', 'external-effects-possible', 'claim', 'source-workflow', 'artifact-path', 'delivery-state', 'ack-key')],
   ['mcp', cmdOpts('hub', 'no-keychain')],
   ['work', cmdOpts()],
   ['shift', cmdOpts('all', 'origin', 'as', 'name', 'shift', 'scope', 'standalone', 'cap', 'max-agents', 'exec-reserve', 'local-queue-hold', 'disk-floor', 'workflow', 'poll-interval', 'once', 'cache-dir', 'state-dir', 'log-dir', 'log-max-age', 'work-root', 'serve-commands', 'wait')],
