@@ -1,5 +1,5 @@
 /**
- * Typed HTTP client for the 15 `/api/ops/coordination/*` Hub routes.
+ * Typed HTTP client for the 16 `/api/ops/coordination/*` Hub routes.
  *
  * Uses single-object parameters per verb, percent-encodes path segments and
  * query parameters, omits undefined query entries, enforces `redirect: 'error'`,
@@ -14,11 +14,14 @@ import { HubError } from './types.ts';
 import {
   OPS_COORD_CLAIM_EVENT_KINDS,
   OPS_COORD_CLAIM_STATES,
+  OPS_COORD_DESTINATION_STATUSES,
   OPS_COORD_DIGEST_KINDS,
   OPS_COORD_GRANT_OPS,
   OPS_COORD_OUTBOX_DELIVERY_STATES,
 } from './coordination-types.ts';
 import type {
+  ListOpsCoordSourcesRequest,
+  ListOpsCoordSourcesResponse,
   OpsCoordAckOutboxReceiptRequest,
   OpsCoordAckOutboxReceiptResponse,
   OpsCoordAcquireClaimRequest,
@@ -35,6 +38,8 @@ import type {
   OpsCoordCreateServiceIdentityRequest,
   OpsCoordCreateServiceIdentityResponse,
   OpsCoordDestDigestEntry,
+  OpsCoordDestinationOutputSnapshot,
+  OpsCoordDestinationStatus,
   OpsCoordDigestKind,
   OpsCoordGetClaimRequest,
   OpsCoordGetClaimResponse,
@@ -59,6 +64,7 @@ import type {
   OpsCoordRevokeGrantRequest,
   OpsCoordRevokeGrantResponse,
   OpsCoordSourceAllowEntry,
+  OpsCoordSourceArtifactRow,
   OpsCoordSupersedeClaimRequest,
   OpsCoordSupersedeClaimResponse,
 } from './coordination-types.ts';
@@ -97,6 +103,10 @@ export interface HubCoordinationClient {
     req: OpsCoordRevokeGrantRequest,
     signal?: AbortSignal,
   ): Promise<OpsCoordRevokeGrantResponse>;
+  listSources(
+    req?: ListOpsCoordSourcesRequest,
+    signal?: AbortSignal,
+  ): Promise<ListOpsCoordSourcesResponse>;
   acquireClaim(
     req: OpsCoordAcquireClaimRequest,
     signal?: AbortSignal,
@@ -150,6 +160,7 @@ const GRANT_OP_SET: ReadonlySet<string> = new Set<OpsCoordGrantOp>(OPS_COORD_GRA
 const CLAIM_STATE_SET: ReadonlySet<string> = new Set<OpsCoordClaimState>(OPS_COORD_CLAIM_STATES);
 const CLAIM_EVENT_KIND_SET: ReadonlySet<string> = new Set<OpsCoordClaimEventKind>(OPS_COORD_CLAIM_EVENT_KINDS);
 const OUTBOX_STATE_SET: ReadonlySet<string> = new Set<OpsCoordOutboxDeliveryState>(OPS_COORD_OUTBOX_DELIVERY_STATES);
+const DESTINATION_STATUS_SET: ReadonlySet<string> = new Set<OpsCoordDestinationStatus>(OPS_COORD_DESTINATION_STATUSES);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -185,6 +196,42 @@ function isClaimEventKind(value: unknown): value is OpsCoordClaimEventKind {
 
 function isOutboxDeliveryState(value: unknown): value is OpsCoordOutboxDeliveryState {
   return typeof value === 'string' && OUTBOX_STATE_SET.has(value);
+}
+
+function isDestinationStatus(value: unknown): value is OpsCoordDestinationStatus {
+  return typeof value === 'string' && DESTINATION_STATUS_SET.has(value);
+}
+
+function isSourceArtifactRow(value: unknown): value is OpsCoordSourceArtifactRow {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value['projectId'] === 'string' &&
+    typeof value['instanceId'] === 'string' &&
+    typeof value['rootWorkflowId'] === 'string' &&
+    typeof value['defName'] === 'string' &&
+    isFiniteNumber(value['defVersion']) &&
+    typeof value['defDigest'] === 'string' &&
+    isDigestKind(value['digestKind']) &&
+    typeof value['path'] === 'string' &&
+    isFiniteNumber(value['acceptedVersion']) &&
+    typeof value['valueDigest'] === 'string' &&
+    isFiniteNumber(value['attributedAt'])
+  );
+}
+
+function isDestinationOutputSnapshot(value: unknown): value is OpsCoordDestinationOutputSnapshot {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value['present'] === 'boolean' &&
+    (value['acceptance'] === undefined || typeof value['acceptance'] === 'string') &&
+    (value['version'] === undefined || isFiniteNumber(value['version'])) &&
+    (value['valueDigest'] === undefined || typeof value['valueDigest'] === 'string') &&
+    (value['expired'] === undefined || typeof value['expired'] === 'boolean')
+  );
+}
+
+function isDestinationOutputsMap(value: unknown): value is Record<string, OpsCoordDestinationOutputSnapshot> {
+  return isRecord(value) && Object.values(value).every(isDestinationOutputSnapshot);
 }
 
 function isSourceAllowEntry(value: unknown): value is OpsCoordSourceAllowEntry {
@@ -522,6 +569,30 @@ export function createHubCoordinationClient(opts: HubCoordinationClientOptions):
       return rec as unknown as OpsCoordRevokeGrantResponse;
     },
 
+    listSources: async (req = {}, signal) => {
+      const route = '/api/ops/coordination/sources';
+      const query = encodeQuery([
+        ['projectId', req.projectId],
+        ['namespace', req.namespace],
+        ['path', req.path],
+        ['includeValues', req.includeValues],
+        ['limit', req.limit],
+        ['cursor', req.cursor],
+      ]);
+      const parsed = await requestJson('GET', '/sources', route, {
+        query,
+        ...(signal === undefined ? {} : { signal }),
+      });
+      const rec = assertBaseEnvelope(parsed, route);
+      if (!Array.isArray(rec['sources']) || !rec['sources'].every(isSourceArtifactRow)) {
+        throw malformed(route, 'invalid sources array');
+      }
+      if (!isNullableString(rec['nextCursor'])) {
+        throw malformed(route, 'expected string or null nextCursor');
+      }
+      return rec as unknown as ListOpsCoordSourcesResponse;
+    },
+
     acquireClaim: async (req, signal) => {
       const route = '/api/ops/coordination/claims';
       const parsed = await requestJson('POST', '/claims', route, {
@@ -576,7 +647,10 @@ export function createHubCoordinationClient(opts: HubCoordinationClientOptions):
 
     getClaim: async (req, signal) => {
       const route = '/api/ops/coordination/claims/:claimId';
-      const query = encodeQuery([['projectId', req.projectId]]);
+      const query = encodeQuery([
+        ['projectId', req.projectId],
+        ['includeDestination', req.includeDestination],
+      ]);
       const parsed = await requestJson('GET', `/claims/${encodeURIComponent(req.claimId)}`, route, {
         query,
         ...(signal === undefined ? {} : { signal }),
@@ -591,6 +665,12 @@ export function createHubCoordinationClient(opts: HubCoordinationClientOptions):
         !isFiniteNumber(rec['currentFenceGeneration'])
       ) {
         throw malformed(route, 'expected claim, members[], events[], and numeric currentFenceGeneration');
+      }
+      if (rec['destinationStatus'] !== undefined && !isDestinationStatus(rec['destinationStatus'])) {
+        throw malformed(route, 'invalid destinationStatus');
+      }
+      if (rec['destinationOutputs'] !== undefined && !isDestinationOutputsMap(rec['destinationOutputs'])) {
+        throw malformed(route, 'invalid destinationOutputs');
       }
       return rec as unknown as OpsCoordGetClaimResponse;
     },
